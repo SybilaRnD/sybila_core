@@ -5,7 +5,6 @@ build_*/
 *.so.*
 *.a
 *.hsaco
-*.s
 *.log
 *.tmp
 .DS_Store

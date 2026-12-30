@@ -3331,7 +3331,7 @@ def collect_all_mono_kernels() -> list[tuple[str, str, int, int, int, int]]:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    dry_run = "--dry-run" in args
+    dry_run = ("--dry-run" in args) or ("--emit-s" in args)
     pos_args = [a for a in args if not a.startswith("--")]
 
     if pos_args:
@@ -3362,7 +3362,7 @@ def main(argv: list[str] | None = None) -> int:
         s_path = os.path.join(out_dir, f"{stem}.s")
         hsaco_path = os.path.join(out_dir, f"{stem}.hsaco")
         if dry_run:
-            with open(s_path, "w", encoding="utf-8") as f:
+            with open(s_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(asm_src)
             return (
                 f"  [DRY-OK] {stem:46s} | {len(asm_src):6d} B | "

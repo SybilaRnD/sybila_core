@@ -36,6 +36,18 @@ find_program(ROCMINFO_EXECUTABLE
     PATH_SUFFIXES bin
 )
 
+find_program(AMDGCN_CLANG_EXECUTABLE
+    NAMES clang++
+    HINTS "${ROCM_PATH}/llvm/bin" "${ROCM_PATH}/lib/llvm/bin"
+    NO_DEFAULT_PATH
+)
+find_program(AMDGCN_LLD_EXECUTABLE
+    NAMES ld.lld
+    HINTS "${ROCM_PATH}/llvm/bin" "${ROCM_PATH}/lib/llvm/bin"
+    NO_DEFAULT_PATH
+)
+
+# Optional dev-only Python (NEVER required for building sybila_core or .hsaco!)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 
 set(ROCM_INCLUDE_DIR "${ROCM_PATH}/include")
@@ -309,29 +321,74 @@ if(HIPCC_EXECUTABLE AND EXISTS "${SYBILA_EARLY_ENV_SRC}" AND _generic_present)
 endif()
 
 # ============================================================================
-# Target 1b: Self-Contained AMDGCN .hsaco Auto-Build (build/hsaco/<arch>/)
-# Zero external --opt-dir dependency!
+# Target 1b: Self-Contained Per-Arch AMDGCN .s -> .hsaco Build (0% Python!)
+# Assembles checked-in src/kernels/arch/<arch>/asm/*.s directly via clang++ +
+# ld.lld in parallel Ninja rules -> build/hsaco/<arch>/*.hsaco!
+# Dev-only Python generators live in src/kernels/arch/<arch>/asm_gen/ and are
+# exposed as manual opt-in targets (regen_asm_<arch>), NEVER invoked by `ALL`.
 # ============================================================================
-if(SYBILA_BUILD_HSACO AND SYBILA_HAS_ARCH_GFX90A AND Python3_Interpreter_FOUND)
-    file(GLOB SYBILA_GFX90A_ASM_GEN_SRCS CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm_gen/*.py"
+function(sybila_add_arch_asm_hsacos ARCH_DIR MCPU)
+    file(GLOB _asm_srcs CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/${ARCH_DIR}/asm/*.s"
     )
-    set(SYBILA_GFX90A_ASM_MAIN "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm_gen/build_mono_hsacos.py")
-    if(EXISTS "${SYBILA_GFX90A_ASM_MAIN}")
-        set(SYBILA_HSACO_GFX90A_DIR "${CMAKE_BINARY_DIR}/hsaco/gfx90a")
-        set(SYBILA_HSACO_GFX90A_STAMP "${SYBILA_HSACO_GFX90A_DIR}/.built.stamp")
+    list(SORT _asm_srcs)
+    if(NOT _asm_srcs)
+        return()
+    endif()
+    if(NOT AMDGCN_CLANG_EXECUTABLE OR NOT AMDGCN_LLD_EXECUTABLE)
+        message(WARNING "[sybila_core] Skipping ${ARCH_DIR} .hsaco assembly: clang++/ld.lld not found under ${ROCM_PATH}/llvm/bin")
+        return()
+    endif()
+
+    set(_out_dir "${CMAKE_BINARY_DIR}/hsaco/${ARCH_DIR}")
+    file(MAKE_DIRECTORY "${_out_dir}")
+    set(_hsaco_outputs "")
+    foreach(_s IN LISTS _asm_srcs)
+        get_filename_component(_stem "${_s}" NAME_WE)
+        set(_obj   "${_out_dir}/${_stem}.o")
+        set(_hsaco "${_out_dir}/${_stem}.hsaco")
         add_custom_command(
-            OUTPUT "${SYBILA_HSACO_GFX90A_STAMP}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${SYBILA_HSACO_GFX90A_DIR}"
-            COMMAND "${CMAKE_COMMAND}" -E env "ROCM_LLVM_BIN=${ROCM_PATH}/llvm/bin"
-                    "${Python3_EXECUTABLE}" "${SYBILA_GFX90A_ASM_MAIN}" "${SYBILA_HSACO_GFX90A_DIR}"
-            COMMAND "${CMAKE_COMMAND}" -E touch "${SYBILA_HSACO_GFX90A_STAMP}"
-            DEPENDS ${SYBILA_GFX90A_ASM_GEN_SRCS}
-            COMMENT "Building 118 self-contained gfx90a AMDGCN .hsaco microkernels -> build/hsaco/gfx90a/"
+            OUTPUT "${_hsaco}"
+            COMMAND "${AMDGCN_CLANG_EXECUTABLE}" -x assembler -target amdgcn-amd-amdhsa
+                    "-mcpu=${MCPU}" -c "${_s}" -o "${_obj}"
+            COMMAND "${AMDGCN_LLD_EXECUTABLE}" -shared "${_obj}" -o "${_hsaco}"
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_obj}"
+            DEPENDS "${_s}"
+            COMMENT "Assembling ${ARCH_DIR} AMDGCN ${_stem}.hsaco"
             VERBATIM
         )
-        add_custom_target(sybila_hsaco_gfx90a ALL DEPENDS "${SYBILA_HSACO_GFX90A_STAMP}")
+        list(APPEND _hsaco_outputs "${_hsaco}")
+    endforeach()
+    list(LENGTH _hsaco_outputs _cnt)
+    message(STATUS "[sybila_core] AMDGCN .s -> .hsaco (${ARCH_DIR}): ${_cnt} kernels (0% Python)")
+    add_custom_target("sybila_hsaco_${ARCH_DIR}" ALL DEPENDS ${_hsaco_outputs})
+endfunction()
+
+if(SYBILA_BUILD_HSACO)
+    if(SYBILA_HAS_ARCH_GFX90A)
+        sybila_add_arch_asm_hsacos("gfx90a" "gfx90a")
     endif()
+    if(SYBILA_HAS_ARCH_GFX942)
+        sybila_add_arch_asm_hsacos("gfx942" "gfx942")
+    endif()
+    if(SYBILA_HAS_ARCH_GFX950)
+        sybila_add_arch_asm_hsacos("gfx950" "gfx950")
+    endif()
+    if(SYBILA_HAS_ARCH_RDNA AND SYBILA_RDNA_ARCHS)
+        list(GET SYBILA_RDNA_ARCHS 0 _rdna_mcpu)
+        sybila_add_arch_asm_hsacos("rdna" "${_rdna_mcpu}")
+    endif()
+endif()
+
+# Optional dev-only manual target to regenerate gfx90a asm/*.s from asm_gen/*.py
+if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm_gen/build_mono_hsacos.py")
+    add_custom_target(regen_asm_gfx90a
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm_gen/build_mono_hsacos.py"
+                --emit-s "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm"
+        COMMENT "Regenerating src/kernels/arch/gfx90a/asm/*.s from dev asm_gen/*.py"
+        VERBATIM
+    )
 endif()
 
 # ============================================================================
