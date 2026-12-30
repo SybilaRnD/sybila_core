@@ -963,7 +963,7 @@ static void dispatch_gemm_bf16_strided(
 // C ABI Exports
 // ============================================================================
 
-namespace sybila::kernels::gfx90a {
+namespace sybila::kernels::cdna {
 
 void sybila_gemm_bf16_small_m_strided(
     const void* A_bf16,
@@ -1014,7 +1014,7 @@ void sybila_gemm_bf16_small_m(
     int32_t     nt_weights,
     hipStream_t stream
 ) {
-    gfx90a::sybila_gemm_bf16_small_m_strided(A_bf16, K, 0, B_bf16, C_out, M, N, K, out_is_f32, nt_weights, stream);
+    cdna::sybila_gemm_bf16_small_m_strided(A_bf16, K, 0, B_bf16, C_out, M, N, K, out_is_f32, nt_weights, stream);
 }
 
 void sybila_lm_head_greedy_argmax_f32(
@@ -1079,9 +1079,9 @@ void sybila_lm_head_logits_f32(
         return;
     }
 
-    gfx90a::sybila_gemm_bf16_small_m(x_bf16, lm_head_bf16, out_logits_f32,
+    cdna::sybila_gemm_bf16_small_m(x_bf16, lm_head_bf16, out_logits_f32,
                              num_tokens, vocab_local, hidden_size,
                              /*out_is_f32=*/1, /*nt_weights=*/1, stream);
 }
 
-} // namespace sybila::kernels::gfx90a
+} // namespace sybila::kernels::cdna

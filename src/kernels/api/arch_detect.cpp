@@ -1,6 +1,5 @@
 #include "kernels/api/arch_detect.hpp"
 
-#include <algorithm>
 #include <cctype>
 #include <string>
 
@@ -35,6 +34,10 @@ ArchId arch_from_gcn_name(std::string_view gcn_arch_name) noexcept {
     if (base == "gfx90a") return ArchId::kGfx90a;
     if (base == "gfx942" || base == "gfx941" || base == "gfx940") return ArchId::kGfx942;
     if (base == "gfx950") return ArchId::kGfx950;
+    // CDNA1 (MI100 gfx908) lacks bf16_1k MFMA -> use portable generic/ baseline cleanly.
+    if (base == "gfx908" || base == "gfx906" || base == "gfx900") return ArchId::kGeneric;
+    // Any future CDNA generation (e.g. gfx95x, gfx96x, gfx97x) -> common proto-CDNA tier!
+    if (base.size() >= 6 && base.rfind("gfx9", 0) == 0) return ArchId::kCdna;
     if (base.rfind("gfx11", 0) == 0 || base.rfind("gfx12", 0) == 0) return ArchId::kRdna;
     return ArchId::kGeneric;
 }
@@ -42,6 +45,7 @@ ArchId arch_from_gcn_name(std::string_view gcn_arch_name) noexcept {
 const char* arch_id_name(ArchId id) noexcept {
     switch (id) {
         case ArchId::kGeneric: return "generic";
+        case ArchId::kCdna:    return "cdna";
         case ArchId::kGfx90a:  return "gfx90a";
         case ArchId::kGfx942:  return "gfx942";
         case ArchId::kGfx950:  return "gfx950";
@@ -60,7 +64,11 @@ bool parse_backend_mode(std::string_view text, BackendMode& out) noexcept {
         out = BackendMode::kGeneric;
         return true;
     }
-    if (s == "gfx90a" || s == "cdna2" || s == "mi250" || s == "mi250x") {
+    if (s == "cdna" || s == "proto-cdna" || s == "proto_cdna") {
+        out = BackendMode::kCdna;
+        return true;
+    }
+    if (s == "gfx90a" || s == "cdna2" || s == "mi250" || s == "mi250x" || s == "mi210") {
         out = BackendMode::kGfx90a;
         return true;
     }
@@ -102,6 +110,12 @@ bool is_arch_compiled(ArchId id) noexcept {
     switch (id) {
         case ArchId::kGeneric:
             return true;
+        case ArchId::kCdna:
+#ifdef SYBILA_ENABLE_ARCH_CDNA
+            return true;
+#else
+            return false;
+#endif
         case ArchId::kGfx90a:
 #ifdef SYBILA_ENABLE_ARCH_GFX90A
             return true;

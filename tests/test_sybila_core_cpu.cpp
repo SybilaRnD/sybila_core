@@ -499,13 +499,18 @@ void test_multirack_arch_detection_and_backend_parsing() {
     CHECK(arch_from_gcn_name("gfx90a:sramecc+:xnack-") == ArchId::kGfx90a, "gcn gfx90a with features -> kGfx90a");
     CHECK(arch_from_gcn_name("gfx942:sramecc+:xnack-") == ArchId::kGfx942, "gcn gfx942 -> kGfx942");
     CHECK(arch_from_gcn_name("gfx950") == ArchId::kGfx950, "gcn gfx950 -> kGfx950");
+    CHECK(arch_from_gcn_name("gfx960") == ArchId::kCdna, "future CDNA5 gfx960 -> kCdna");
+    CHECK(arch_from_gcn_name("gfx908") == ArchId::kGeneric, "CDNA1 MI100 gfx908 -> kGeneric");
     CHECK(arch_from_gcn_name("gfx1100") == ArchId::kRdna, "gcn gfx1100 -> kRdna");
     CHECK(arch_from_gcn_name("gfx1201") == ArchId::kRdna, "gcn gfx1201 -> kRdna");
-    CHECK(arch_from_gcn_name("gfx999_future") == ArchId::kGeneric, "unknown gcn -> kGeneric");
+    CHECK(arch_from_gcn_name("gfx999_future") == ArchId::kCdna, "future gfx9xx -> kCdna");
+    CHECK(arch_from_gcn_name("unknown_gpu") == ArchId::kGeneric, "unknown gcn -> kGeneric");
 
     BackendMode bm = BackendMode::kAuto;
     CHECK(parse_backend_mode("auto", bm) && bm == BackendMode::kAuto, "parse auto");
     CHECK(parse_backend_mode("generic", bm) && bm == BackendMode::kGeneric, "parse generic");
+    CHECK(parse_backend_mode("cdna", bm) && bm == BackendMode::kCdna, "parse cdna");
+    CHECK(parse_backend_mode("proto-cdna", bm) && bm == BackendMode::kCdna, "parse proto-cdna alias");
     CHECK(parse_backend_mode("MI250X", bm) && bm == BackendMode::kGfx90a, "parse mi250x alias");
     CHECK(parse_backend_mode("mi300x", bm) && bm == BackendMode::kGfx942, "parse mi300x alias");
     CHECK(parse_backend_mode("mi350x", bm) && bm == BackendMode::kGfx950, "parse mi350x alias");

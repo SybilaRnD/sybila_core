@@ -4415,7 +4415,7 @@ static inline void launch_mqa_mfma(
 // ============================================================================
 // Extern "C" Entry Points (Exact signatures matching include/sybila/ops.h)
 // ============================================================================
-namespace sybila::kernels::gfx90a {
+namespace sybila::kernels::cdna {
 
 void sybila_dsa_kv_insert(
     const void*    qkv_bf16,
@@ -4769,4 +4769,4 @@ void sybila_dsa_paged_mqa_prefill(
     }
 }
 
-} // namespace sybila::kernels::gfx90a
+} // namespace sybila::kernels::cdna

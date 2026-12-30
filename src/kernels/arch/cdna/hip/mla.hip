@@ -11,6 +11,7 @@
 //      dense_topk_pack, idx_wk, and race-free r=2 compressor prefill (>16 tokens).
 
 #include "sybila/ops.h"
+#include "kernels/core/arch_traits.cuh"
 
 #include <cfloat>
 #include <cmath>
@@ -2558,7 +2559,7 @@ void sparse_attn_decode_bk32_8w_kernel(
         __syncthreads();
         if (!s_is_last[0]) return;
 
-        asm volatile("buffer_wbinvl1_vol\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+        sybila::kernels::core::cdna_inv_l1_scalar();
 
         const uint32_t flags      = lds_load_vol(s_tail.flags);
         const int has_sink        = int(flags & 1u);
@@ -2837,7 +2838,7 @@ void mega_qrope_and_swa_insert_kernel(
 // ============================================================================
 // Extern "C" Entry Points (Exact signatures matching include/sybila/ops.h)
 // ============================================================================
-namespace sybila::kernels::gfx90a {
+namespace sybila::kernels::cdna {
 
 void sybila_mla_compressor_r2_pool_kv_insert(
     const float*   kv_score_f32,
@@ -3261,4 +3262,4 @@ void sybila_mla_qrope_swa_insert(
             block_size, blk_stride, cs_stride);
 }
 
-} // namespace sybila::kernels::gfx90a
+} // namespace sybila::kernels::cdna

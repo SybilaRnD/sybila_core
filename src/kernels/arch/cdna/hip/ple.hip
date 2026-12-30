@@ -525,7 +525,7 @@ void ple_gate_conv_add_norm_kernel(
 
 } // namespace sybila_ple_k
 
-namespace sybila::kernels::gfx90a {
+namespace sybila::kernels::cdna {
 
 void sybila_ple_hash_and_gather(
     const SybilaPleTablePtrs* tbl,
@@ -600,4 +600,4 @@ void sybila_ple_gate_conv_add_norm(
     );
 }
 
-} // namespace sybila::kernels::gfx90a
+} // namespace sybila::kernels::cdna

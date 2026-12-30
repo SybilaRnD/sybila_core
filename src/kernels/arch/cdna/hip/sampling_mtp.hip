@@ -2040,7 +2040,7 @@ void penalty_commit_sampled_kernel(
 // ============================================================================
 // C ABI Entry Points (include/sybila/ops.h Section A5)
 // ============================================================================
-namespace sybila::kernels::gfx90a {
+namespace sybila::kernels::cdna {
 
 void sybila_gather_selected_rows_bf16(
     const void* src_bf16, const int32_t* num_accepted, void* dst_bf16,
@@ -2278,4 +2278,4 @@ void sybila_penalty_commit_sampled(
         emitted_ids, num_accepted, req_slots, gen_token_counts, num_reqs, max_spec_stride, vocab_size);
 }
 
-} // namespace sybila::kernels::gfx90a
+} // namespace sybila::kernels::cdna

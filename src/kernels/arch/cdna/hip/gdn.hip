@@ -1379,7 +1379,7 @@ void gdn_wy_s4_fused_out_v4_128w_kernel(
 // ============================================================================
 // Extern "C" Entry Points (Exact signatures matching include/sybila/ops.h)
 // ============================================================================
-namespace sybila::kernels::gfx90a {
+namespace sybila::kernels::cdna {
 
 void sybila_gdn_fused_conv_delta(
     const void*    qkvz_ab_bf16,
@@ -1521,5 +1521,5 @@ void sybila_gdn_gated_rmsnorm_sigmoid(
         v_heads_local, eps);
 }
 
-} // namespace sybila::kernels::gfx90a
+} // namespace sybila::kernels::cdna
 

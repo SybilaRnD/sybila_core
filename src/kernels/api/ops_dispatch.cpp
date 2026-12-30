@@ -9,17 +9,21 @@ namespace sybila::kernels {
 
 namespace {
 
-constexpr size_t kNumArchSlots = 5;
+constexpr size_t kNumArchSlots = 6;
 
-OpTable                   g_tables[kNumArchSlots]{};
+OpTable                     g_tables[kNumArchSlots]{};
 std::atomic<const OpTable*> g_active_table{nullptr};
-std::atomic<ArchId>       g_active_arch{ArchId::kGeneric};
-std::atomic<ArchId>       g_detected_arch{ArchId::kGeneric};
-std::once_flag            g_init_once;
+std::atomic<ArchId>         g_active_arch{ArchId::kGeneric};
+std::atomic<ArchId>         g_detected_arch{ArchId::kGeneric};
+std::once_flag              g_init_once;
 
 size_t arch_index(ArchId id) noexcept {
     const size_t idx = static_cast<size_t>(id);
     return (idx < kNumArchSlots) ? idx : 0u;
+}
+
+bool is_cdna_family(ArchId id) noexcept {
+    return id == ArchId::kCdna || id == ArchId::kGfx90a || id == ArchId::kGfx942 || id == ArchId::kGfx950;
 }
 
 ArchId resolve_arch_for_mode(BackendMode mode, ArchId detected) noexcept {
@@ -27,22 +31,31 @@ ArchId resolve_arch_for_mode(BackendMode mode, ArchId detected) noexcept {
     switch (mode) {
         case BackendMode::kAuto:    target = detected; break;
         case BackendMode::kGeneric: target = ArchId::kGeneric; break;
+        case BackendMode::kCdna:    target = ArchId::kCdna; break;
         case BackendMode::kGfx90a:  target = ArchId::kGfx90a; break;
         case BackendMode::kGfx942:  target = ArchId::kGfx942; break;
         case BackendMode::kGfx950:  target = ArchId::kGfx950; break;
         case BackendMode::kRdna:    target = ArchId::kRdna; break;
     }
-    if (!is_arch_compiled(target)) {
-        return ArchId::kGeneric;
+    if (is_arch_compiled(target)) return target;
+    // Graceful 3-tier fallback: chip -> proto-CDNA -> generic!
+    if (is_cdna_family(target) && is_arch_compiled(ArchId::kCdna)) {
+        return ArchId::kCdna;
     }
-    return target;
+    return ArchId::kGeneric;
 }
 
 void init_all_tables_once() noexcept {
-    // Build all 5 immutable OpTables: always start from generic/, then overlay arch.
+    // Tier 0: populate 100% of every table from portable generic/
     for (size_t i = 0; i < kNumArchSlots; ++i) {
         register_generic_ops(g_tables[i]);
     }
+    // Tier 1: overlay proto-CDNA onto cdna + all CDNA chip tables
+    register_cdna_ops(g_tables[arch_index(ArchId::kCdna)]);
+    register_cdna_ops(g_tables[arch_index(ArchId::kGfx90a)]);
+    register_cdna_ops(g_tables[arch_index(ArchId::kGfx942)]);
+    register_cdna_ops(g_tables[arch_index(ArchId::kGfx950)]);
+    // Tier 2: overlay chip-specific accelerators
     register_gfx90a_ops(g_tables[arch_index(ArchId::kGfx90a)]);
     register_gfx942_ops(g_tables[arch_index(ArchId::kGfx942)]);
     register_gfx950_ops(g_tables[arch_index(ArchId::kGfx950)]);
@@ -81,7 +94,6 @@ const OpTable& active_ops() noexcept {
 
 int set_kernel_backend(std::string_view backend_name) noexcept {
     ensure_initialized();
-    // Refresh detected arch in case hipSetDevice() ran after library init.
     const ArchId detected = detect_current_device_arch();
     g_detected_arch.store(detected, std::memory_order_relaxed);
 
@@ -101,15 +113,17 @@ int set_kernel_backend(std::string_view backend_name) noexcept {
 
     if (mode != BackendMode::kAuto && mode != BackendMode::kGeneric) {
         ArchId req = ArchId::kGeneric;
-        if (mode == BackendMode::kGfx90a) req = ArchId::kGfx90a;
+        if (mode == BackendMode::kCdna) req = ArchId::kCdna;
+        else if (mode == BackendMode::kGfx90a) req = ArchId::kGfx90a;
         else if (mode == BackendMode::kGfx942) req = ArchId::kGfx942;
         else if (mode == BackendMode::kGfx950) req = ArchId::kGfx950;
         else if (mode == BackendMode::kRdna) req = ArchId::kRdna;
         if (!is_arch_compiled(req)) {
-            std::fprintf(stderr, "[sybila::kernels] WARNING: Backend '%s' not compiled in this build; falling back to generic\n",
-                         arch_id_name(req));
-            g_active_arch.store(ArchId::kGeneric, std::memory_order_relaxed);
-            g_active_table.store(&g_tables[arch_index(ArchId::kGeneric)], std::memory_order_release);
+            const ArchId fb = resolve_arch_for_mode(mode, detected);
+            std::fprintf(stderr, "[sybila::kernels] WARNING: Backend '%s' not compiled in this build; falling back to '%s'\n",
+                         arch_id_name(req), arch_id_name(fb));
+            g_active_arch.store(fb, std::memory_order_relaxed);
+            g_active_table.store(&g_tables[arch_index(fb)], std::memory_order_release);
             return -1;
         }
     }
@@ -142,9 +156,6 @@ ArchId detected_device_arch() noexcept {
 
 } // namespace sybila::kernels
 
-// ============================================================================
-// Public extern "C" C ABI Entry Points (include/sybila/ops.h)
-// ============================================================================
 extern "C" {
 
 int sybila_kernel_set_backend(const char* backend_name) {

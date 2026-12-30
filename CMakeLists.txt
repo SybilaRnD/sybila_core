@@ -98,20 +98,31 @@ list(REMOVE_DUPLICATES _clean_archs)
 set(SYBILA_RESOLVED_GPU_ARCHS "${_clean_archs}")
 
 set(SYBILA_ALL_ARCH_FLAGS "")
+set(SYBILA_HAS_ARCH_CDNA   FALSE)
 set(SYBILA_HAS_ARCH_GFX90A FALSE)
 set(SYBILA_HAS_ARCH_GFX942 FALSE)
 set(SYBILA_HAS_ARCH_GFX950 FALSE)
 set(SYBILA_HAS_ARCH_RDNA   FALSE)
+set(SYBILA_CDNA_ARCHS      "")
 set(SYBILA_RDNA_ARCHS      "")
 
 foreach(_a IN LISTS SYBILA_RESOLVED_GPU_ARCHS)
     list(APPEND SYBILA_ALL_ARCH_FLAGS "--offload-arch=${_a}")
     if(_a STREQUAL "gfx90a")
         set(SYBILA_HAS_ARCH_GFX90A TRUE)
+        set(SYBILA_HAS_ARCH_CDNA   TRUE)
+        list(APPEND SYBILA_CDNA_ARCHS "${_a}")
     elseif(_a MATCHES "^gfx94[012]$")
         set(SYBILA_HAS_ARCH_GFX942 TRUE)
+        set(SYBILA_HAS_ARCH_CDNA   TRUE)
+        list(APPEND SYBILA_CDNA_ARCHS "${_a}")
     elseif(_a STREQUAL "gfx950")
         set(SYBILA_HAS_ARCH_GFX950 TRUE)
+        set(SYBILA_HAS_ARCH_CDNA   TRUE)
+        list(APPEND SYBILA_CDNA_ARCHS "${_a}")
+    elseif(_a MATCHES "^gfx9[5-9][0-9a-z]+$")
+        set(SYBILA_HAS_ARCH_CDNA   TRUE)
+        list(APPEND SYBILA_CDNA_ARCHS "${_a}")
     elseif(_a MATCHES "^gfx1[12][0-9a-z]*$")
         set(SYBILA_HAS_ARCH_RDNA TRUE)
         list(APPEND SYBILA_RDNA_ARCHS "${_a}")
@@ -119,6 +130,9 @@ foreach(_a IN LISTS SYBILA_RESOLVED_GPU_ARCHS)
 endforeach()
 
 set(SYBILA_ARCH_DEFINES "")
+if(SYBILA_HAS_ARCH_CDNA)
+    list(APPEND SYBILA_ARCH_DEFINES "-DSYBILA_ENABLE_ARCH_CDNA=1")
+endif()
 if(SYBILA_HAS_ARCH_GFX90A)
     list(APPEND SYBILA_ARCH_DEFINES "-DSYBILA_ENABLE_ARCH_GFX90A=1")
 endif()
@@ -133,7 +147,7 @@ if(SYBILA_HAS_ARCH_RDNA)
 endif()
 
 message(STATUS "[sybila_core] Target GPU architectures : ${SYBILA_RESOLVED_GPU_ARCHS}")
-message(STATUS "[sybila_core] Arch backend modules     : gfx90a=${SYBILA_HAS_ARCH_GFX90A} gfx942=${SYBILA_HAS_ARCH_GFX942} gfx950=${SYBILA_HAS_ARCH_GFX950} rdna=${SYBILA_HAS_ARCH_RDNA}")
+message(STATUS "[sybila_core] Arch backend tiers       : cdna=${SYBILA_HAS_ARCH_CDNA} (${SYBILA_CDNA_ARCHS}) gfx90a=${SYBILA_HAS_ARCH_GFX90A} gfx942=${SYBILA_HAS_ARCH_GFX942} gfx950=${SYBILA_HAS_ARCH_GFX950} rdna=${SYBILA_HAS_ARCH_RDNA}")
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
@@ -185,10 +199,12 @@ set(SYBILA_GENERIC_HIP_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/vision/vision_kernels.hip
 )
 
+file(GLOB SYBILA_CDNA_HIP_SRCS   CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/cdna/hip/*.hip")
 file(GLOB SYBILA_GFX90A_HIP_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/hip/*.hip")
 file(GLOB SYBILA_GFX942_HIP_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx942/hip/*.hip")
 file(GLOB SYBILA_GFX950_HIP_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx950/hip/*.hip")
 file(GLOB SYBILA_RDNA_HIP_SRCS   CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/rdna/hip/*.hip")
+list(SORT SYBILA_CDNA_HIP_SRCS)
 list(SORT SYBILA_GFX90A_HIP_SRCS)
 list(SORT SYBILA_GFX942_HIP_SRCS)
 list(SORT SYBILA_GFX950_HIP_SRCS)
@@ -198,6 +214,7 @@ set(SYBILA_KERNEL_API_CPP_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/arch_detect.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/ops_dispatch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/register_generic.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/cdna/register_cdna.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/register_gfx90a.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx942/register_gfx942.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx950/register_gfx950.cpp
@@ -256,7 +273,18 @@ if(HIPCC_EXECUTABLE AND EXISTS "${SYBILA_EARLY_ENV_SRC}" AND _generic_present)
         sybila_add_hip_obj("${_gsrc}" "${SYBILA_ALL_ARCH_FLAGS}" "" "generic")
     endforeach()
 
-    # 3. Arch-specific overrides (each compiled ONLY for its matching ISA!):
+    # 3. Tier-1 proto-CDNA Wave64+MFMA baseline (compiled for ALL CDNA2+ archs: gfx90a/942/950/96x):
+    if(SYBILA_HAS_ARCH_CDNA AND SYBILA_CDNA_ARCHS)
+        set(_cdna_flags "")
+        foreach(_ca IN LISTS SYBILA_CDNA_ARCHS)
+            list(APPEND _cdna_flags "--offload-arch=${_ca}")
+        endforeach()
+        foreach(_csrc IN LISTS SYBILA_CDNA_HIP_SRCS)
+            sybila_add_hip_obj("${_csrc}" "${_cdna_flags}" "-mllvm;--amdgpu-kernarg-preload-count=16" "cdna")
+        endforeach()
+    endif()
+
+    # 4. Tier-2 chip-specific overrides (each compiled ONLY for its matching ISA!):
     if(SYBILA_HAS_ARCH_GFX90A)
         foreach(_asrc IN LISTS SYBILA_GFX90A_HIP_SRCS)
             sybila_add_hip_obj("${_asrc}" "--offload-arch=gfx90a" "-mllvm;--amdgpu-kernarg-preload-count=16" "gfx90a")

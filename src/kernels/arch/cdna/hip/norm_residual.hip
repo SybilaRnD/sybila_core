@@ -25,6 +25,7 @@
 // ============================================================================
 
 #include "sybila/ops.h"
+#include "kernels/core/arch_traits.cuh"
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
@@ -2245,7 +2246,7 @@ void mhc_prenorm_sinkhorn_zlds_kernel(
     __syncthreads();
     if (!s_is_last) return;
 
-    asm volatile("buffer_wbinvl1_vol" ::: "memory");
+    sybila::kernels::core::cdna_inv_l1();
     __shared__ float s_tot[16][25];
     for (int idx = tid; idx < T25; idx += 384) {
         float sum = partial[idx];
@@ -2442,7 +2443,7 @@ void mhc_aux_mean_store_bf16_kernel(
 // C ABI Entry Points (include/sybila/ops.h Section A4)
 // ============================================================================
 
-namespace sybila::kernels::gfx90a {
+namespace sybila::kernels::cdna {
 
 void sybila_rmsnorm_bf16(
     const void* x_bf16, const void* weight_bf16, void* out_bf16,
@@ -2730,8 +2731,8 @@ void sybila_wide_dual_read_rmsnorm(
             reinterpret_cast<uint4*>(out2_bf16),
             num_tokens, eps);
     } else {
-        gfx90a::sybila_wide_read_rmsnorm(streams_bf16, read_logit1_bf16, norm_w1_bf16, out1_bf16, num_tokens, hidden_size, eps, stream);
-        gfx90a::sybila_wide_read_rmsnorm(streams_bf16, read_logit2_bf16, norm_w2_bf16, out2_bf16, num_tokens, hidden_size, eps, stream);
+        cdna::sybila_wide_read_rmsnorm(streams_bf16, read_logit1_bf16, norm_w1_bf16, out1_bf16, num_tokens, hidden_size, eps, stream);
+        cdna::sybila_wide_read_rmsnorm(streams_bf16, read_logit2_bf16, norm_w2_bf16, out2_bf16, num_tokens, hidden_size, eps, stream);
     }
 }
 
@@ -2932,7 +2933,7 @@ void sybila_qwen4_mtp_input_fuse(
     int32_t num_tokens, int32_t vocab_size, hipStream_t stream
 ) {
     if (num_tokens <= 0 || vocab_size <= 0) return;
-    gfx90a::sybila_qwen4_mtp_pre_fc_norms(
+    cdna::sybila_qwen4_mtp_pre_fc_norms(
         next_ids, embed_weight, visual_embeds_bf16, vis_map,
         hc_hidden_bf16, norm_embed_w, norm_hidden_w,
         scratch_embed_bf16, scratch_hn_bf16, num_tokens, vocab_size, stream);
@@ -2947,7 +2948,7 @@ void sybila_qwen4_mtp_input_fuse(
         num_tokens);
 
     if (mtp_attn_hc_norm_w != nullptr && h_norm_out_bf16 != nullptr) {
-        gfx90a::sybila_gemma_rmsnorm_bf16(
+        cdna::sybila_gemma_rmsnorm_bf16(
             h_out_bf16, mtp_attn_hc_norm_w, h_norm_out_bf16,
             num_tokens, 8192, 2048, 1.0e-6f, stream);
     }
@@ -3041,4 +3042,4 @@ void sybila_mhc_aux_mean_store_bf16(
         num_tokens, hidden_size, aux_slot);
 }
 
-} // namespace sybila::kernels::gfx90a
+} // namespace sybila::kernels::cdna

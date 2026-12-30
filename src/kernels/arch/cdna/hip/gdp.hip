@@ -1585,7 +1585,7 @@ void gdp_wy_s4_fused_out_bf16_kernel(
 // ============================================================================
 // Extern "C" Entry Points (Exact signatures matching include/sybila/ops.h)
 // ============================================================================
-namespace sybila::kernels::gfx90a {
+namespace sybila::kernels::cdna {
 
 void sybila_gdp_fused_conv_householder(
     const void*    qkvz_ab_bf16,
@@ -1813,4 +1813,4 @@ void sybila_gdp_gated_rmsnorm_oproj_fused(
             norm_u16, proj_u4, out_u16, heads_local, hidden_size, eps);
 }
 
-} // namespace sybila::kernels::gfx90a
+} // namespace sybila::kernels::cdna

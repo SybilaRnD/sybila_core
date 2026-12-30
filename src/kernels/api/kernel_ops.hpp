@@ -1,13 +1,11 @@
 #pragma once
 
 // ============================================================================
-// sybila_core: Runtime Kernel Dispatch Table (OpTable)
+// sybila_core: 3-Tier Runtime Kernel Dispatch Table (OpTable)
 //
-// Architecture-agnostic contract separating models from ISA backends:
-//   1. OpTable is populated 100% by generic/ (portable pure HIP baseline).
-//   2. Detected arch/<id>/ overlays its specialized turbo slots on top.
-//   3. Every public extern "C" sybila_*() forwards through a lock-free atomic
-//      OpTable pointer -> ~0.3 ns dispatch overhead, instant live A/B switching!
+//   Tier 0: generic/  (100% portable pure HIP, Wave32+64, any GPU)
+//   Tier 1: arch/cdna (proto-CDNA Wave64+MFMA baseline for ALL CDNA2/3/4/5+)
+//   Tier 2: arch/{gfx90a,gfx942,gfx950,rdna} (chip-specific overrides)
 // ============================================================================
 
 #include "sybila/ops.h"
@@ -147,26 +145,23 @@ struct OpTable {
     CppFnPtrT<decltype(::sybila_vision_aligner_unfold_3x3_bf16)> vision_aligner_unfold_3x3_bf16 = nullptr;
 };
 
-// Lock-free active OpTable accessor (lazy-initializes on first call).
 const OpTable& active_ops() noexcept;
 
-// Runtime backend selection ("auto", "generic", "gfx90a", "gfx942", "gfx950", "rdna").
 int         set_kernel_backend(std::string_view backend_name) noexcept;
 const char* active_backend_name() noexcept;
 const char* detected_arch_name() noexcept;
 ArchId      active_backend_arch() noexcept;
 ArchId      detected_device_arch() noexcept;
 
-// Backend registration hooks (each arch overlays only the slots it accelerates).
+// 3-tier registration hooks: generic -> cdna -> chip-specific
 void register_generic_ops(OpTable& table) noexcept;
+void register_cdna_ops(OpTable& table) noexcept;
 void register_gfx90a_ops(OpTable& table) noexcept;
 void register_gfx942_ops(OpTable& table) noexcept;
 void register_gfx950_ops(OpTable& table) noexcept;
 void register_rdna_ops(OpTable& table) noexcept;
 
-// ----------------------------------------------------------------------------
-// 100% Portable Generic Pure-HIP Baseline Declarations (all 114 ops)
-// ----------------------------------------------------------------------------
+// Tier 0: Portable Generic Pure-HIP Baseline (all 116 ops)
 namespace generic {
 void sybila_xgmi_barrier(const SybilaXgmiPeers* peers, hipStream_t stream);
 void sybila_xgmi_allreduce(const SybilaXgmiPeers* peers, const void* partial_in, int32_t in_is_f32, const void* extra_bf16, int32_t extra_before_ar, void* out_bf16, int32_t num_tokens, int32_t dim, uint64_t* seq_counter_dev, hipStream_t stream);
@@ -286,11 +281,9 @@ void sybila_vision_patch_merge_unfold_bf16(const void* in_bf16, void* out_bf16, 
 void sybila_vision_aligner_unfold_3x3_bf16(const void* in_bf16, void* out_bf16, int32_t grid_h, int32_t grid_w, int32_t dim, hipStream_t stream);
 } // namespace generic
 
-// ----------------------------------------------------------------------------
-// CDNA2 (MI250 / gfx90a) Turbo Override Declarations (103 compute/arch ops)
-// ----------------------------------------------------------------------------
-#ifdef SYBILA_ENABLE_ARCH_GFX90A
-namespace gfx90a {
+// Tier 1: Common Proto-CDNA Wave64 + MFMA Baseline (105 compute/arch ops)
+#ifdef SYBILA_ENABLE_ARCH_CDNA
+namespace cdna {
 void sybila_xgmi_barrier(const SybilaXgmiPeers* peers, hipStream_t stream);
 void sybila_xgmi_allreduce(const SybilaXgmiPeers* peers, const void* partial_in, int32_t in_is_f32, const void* extra_bf16, int32_t extra_before_ar, void* out_bf16, int32_t num_tokens, int32_t dim, uint64_t* seq_counter_dev, hipStream_t stream);
 void sybila_xgmi_allgather(const SybilaXgmiPeers* peers, const void* src_bf16, void* dst_bf16, int32_t num_tokens, int32_t cols_per_rank, int32_t gather_dim, uint64_t* seq_counter_dev, hipStream_t stream);
@@ -396,7 +389,7 @@ void sybila_mla_sparse_attn_decode(const void* q_ptr, const void* main_cache, co
 void sybila_mla_qrope_swa_insert(void* q_bf16, const void* kv_bf16, void* swa_cache, const int64_t* swa_slots, const int64_t* positions, const float* cos_sin, int32_t num_tokens, int32_t block_size, int64_t blk_stride, int64_t cs_stride, hipStream_t stream);
 void sybila_engram_gate_local(const void* residual_4h_bf16, const void* kv_local_bf16, const void* q_weight_bf16, const void* k_weight_bf16, void* send_buf_bf16, int32_t num_tokens, int32_t tp_rank, hipStream_t stream);
 void sybila_engram_gate_finish(void* residual_4h_bf16, const void* gathered_bf16, const uint8_t* token_mask, int32_t num_tokens, float rms_eps, hipStream_t stream);
-} // namespace gfx90a
+} // namespace cdna
 #endif
 
 } // namespace sybila::kernels

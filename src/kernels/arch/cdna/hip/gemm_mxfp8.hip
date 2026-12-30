@@ -1221,7 +1221,7 @@ static void dispatch_mxfp8_small_m_impl(
 // ============================================================================
 // C ABI Entry Points (include/sybila/ops.h Section A2)
 // ============================================================================
-namespace sybila::kernels::gfx90a {
+namespace sybila::kernels::cdna {
 
 void sybila_gemm_mxfp8_small_m(
     const void*    A_bf16,
@@ -1377,4 +1377,4 @@ void sybila_lm_head_mxfp8_logits_f32(
         num_tokens, vocab_local, hidden_size, 16.0f, 0.0625f, stream);
 }
 
-} // namespace sybila::kernels::gfx90a
+} // namespace sybila::kernels::cdna

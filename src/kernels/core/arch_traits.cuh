@@ -2,8 +2,8 @@
 
 // ============================================================================
 // sybila_core: Compile-Time GPU Architecture Traits (Multi-Rack HIP Core)
-// Supports CDNA2 (gfx90a), CDNA3 (gfx942), CDNA4 (gfx950), RDNA3/4 (gfx11/12).
-// ZERO inline ASM — safe for every AMDGPU target and host translation unit.
+// Supports CDNA1 (gfx908), CDNA2 (gfx90a), CDNA3 (gfx942), CDNA4 (gfx950),
+// future CDNA5+ (gfx9xx), and RDNA3/4 (gfx11/12).
 // ============================================================================
 
 #include <cstdint>
@@ -22,6 +22,12 @@ inline constexpr int kWarpSize = 64;
 inline constexpr int kWarpMask  = kWarpSize - 1;
 inline constexpr int kWarpShift = (kWarpSize == 64) ? 6 : 5;
 inline constexpr int kLdsBytes  = 65536;
+
+#if defined(__gfx908__)
+inline constexpr bool kIsCdna1 = true;
+#else
+inline constexpr bool kIsCdna1 = false;
+#endif
 
 #if defined(__gfx90a__)
 inline constexpr bool kIsCdna2 = true;
@@ -47,6 +53,8 @@ inline constexpr bool kIsRdna = true;
 inline constexpr bool kIsRdna = false;
 #endif
 
+inline constexpr bool kIsCdna         = kIsCdna1 || kIsCdna2 || kIsCdna3 || kIsCdna4;
+inline constexpr bool kHasMfmaBf16_1k = kIsCdna2 || kIsCdna3 || kIsCdna4;
 inline constexpr bool kHasNativeFp8   = kIsCdna3 || kIsCdna4;
 inline constexpr bool kHasNativeMxfp4 = kIsCdna4;
 
@@ -61,6 +69,34 @@ __device__ __forceinline__ void device_fence() {
 
 __device__ __forceinline__ void system_fence() {
     __threadfence_system();
+}
+
+// CDNA cross-generation cache-coherency helpers:
+//   - On gfx90a (CDNA2): emits exact battle-tested inline ASM (0-cycle regression!)
+//   - On gfx942 (CDNA3), gfx950 (CDNA4), and future CDNA5+: uses portable HIP
+//     fences so LLVM emits native target cache-control (buffer_inv sc0 sc1 / etc.).
+__device__ __forceinline__ void cdna_inv_l1() {
+#if defined(__gfx90a__)
+    asm volatile("buffer_wbinvl1_vol" ::: "memory");
+#else
+    __threadfence();
+#endif
+}
+
+__device__ __forceinline__ void cdna_inv_l1_scalar() {
+#if defined(__gfx90a__)
+    asm volatile("buffer_wbinvl1_vol\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+#else
+    __threadfence();
+#endif
+}
+
+__device__ __forceinline__ void cdna_inv_l2_l1() {
+#if defined(__gfx90a__)
+    asm volatile("buffer_invl2\n\tbuffer_wbinvl1_vol\n\ts_waitcnt vmcnt(0)" ::: "memory");
+#else
+    __threadfence_system();
+#endif
 }
 
 // Portable spin-loop backoff hint (zero target-specific inline ASM).

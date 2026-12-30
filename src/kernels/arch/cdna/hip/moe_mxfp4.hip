@@ -2405,7 +2405,7 @@ void moe_mxfp4_grouped_swiglu_fp16_kernel(
 // ============================================================================
 // C ABI Entry Points (include/sybila/ops.h Section A3)
 // ============================================================================
-namespace sybila::kernels::gfx90a {
+namespace sybila::kernels::cdna {
 
 void sybila_moe_router_topk(
     const void*  x_bf16,
@@ -2510,7 +2510,7 @@ void sybila_moe_router_topk10_down_fused(
     }
 
     // Fallback for any other T (e.g., 5, 6, 7, >8)
-    gfx90a::sybila_moe_router_topk(
+    cdna::sybila_moe_router_topk(
         x_bf16, gate_w_bf16, router_biases_f32, topk_ids, topk_weights,
         num_tokens, 3072, 512, 10, SYBILA_ROUTER_NORM_SIGMOID_BIAS, 1, routed_scale, stream);
     sybila_gemm_bf16_small_m(
@@ -2816,4 +2816,4 @@ void sybila_moe_mxfp4_grouped_w2_reduce(
     }
 }
 
-} // namespace sybila::kernels::gfx90a
+} // namespace sybila::kernels::cdna

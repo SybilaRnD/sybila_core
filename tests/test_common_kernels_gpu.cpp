@@ -1278,6 +1278,12 @@ void test_multirack_backend_dispatch(std::mt19937& rng) {
     sybila_gemm_bf16_small_m(dX.ptr, dB.ptr, dGemmGen.ptr, T, N, H, 1, 0, nullptr);
     HIP_CHECK(hipDeviceSynchronize());
 
+    CHECK(sybila_kernel_set_backend("cdna") == 0, "switch backend -> cdna (Tier 1 proto-CDNA)");
+    CHECK(std::string(sybila_kernel_active_backend()) == "cdna", "active_backend == cdna");
+    sybila_rmsnorm_bf16(dX.ptr, dW.ptr, dOutArch.ptr, T, H, 1e-5f, nullptr);
+    sybila_gemm_bf16_small_m(dX.ptr, dB.ptr, dGemmArch.ptr, T, N, H, 1, 0, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+
     CHECK(sybila_kernel_set_backend("auto") == 0, "switch backend -> auto");
     sybila_rmsnorm_bf16(dX.ptr, dW.ptr, dOutArch.ptr, T, H, 1e-5f, nullptr);
     sybila_gemm_bf16_small_m(dX.ptr, dB.ptr, dGemmArch.ptr, T, N, H, 1, 0, nullptr);
