@@ -44,6 +44,7 @@ struct ServerOpts {
     std::string profile_file;
     std::string model_dir;
     std::string opt_dir;
+    std::string kernel_backend    = "auto";
     std::string served_model_name;
     std::string host              = "0.0.0.0";
     int         port              = 8001;
@@ -215,6 +216,7 @@ inline bool select_safe_default_devices(
 inline void apply_preset_to_server_opts(const PresetConfig& p, ServerOpts& o) {
     if (p.model_dir)             o.model_dir             = *p.model_dir;
     if (p.opt_dir)               o.opt_dir               = *p.opt_dir;
+    if (p.kernel_backend)        o.kernel_backend        = *p.kernel_backend;
     if (p.served_model_name)     o.served_model_name     = *p.served_model_name;
     if (p.host)                  o.host                  = *p.host;
     if (p.port)                  o.port                  = *p.port;
@@ -454,6 +456,7 @@ inline bool parse_server_args(
         }
         else if (a == "--model" || a == "--model-dir") { auto* v = need(a.c_str()); if (!v) return false; o.model_dir = v; }
         else if (a == "--opt-dir") { auto* v = need("--opt-dir"); if (!v) return false; o.opt_dir = v; }
+        else if (a == "--kernel-backend") { auto* v = need("--kernel-backend"); if (!v) return false; o.kernel_backend = v; }
         else if (a == "--served-model-name") { auto* v = need("--served-model-name"); if (!v) return false; o.served_model_name = v; }
         else if (a == "--host") { auto* v = need("--host"); if (!v) return false; o.host = v; }
         else if (a == "--port") { auto* v = need("--port"); if (!v) return false; o.port = std::atoi(v); }

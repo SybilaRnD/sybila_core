@@ -31,8 +31,24 @@ extern "C" {
 //     preceded by `asm volatile("s_waitcnt vmcnt(0)" ::: "memory");`
 //   - Zero buffer_invl2 inside spin loops; use __builtin_nontemporal_{load,store}
 //   - 64-bit wrap-free monotonic counters (uint64_t) for xGMI & burst rings
-//   - src/kernels/common/early_rocm_env.hip linked FIRST -> .init_array[0]
+//   - src/kernels/core/early_rocm_env.hip linked FIRST -> .init_array[0]
 // ============================================================================
+
+// ============================================================================
+// SECTION 0: RUNTIME KERNEL BACKEND INTROSPECTION & DISPATCH CONTROL
+// ============================================================================
+
+// Select active kernel backend at runtime ("auto", "generic", "gfx90a",
+// "gfx942", "gfx950", "rdna"). Passing NULL or "" re-evaluates
+// $SYBILA_KERNEL_BACKEND (defaulting to "auto").
+// Returns 0 on success, -1 if backend_name is invalid or unavailable.
+int sybila_kernel_set_backend(const char* backend_name);
+
+// Returns active backend name ("generic", "gfx90a", "gfx942", "gfx950", "rdna").
+const char* sybila_kernel_active_backend(void);
+
+// Returns detected GPU architecture family name from hipDeviceProp_t::gcnArchName.
+const char* sybila_kernel_detected_arch(void);
 
 // ============================================================================
 // SECTION A: COMMON KERNEL PRIMITIVES (@uni-kernels)

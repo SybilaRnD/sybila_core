@@ -2886,7 +2886,7 @@ static inline bool host_ring_decode_ok(const SybilaXgmiPeers* p) {
 // ============================================================================
 // C ABI Entry Points (include/sybila/ops.h Section A1)
 // ============================================================================
-extern "C" {
+namespace sybila::kernels::gfx90a {
 
 void sybila_xgmi_barrier(const SybilaXgmiPeers* peers, hipStream_t stream) {
     if (!sybila_xgmi::host_valid_peers(peers)) return;
@@ -3467,4 +3467,4 @@ void sybila_xgmi_ar_mhc_combine_norm(
     }
 }
 
-} // extern "C"
+} // namespace sybila::kernels::gfx90a

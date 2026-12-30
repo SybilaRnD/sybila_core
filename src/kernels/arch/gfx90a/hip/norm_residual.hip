@@ -2442,7 +2442,7 @@ void mhc_aux_mean_store_bf16_kernel(
 // C ABI Entry Points (include/sybila/ops.h Section A4)
 // ============================================================================
 
-extern "C" {
+namespace sybila::kernels::gfx90a {
 
 void sybila_rmsnorm_bf16(
     const void* x_bf16, const void* weight_bf16, void* out_bf16,
@@ -3041,4 +3041,4 @@ void sybila_mhc_aux_mean_store_bf16(
         num_tokens, hidden_size, aux_slot);
 }
 
-} // extern "C"
+} // namespace sybila::kernels::gfx90a

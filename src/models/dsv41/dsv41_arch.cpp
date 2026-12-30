@@ -1070,17 +1070,31 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             }
         }
 
-        // Optional Level-3 HSACO fast-path module discovery (never required!)
-        if (ctx.cfg.enable_hsaco && !ctx.cfg.opt_dir.empty()) {
-            const std::filesystem::path p_fp8 = std::filesystem::path(ctx.cfg.opt_dir) / "dsv41_mxfp8_bundle.hsaco";
-            const std::filesystem::path p_bf  = std::filesystem::path(ctx.cfg.opt_dir) / "dsv41_bf16_bundle.hsaco";
-            if (std::filesystem::exists(p_fp8) &&
-                hipModuleLoad(&W.hsaco.mod_mxfp8, p_fp8.c_str()) == hipSuccess) {
-                W.hsaco.active = true;
-            }
-            if (std::filesystem::exists(p_bf) &&
-                hipModuleLoad(&W.hsaco.mod_bf16, p_bf.c_str()) == hipSuccess) {
-                W.hsaco.active = true;
+        // Self-contained Level-3 HSACO fast-path module discovery (auto-discovers
+        // <bin_dir>/hsaco/<arch>/ or $SYBILA_HSACO_DIR or explicit --opt-dir; never required!)
+        if (ctx.cfg.enable_hsaco) {
+            const std::string arch_name = sybila_kernel_active_backend();
+            const std::string hdir = sybila::hsaco::resolve_hsaco_dir(arch_name, ctx.cfg.opt_dir);
+            if (!hdir.empty()) {
+                W.hsaco.resolved_dir = hdir;
+                const std::filesystem::path p_fp8 = std::filesystem::path(hdir) / "dsv41_mxfp8_bundle.hsaco";
+                const std::filesystem::path p_bf  = std::filesystem::path(hdir) / "dsv41_bf16_bundle.hsaco";
+                if (std::filesystem::exists(p_fp8) &&
+                    hipModuleLoad(&W.hsaco.mod_mxfp8, p_fp8.c_str()) == hipSuccess) {
+                    W.hsaco.active = true;
+                }
+                if (std::filesystem::exists(p_bf) &&
+                    hipModuleLoad(&W.hsaco.mod_bf16, p_bf.c_str()) == hipSuccess) {
+                    W.hsaco.active = true;
+                }
+                if (!W.hsaco.active) {
+                    auto reg = std::make_unique<sybila::hsaco::HsacoRegistry>();
+                    const size_t n_loaded = reg->load_all_in_dir(hdir);
+                    if (n_loaded > 0) {
+                        W.hsaco.registry = std::move(reg);
+                        W.hsaco.active   = true;
+                    }
+                }
             }
         }
     });
@@ -1266,6 +1280,7 @@ void Dsv41Arch::free_resources(GpuContext& ctx) {
             free_fp8(D.wq_a); free_fp8(D.wkv); free_fp8(D.wq_b); free_fp8(D.wo_a); free_fp8(D.wo_b);
             free_fp8(D.ffn_w13); free_fp8(D.ffn_w2);
         }
+        if (W.hsaco.registry)  { W.hsaco.registry->unload_all(); W.hsaco.registry.reset(); }
         if (W.hsaco.mod_mxfp8) { (void)hipModuleUnload(W.hsaco.mod_mxfp8); W.hsaco.mod_mxfp8 = nullptr; }
         if (W.hsaco.mod_bf16)  { (void)hipModuleUnload(W.hsaco.mod_bf16);  W.hsaco.mod_bf16  = nullptr; }
         W = RankWeights{};

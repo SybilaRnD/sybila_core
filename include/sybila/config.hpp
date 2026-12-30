@@ -401,7 +401,8 @@ inline constexpr StageLayerRange layer_range_for_stage(int num_layers, int pp_si
 
 struct EngineConfig {
     std::string model_dir;
-    std::string opt_dir;                                // optional HSACO / prepack dir (DSV4.1)
+    std::string opt_dir;                                // optional HSACO dir override (auto-discovered by default)
+    std::string kernel_backend = "auto";                // auto | generic | gfx90a | gfx942 | gfx950 | rdna
     ModelFamily force_family = ModelFamily::kUnknown;   // auto-detect when kUnknown
 
     int tp_size = 2;                                    // intra-stage TP: 1, 2, 4, or 8

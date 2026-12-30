@@ -10,7 +10,7 @@
 namespace sybila::hsaco {
 
 // ============================================================================
-// Packed Level-3 AMDGCN .hsaco KernArgs Structs (DSV4.1 opt_v5_w19 / v21 / v22)
+// Packed Level-3 AMDGCN .hsaco KernArgs Structs (DSV4.1 v20 / v21 / v22)
 // Every struct matches the exact .kernarg_segment_size of the assembled .hsaco.
 // ============================================================================
 
@@ -129,6 +129,20 @@ struct __attribute__((packed)) DecodeBf16Args {
 static_assert(sizeof(DecodeBf16Args) == 32, "DecodeBf16Args must be 32 bytes");
 
 // ============================================================================
+// Self-Contained HSACO Directory Auto-Discovery (Zero --opt-dir Required!)
+// Search priority:
+//   1. explicit_opt_dir/<arch_name> then explicit_opt_dir (if non-empty)
+//   2. $SYBILA_HSACO_DIR/<arch_name> then $SYBILA_HSACO_DIR
+//   3. <dir_of_libsybila_core.so>/hsaco/<arch_name>
+//   4. <dir_of_executable>/hsaco/<arch_name>
+//   5. ./hsaco/<arch_name>
+// Returns the first existing directory containing at least one *.hsaco file,
+// or empty string if none is found (never fatal).
+// ============================================================================
+std::string resolve_hsaco_dir(const std::string& arch_name,
+                              const std::string& explicit_opt_dir = "");
+
+// ============================================================================
 // Per-Device Level-3 .hsaco Module Registry (100% HIPGraph-Safe!)
 // ============================================================================
 
@@ -150,6 +164,9 @@ public:
 
     // Load every `<dir>/<stem>.hsaco` from a list of stems; returns count loaded (non-fatal for missing optional stems).
     size_t load_many(const std::string& dir, const std::vector<std::string>& stems);
+
+    // Discover and load every `*.hsaco` inside `dir` (symbol name = file stem); returns count loaded.
+    size_t load_all_in_dir(const std::string& dir);
 
     // Lookup a loaded kernel function by stem (returns nullptr if not loaded).
     hipFunction_t get(const std::string& stem) const noexcept;

@@ -8,12 +8,21 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # ============================================================================
-# ROCm / HIP Toolchain (Bare-Metal Linux + MI250 / gfx90a)
+# ROCm / HIP Multi-Rack Toolchain
+# Supports MI250 (gfx90a), MI300X (gfx942), MI350X (gfx950), RDNA3/4 (gfx11/12).
+#
+# Usage:
+#   cmake -B build -G Ninja                                    # auto-detect via rocminfo
+#   cmake -B build -G Ninja -DSYBILA_GPU_ARCHS="gfx90a;gfx942" # fat multi-rack binary
+#   cmake -B build -G Ninja -DSYBILA_GPU_ARCHS=gfx950          # single target rack
+#
 # IRON COMPILER RULES:
 #   NEVER -ffast-math, NEVER -fgpu-flush-denormals-to-zero, NEVER :xnack-!
 # ============================================================================
 set(ROCM_PATH "/opt/rocm" CACHE PATH "Path to ROCm installation")
-set(GPU_ARCH "gfx90a" CACHE STRING "AMDGPU target offload architecture")
+set(GPU_ARCH "" CACHE STRING "Legacy single-arch override (prefer SYBILA_GPU_ARCHS)")
+set(SYBILA_GPU_ARCHS "native" CACHE STRING "Target AMDGPU archs ('native' or semicolon-separated list)")
+option(SYBILA_BUILD_HSACO "Auto-build AMDGCN .hsaco microkernels via asm_gen" ON)
 
 find_program(HIPCC_EXECUTABLE
     NAMES hipcc
@@ -21,8 +30,98 @@ find_program(HIPCC_EXECUTABLE
     PATH_SUFFIXES bin
 )
 
+find_program(ROCMINFO_EXECUTABLE
+    NAMES rocminfo
+    HINTS "${ROCM_PATH}/bin" ENV ROCM_PATH
+    PATH_SUFFIXES bin
+)
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+
 set(ROCM_INCLUDE_DIR "${ROCM_PATH}/include")
 set(ROCM_LIB_DIR "${ROCM_PATH}/lib")
+
+# Resolve SYBILA_GPU_ARCHS -> SYBILA_RESOLVED_GPU_ARCHS
+if(NOT GPU_ARCH STREQUAL "")
+    set(SYBILA_RESOLVED_GPU_ARCHS "${GPU_ARCH}")
+elseif(SYBILA_GPU_ARCHS STREQUAL "native")
+    set(_detected_archs "")
+    if(ROCMINFO_EXECUTABLE)
+        execute_process(
+            COMMAND "${ROCMINFO_EXECUTABLE}"
+            OUTPUT_VARIABLE _rocminfo_out
+            ERROR_QUIET
+            RESULT_VARIABLE _rocminfo_rc
+            TIMEOUT 10
+        )
+        if(_rocminfo_rc EQUAL 0)
+            string(REGEX MATCHALL "Name:[ \t]+gfx[0-9a-z]+" _arch_matches "${_rocminfo_out}")
+            foreach(_m IN LISTS _arch_matches)
+                string(REGEX REPLACE "^Name:[ \t]+" "" _a "${_m}")
+                if(NOT _a STREQUAL "")
+                    list(APPEND _detected_archs "${_a}")
+                endif()
+            endforeach()
+            list(REMOVE_DUPLICATES _detected_archs)
+        endif()
+    endif()
+    if(_detected_archs)
+        set(SYBILA_RESOLVED_GPU_ARCHS "${_detected_archs}")
+    else()
+        set(SYBILA_RESOLVED_GPU_ARCHS "gfx90a")
+    endif()
+else()
+    set(SYBILA_RESOLVED_GPU_ARCHS "${SYBILA_GPU_ARCHS}")
+endif()
+
+# Enforce iron rule: strip any accidental :xnack- qualifier
+set(_clean_archs "")
+foreach(_a IN LISTS SYBILA_RESOLVED_GPU_ARCHS)
+    string(REGEX REPLACE ":.*$" "" _base "${_a}")
+    if(NOT _base STREQUAL "")
+        list(APPEND _clean_archs "${_base}")
+    endif()
+endforeach()
+list(REMOVE_DUPLICATES _clean_archs)
+set(SYBILA_RESOLVED_GPU_ARCHS "${_clean_archs}")
+
+set(SYBILA_ALL_ARCH_FLAGS "")
+set(SYBILA_HAS_ARCH_GFX90A FALSE)
+set(SYBILA_HAS_ARCH_GFX942 FALSE)
+set(SYBILA_HAS_ARCH_GFX950 FALSE)
+set(SYBILA_HAS_ARCH_RDNA   FALSE)
+set(SYBILA_RDNA_ARCHS      "")
+
+foreach(_a IN LISTS SYBILA_RESOLVED_GPU_ARCHS)
+    list(APPEND SYBILA_ALL_ARCH_FLAGS "--offload-arch=${_a}")
+    if(_a STREQUAL "gfx90a")
+        set(SYBILA_HAS_ARCH_GFX90A TRUE)
+    elseif(_a MATCHES "^gfx94[012]$")
+        set(SYBILA_HAS_ARCH_GFX942 TRUE)
+    elseif(_a STREQUAL "gfx950")
+        set(SYBILA_HAS_ARCH_GFX950 TRUE)
+    elseif(_a MATCHES "^gfx1[12][0-9a-z]*$")
+        set(SYBILA_HAS_ARCH_RDNA TRUE)
+        list(APPEND SYBILA_RDNA_ARCHS "${_a}")
+    endif()
+endforeach()
+
+set(SYBILA_ARCH_DEFINES "")
+if(SYBILA_HAS_ARCH_GFX90A)
+    list(APPEND SYBILA_ARCH_DEFINES "-DSYBILA_ENABLE_ARCH_GFX90A=1")
+endif()
+if(SYBILA_HAS_ARCH_GFX942)
+    list(APPEND SYBILA_ARCH_DEFINES "-DSYBILA_ENABLE_ARCH_GFX942=1")
+endif()
+if(SYBILA_HAS_ARCH_GFX950)
+    list(APPEND SYBILA_ARCH_DEFINES "-DSYBILA_ENABLE_ARCH_GFX950=1")
+endif()
+if(SYBILA_HAS_ARCH_RDNA)
+    list(APPEND SYBILA_ARCH_DEFINES "-DSYBILA_ENABLE_ARCH_RDNA=1")
+endif()
+
+message(STATUS "[sybila_core] Target GPU architectures : ${SYBILA_RESOLVED_GPU_ARCHS}")
+message(STATUS "[sybila_core] Arch backend modules     : gfx90a=${SYBILA_HAS_ARCH_GFX90A} gfx942=${SYBILA_HAS_ARCH_GFX942} gfx950=${SYBILA_HAS_ARCH_GFX950} rdna=${SYBILA_HAS_ARCH_RDNA}")
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
@@ -40,96 +139,199 @@ set(SYBILA_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/sybila/engine.hpp
 )
 
-# ============================================================================
-# Target 1: libsybila_kernels.so (Pure gfx90a HIP, per-TU parallel .o compile)
-# CRITICAL INIT-ORDER RULE (Audit D2/Q7):
-#   early_rocm_env.hip MUST be listed FIRST so constructor(101) lands at
-#   .init_array[0] BEFORE any __hip_module_ctor inside libsybila_kernels.so!
-# ============================================================================
-set(HIP_KERNEL_CANDIDATES
-    # MUST BE FIRST (.init_array[0]):
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common/early_rocm_env.hip
-    # Common primitives (@uni-kernels):
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common/xgmi_p2p.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common/gemm_bf16.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common/gemm_mxfp8.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common/moe_mxfp4.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common/moe_fp8.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common/norm_residual.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common/sampling_mtp.hip
-    # Architecture primitives (@uni-models):
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gdp.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/dsa.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gdn.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/qsa.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/ple.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/mla.hip
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/engram.hip
-    # Vision primitives (@uni-serve):
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/vision_kernels.hip
+set(SYBILA_KERNEL_CORE_HEADERS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/arch_detect.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/kernel_ops.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/arch_traits.cuh
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/math_safe.cuh
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/quant_codecs.cuh
 )
 
-set(HIP_KERNEL_SRCS "")
-foreach(ksrc IN LISTS HIP_KERNEL_CANDIDATES)
-    if(EXISTS "${ksrc}")
-        list(APPEND HIP_KERNEL_SRCS "${ksrc}")
-    else()
-        message(STATUS "[sybila_core] Pending HIP kernel TU: ${ksrc}")
-    endif()
-endforeach()
+# ============================================================================
+# Target 1: libsybila_kernels.so (Multi-Rack Fat HIP + OpTable Runtime Dispatch)
+# CRITICAL INIT-ORDER RULE (Audit D2/Q7):
+#   src/kernels/core/early_rocm_env.hip MUST be linked FIRST so constructor(101)
+#   lands at .init_array[0] BEFORE any __hip_module_ctor inside libsybila_kernels.so!
+# ============================================================================
+set(SYBILA_EARLY_ENV_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/early_rocm_env.hip")
+
+set(SYBILA_GENERIC_HIP_SRCS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/comm/xgmi_p2p.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/gemm/gemm_bf16.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/gemm/gemm_mxfp8.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/moe/moe_mxfp4.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/moe/moe_fp8.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/memory/norm_residual.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/memory/ple.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/memory/engram.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/sampling/sampling_mtp.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/attn/gdp.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/attn/dsa.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/attn/gdn.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/attn/qsa.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/attn/mla.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/vision/vision_kernels.hip
+)
+
+file(GLOB SYBILA_GFX90A_HIP_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/hip/*.hip")
+file(GLOB SYBILA_GFX942_HIP_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx942/hip/*.hip")
+file(GLOB SYBILA_GFX950_HIP_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx950/hip/*.hip")
+file(GLOB SYBILA_RDNA_HIP_SRCS   CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/rdna/hip/*.hip")
+list(SORT SYBILA_GFX90A_HIP_SRCS)
+list(SORT SYBILA_GFX942_HIP_SRCS)
+list(SORT SYBILA_GFX950_HIP_SRCS)
+list(SORT SYBILA_RDNA_HIP_SRCS)
+
+set(SYBILA_KERNEL_API_CPP_SRCS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/arch_detect.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/ops_dispatch.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/register_generic.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/register_gfx90a.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx942/register_gfx942.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx950/register_gfx950.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/rdna/register_rdna.cpp
+)
 
 set(SYBILA_KERNELS_SO "${CMAKE_BINARY_DIR}/libsybila_kernels.so")
 set(SYBILA_HAS_KERNELS FALSE)
 
-if(HIPCC_EXECUTABLE AND HIP_KERNEL_SRCS)
+set(_generic_present TRUE)
+foreach(_gsrc IN LISTS SYBILA_GENERIC_HIP_SRCS)
+    if(NOT EXISTS "${_gsrc}")
+        set(_generic_present FALSE)
+        message(STATUS "[sybila_core] Pending generic HIP TU: ${_gsrc}")
+    endif()
+endforeach()
+
+if(HIPCC_EXECUTABLE AND EXISTS "${SYBILA_EARLY_ENV_SRC}" AND _generic_present)
     set(SYBILA_HAS_KERNELS TRUE)
     set(SYBILA_HIP_OBJ_DIR "${CMAKE_BINARY_DIR}/hip_objs")
     file(MAKE_DIRECTORY "${SYBILA_HIP_OBJ_DIR}")
 
-    set(SYBILA_HIP_FLAGS
-        --offload-arch=${GPU_ARCH}
+    set(SYBILA_COMMON_HIP_FLAGS
         -O3
         -std=c++20
         -fPIC
         -fno-fast-math
         -D__HIP_PLATFORM_AMD__
-        -mllvm --amdgpu-kernarg-preload-count=16
         -I${CMAKE_CURRENT_SOURCE_DIR}/include
         -I${CMAKE_CURRENT_SOURCE_DIR}/src
         -I${ROCM_INCLUDE_DIR}
     )
 
-    set(SYBILA_HIP_OBJECTS "")
-    foreach(hip_src IN LISTS HIP_KERNEL_SRCS)
-        file(RELATIVE_PATH rel_path "${CMAKE_CURRENT_SOURCE_DIR}/src" "${hip_src}")
-        string(REPLACE "/" "_" obj_stem "${rel_path}")
-        set(hip_obj "${SYBILA_HIP_OBJ_DIR}/${obj_stem}.o")
+    set(SYBILA_ALL_KERNEL_OBJECTS "")
+
+    # Helper macro to add a per-TU HIP compile rule with specific arch flags
+    macro(sybila_add_hip_obj _src _arch_flags _extra_flags _label)
+        file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}/src" "${_src}")
+        string(REPLACE "/" "_" _stem "${_rel}")
+        set(_obj "${SYBILA_HIP_OBJ_DIR}/${_stem}.o")
         add_custom_command(
-            OUTPUT "${hip_obj}"
-            COMMAND "${HIPCC_EXECUTABLE}" ${SYBILA_HIP_FLAGS} -c "${hip_src}" -o "${hip_obj}"
-            DEPENDS "${hip_src}" ${SYBILA_PUBLIC_HEADERS}
-            COMMENT "Compiling gfx90a HIP object ${rel_path}"
+            OUTPUT "${_obj}"
+            COMMAND "${HIPCC_EXECUTABLE}" ${_arch_flags} ${SYBILA_COMMON_HIP_FLAGS} ${_extra_flags} -c "${_src}" -o "${_obj}"
+            DEPENDS "${_src}" ${SYBILA_PUBLIC_HEADERS} ${SYBILA_KERNEL_CORE_HEADERS}
+            COMMENT "Compiling ${_label} HIP object ${_rel}"
             VERBATIM
         )
-        list(APPEND SYBILA_HIP_OBJECTS "${hip_obj}")
+        list(APPEND SYBILA_ALL_KERNEL_OBJECTS "${_obj}")
+    endmacro()
+
+    # 1. MUST BE FIRST (.init_array[0]):
+    sybila_add_hip_obj("${SYBILA_EARLY_ENV_SRC}" "${SYBILA_ALL_ARCH_FLAGS}" "" "core")
+
+    # 2. Portable generic/ baseline (compiled for ALL target archs):
+    foreach(_gsrc IN LISTS SYBILA_GENERIC_HIP_SRCS)
+        sybila_add_hip_obj("${_gsrc}" "${SYBILA_ALL_ARCH_FLAGS}" "" "generic")
+    endforeach()
+
+    # 3. Arch-specific overrides (each compiled ONLY for its matching ISA!):
+    if(SYBILA_HAS_ARCH_GFX90A)
+        foreach(_asrc IN LISTS SYBILA_GFX90A_HIP_SRCS)
+            sybila_add_hip_obj("${_asrc}" "--offload-arch=gfx90a" "-mllvm;--amdgpu-kernarg-preload-count=16" "gfx90a")
+        endforeach()
+    endif()
+    if(SYBILA_HAS_ARCH_GFX942)
+        foreach(_asrc IN LISTS SYBILA_GFX942_HIP_SRCS)
+            sybila_add_hip_obj("${_asrc}" "--offload-arch=gfx942" "-mllvm;--amdgpu-kernarg-preload-count=16" "gfx942")
+        endforeach()
+    endif()
+    if(SYBILA_HAS_ARCH_GFX950)
+        foreach(_asrc IN LISTS SYBILA_GFX950_HIP_SRCS)
+            sybila_add_hip_obj("${_asrc}" "--offload-arch=gfx950" "-mllvm;--amdgpu-kernarg-preload-count=16" "gfx950")
+        endforeach()
+    endif()
+    if(SYBILA_HAS_ARCH_RDNA AND SYBILA_RDNA_ARCHS)
+        set(_rdna_flags "")
+        foreach(_ra IN LISTS SYBILA_RDNA_ARCHS)
+            list(APPEND _rdna_flags "--offload-arch=${_ra}")
+        endforeach()
+        foreach(_asrc IN LISTS SYBILA_RDNA_HIP_SRCS)
+            sybila_add_hip_obj("${_asrc}" "${_rdna_flags}" "" "rdna")
+        endforeach()
+    endif()
+
+    # 4. Host OpTable dispatch & backend registration C++20 TUs:
+    foreach(_csrc IN LISTS SYBILA_KERNEL_API_CPP_SRCS)
+        file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}/src" "${_csrc}")
+        string(REPLACE "/" "_" _stem "${_rel}")
+        set(_obj "${SYBILA_HIP_OBJ_DIR}/${_stem}.o")
+        add_custom_command(
+            OUTPUT "${_obj}"
+            COMMAND "${HIPCC_EXECUTABLE}" -x c++ -O3 -std=c++20 -fPIC -Wall -Wextra -Wno-unused-parameter -fno-fast-math
+                    -D__HIP_PLATFORM_AMD__ ${SYBILA_ARCH_DEFINES}
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                    -I${CMAKE_CURRENT_SOURCE_DIR}/src
+                    -I${ROCM_INCLUDE_DIR}
+                    -c "${_csrc}" -o "${_obj}"
+            DEPENDS "${_csrc}" ${SYBILA_PUBLIC_HEADERS} ${SYBILA_KERNEL_CORE_HEADERS}
+            COMMENT "Compiling kernel API object ${_rel}"
+            VERBATIM
+        )
+        list(APPEND SYBILA_ALL_KERNEL_OBJECTS "${_obj}")
     endforeach()
 
     add_custom_command(
         OUTPUT "${SYBILA_KERNELS_SO}"
         COMMAND "${HIPCC_EXECUTABLE}"
-            --offload-arch=${GPU_ARCH}
+            ${SYBILA_ALL_ARCH_FLAGS}
             -O3
             -shared
             -fPIC
             -Wl,-soname,libsybila_kernels.so
             -Wl,-rpath,${ROCM_LIB_DIR}
-            ${SYBILA_HIP_OBJECTS}
+            ${SYBILA_ALL_KERNEL_OBJECTS}
             -o "${SYBILA_KERNELS_SO}"
-        DEPENDS ${SYBILA_HIP_OBJECTS}
-        COMMENT "Linking libsybila_kernels.so"
+        DEPENDS ${SYBILA_ALL_KERNEL_OBJECTS}
+        COMMENT "Linking multi-rack libsybila_kernels.so (${SYBILA_RESOLVED_GPU_ARCHS})"
         VERBATIM
     )
     add_custom_target(sybila_kernels_target ALL DEPENDS "${SYBILA_KERNELS_SO}")
+endif()
+
+# ============================================================================
+# Target 1b: Self-Contained AMDGCN .hsaco Auto-Build (build/hsaco/<arch>/)
+# Zero external --opt-dir dependency!
+# ============================================================================
+if(SYBILA_BUILD_HSACO AND SYBILA_HAS_ARCH_GFX90A AND Python3_Interpreter_FOUND)
+    file(GLOB SYBILA_GFX90A_ASM_GEN_SRCS CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm_gen/*.py"
+    )
+    set(SYBILA_GFX90A_ASM_MAIN "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm_gen/build_mono_hsacos.py")
+    if(EXISTS "${SYBILA_GFX90A_ASM_MAIN}")
+        set(SYBILA_HSACO_GFX90A_DIR "${CMAKE_BINARY_DIR}/hsaco/gfx90a")
+        set(SYBILA_HSACO_GFX90A_STAMP "${SYBILA_HSACO_GFX90A_DIR}/.built.stamp")
+        add_custom_command(
+            OUTPUT "${SYBILA_HSACO_GFX90A_STAMP}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${SYBILA_HSACO_GFX90A_DIR}"
+            COMMAND "${CMAKE_COMMAND}" -E env "ROCM_LLVM_BIN=${ROCM_PATH}/llvm/bin"
+                    "${Python3_EXECUTABLE}" "${SYBILA_GFX90A_ASM_MAIN}" "${SYBILA_HSACO_GFX90A_DIR}"
+            COMMAND "${CMAKE_COMMAND}" -E touch "${SYBILA_HSACO_GFX90A_STAMP}"
+            DEPENDS ${SYBILA_GFX90A_ASM_GEN_SRCS}
+            COMMENT "Building 118 self-contained gfx90a AMDGCN .hsaco microkernels -> build/hsaco/gfx90a/"
+            VERBATIM
+        )
+        add_custom_target(sybila_hsaco_gfx90a ALL DEPENDS "${SYBILA_HSACO_GFX90A_STAMP}")
+    endif()
 endif()
 
 # ============================================================================
@@ -141,6 +343,7 @@ set(SYBILA_CPU_CORE_CANDIDATES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/paged_kv_pool.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/radix_prefix_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/shm_arc_offload.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/arch_detect.cpp
 )
 
 set(SYBILA_CPU_CORE_SRCS "")
@@ -163,7 +366,6 @@ endif()
 
 # ============================================================================
 # Target 3: libsybila_core.so (Full GPU Runtime + KV + Engine + Models + Frontend + Vision)
-# Automatically enables as soon as core runtime/engine + model_registry land!
 # ============================================================================
 set(SYBILA_REQUIRED_GPU_CORE_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/gpu_context.cpp
@@ -190,10 +392,8 @@ set(SYBILA_OPTIONAL_CORE_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/pixtral_vit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/qwen4_vit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/dsv41_vit.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/runtime/hsaco_loader.cpp
 )
-
-# Optional HSACO loader wrapper if @uni-kernels lands src/kernels/hsaco/*.cpp
-file(GLOB SYBILA_HSACO_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/hsaco/*.cpp")
 
 set(ALL_GPU_CORE_PRESENT TRUE)
 foreach(rsrc IN LISTS SYBILA_REQUIRED_GPU_CORE_SRCS)
@@ -206,7 +406,7 @@ endforeach()
 set(SYBILA_HAS_CORE FALSE)
 if(ALL_GPU_CORE_PRESENT AND SYBILA_HAS_KERNELS)
     set(SYBILA_HAS_CORE TRUE)
-    set(SYBILA_CORE_ALL_SRCS ${SYBILA_REQUIRED_GPU_CORE_SRCS} ${SYBILA_HSACO_SRCS})
+    set(SYBILA_CORE_ALL_SRCS ${SYBILA_REQUIRED_GPU_CORE_SRCS})
     foreach(osrc IN LISTS SYBILA_OPTIONAL_CORE_SRCS)
         if(EXISTS "${osrc}")
             list(APPEND SYBILA_CORE_ALL_SRCS "${osrc}")
@@ -257,17 +457,15 @@ if(ALL_GPU_CORE_PRESENT AND SYBILA_HAS_KERNELS)
 endif()
 
 # ============================================================================
-# Target 4: Standalone CPU & GPU Unit Tests (Auto-Enabled Per Agent!)
+# Target 4: Standalone CPU & GPU Unit Tests
 # ============================================================================
 
-# 4a. @uni-arch CPU test (0% GPU!)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sybila_core_cpu.cpp" AND TARGET sybila_cpu_core)
     add_executable(test_sybila_core_cpu tests/test_sybila_core_cpu.cpp)
     target_compile_options(test_sybila_core_cpu PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter -fno-fast-math)
     target_link_libraries(test_sybila_core_cpu PRIVATE sybila_cpu_core)
 endif()
 
-# 4b. @uni-serve Frontend CPU test (0% GPU!)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_frontend_cpu.cpp")
     set(FRONTEND_CPU_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_frontend_cpu.cpp)
     foreach(fsrc
@@ -295,7 +493,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_frontend_cpu.cpp")
     endif()
 endif()
 
-# 4d. Pure-CPU Multi-Model Gateway & Worker Supervisor (0% GPU — Always Builds!)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main_gateway.cpp")
     add_executable(sybila_gateway src/main_gateway.cpp)
     target_compile_options(sybila_gateway PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter -fno-fast-math)
@@ -316,7 +513,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gateway_cpu.cpp")
     target_link_libraries(test_gateway_cpu PRIVATE Threads::Threads)
 endif()
 
-# 4c. @uni-kernels & @uni-models GPU unit tests (link directly against libsybila_kernels.so!)
 foreach(gpu_test test_common_kernels_gpu test_arch_kernels_gpu)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${gpu_test}.cpp" AND SYBILA_HAS_KERNELS)
         add_executable(${gpu_test} tests/${gpu_test}.cpp)

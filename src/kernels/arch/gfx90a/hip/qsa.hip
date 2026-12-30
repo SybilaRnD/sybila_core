@@ -4001,7 +4001,7 @@ static inline void dispatch_decode_gqa_impl(
 // ============================================================================
 // Extern "C" Entry Points (Exact signatures matching include/sybila/ops.h)
 // ============================================================================
-extern "C" {
+namespace sybila::kernels::gfx90a {
 
 void sybila_qsa_qkv_norm_rope_kv_insert(
     const void*    qkv_bf16,
@@ -4319,5 +4319,5 @@ void sybila_qsa_reduce_merge_topk512(
         run_top_val, run_top_idx, out_topk_indices);
 }
 
-} // extern "C"
+} // namespace sybila::kernels::gfx90a
 

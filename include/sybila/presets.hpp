@@ -26,6 +26,7 @@ struct PresetConfig {
 
     std::optional<std::string>      model_dir;
     std::optional<std::string>      opt_dir;
+    std::optional<std::string>      kernel_backend;
     std::optional<std::string>      served_model_name;
     std::optional<std::string>      host;
     std::optional<int>              port;

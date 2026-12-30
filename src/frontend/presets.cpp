@@ -130,6 +130,7 @@ bool parse_preset_json_impl(
 
     if (!read_str("model", ov.model_dir) || !read_str("model_dir", ov.model_dir)) return false;
     if (!read_str("opt_dir", ov.opt_dir)) return false;
+    if (!read_str("kernel_backend", ov.kernel_backend)) return false;
     if (!read_str("served_model_name", ov.served_model_name)) return false;
     if (!read_str("host", ov.host)) return false;
     if (!read_int("port", ov.port)) return false;
@@ -576,6 +577,7 @@ void merge_preset_overlay(PresetConfig& base, const PresetConfig& ov) {
     if (ov.is_adaptive_mode) base.is_adaptive_mode = true;
     take(base.model_dir,             ov.model_dir);
     take(base.opt_dir,               ov.opt_dir);
+    take(base.kernel_backend,        ov.kernel_backend);
     take(base.served_model_name,     ov.served_model_name);
     take(base.host,                  ov.host);
     take(base.port,                  ov.port);

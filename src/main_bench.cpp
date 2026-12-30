@@ -29,6 +29,7 @@ struct CliOpts {
     std::string profile_file;
     std::string model_dir;
     std::string opt_dir;
+    std::string kernel_backend = "auto";
     int tp_size              = 2;
     int pp_size              = 1;
     std::vector<int> devices;
@@ -129,6 +130,7 @@ bool read_bin_i32(const std::string& path, std::vector<int32_t>& out) {
 void apply_preset_to_bench_opts(const sybila::PresetConfig& p, CliOpts& o) {
     if (p.model_dir)             o.model_dir             = *p.model_dir;
     if (p.opt_dir)               o.opt_dir               = *p.opt_dir;
+    if (p.kernel_backend)        o.kernel_backend        = *p.kernel_backend;
     if (p.tp_size)               o.tp_size               = *p.tp_size;
     if (p.pp_size)               o.pp_size               = *p.pp_size;
     if (p.devices)               o.devices               = *p.devices;
@@ -227,6 +229,7 @@ bool parse_args(int argc, char** argv, CliOpts& o, int visible_dev_count) {
         if (a == "--preset" || a == "--profile-file") { if (!need(a.c_str())) return false; }
         else if (a == "--model" || a == "--model-dir") { auto* v = need(a.c_str()); if (!v) return false; o.model_dir = v; }
         else if (a == "--opt-dir") { auto* v = need("--opt-dir"); if (!v) return false; o.opt_dir = v; }
+        else if (a == "--kernel-backend") { auto* v = need("--kernel-backend"); if (!v) return false; o.kernel_backend = v; }
         else if (a == "--tp") { auto* v = need("--tp"); if (!v) return false; o.tp_size = std::atoi(v); }
         else if (a == "--pp") { auto* v = need("--pp"); if (!v) return false; o.pp_size = std::atoi(v); }
         else if (a == "--devices") { auto* v = need("--devices"); if (!v) return false; o.devices = parse_csv_ints(v); cli_devices_explicit = true; }
@@ -374,9 +377,10 @@ int main(int argc, char** argv) {
     }
 
     sybila::EngineConfig cfg;
-    cfg.model_dir = opt.model_dir;
-    cfg.opt_dir   = opt.opt_dir;
-    cfg.tp_size   = opt.tp_size;
+    cfg.model_dir      = opt.model_dir;
+    cfg.opt_dir        = opt.opt_dir;
+    cfg.kernel_backend = opt.kernel_backend;
+    cfg.tp_size        = opt.tp_size;
     cfg.pp_size   = opt.pp_size;
     const int total_ranks = cfg.total_ranks();
     if (!select_safe_default_devices(total_ranks, dev_cnt, opt.devices, cfg.device_ids, &err)) {

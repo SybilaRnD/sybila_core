@@ -963,7 +963,7 @@ static void dispatch_gemm_bf16_strided(
 // C ABI Exports
 // ============================================================================
 
-extern "C" {
+namespace sybila::kernels::gfx90a {
 
 void sybila_gemm_bf16_small_m_strided(
     const void* A_bf16,
@@ -1084,4 +1084,4 @@ void sybila_lm_head_logits_f32(
                              /*out_is_f32=*/1, /*nt_weights=*/1, stream);
 }
 
-} // extern "C"
+} // namespace sybila::kernels::gfx90a

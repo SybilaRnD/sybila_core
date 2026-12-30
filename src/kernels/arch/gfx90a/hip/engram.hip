@@ -208,7 +208,7 @@ void engram_gate_finish_kernel(
 
 } // namespace sybila_engram_k
 
-extern "C" {
+namespace sybila::kernels::gfx90a {
 
 void sybila_engram_gate_local(
     const void* residual_4h_bf16,
@@ -249,4 +249,4 @@ void sybila_engram_gate_finish(
             rms_eps);
 }
 
-} // extern "C"
+} // namespace sybila::kernels::gfx90a

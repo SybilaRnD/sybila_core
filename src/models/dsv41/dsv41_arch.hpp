@@ -2,11 +2,13 @@
 
 #include "sybila/model_if.hpp"
 #include "sybila/ops.h"
+#include "kernels/runtime/hsaco_loader.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -312,8 +314,10 @@ private:
     };
 
     struct HsacoCache {
+        std::unique_ptr<sybila::hsaco::HsacoRegistry> registry;
         hipModule_t mod_mxfp8 = nullptr;
         hipModule_t mod_bf16  = nullptr;
+        std::string resolved_dir;
         bool        active    = false;
     };
 

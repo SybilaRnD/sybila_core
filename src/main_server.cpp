@@ -1249,9 +1249,10 @@ int main(int argc, char** argv) {
 
     // 3. Configure EngineConfig with safe default GPU selection (PP x TP <= 8, NEVER 0,1,7 by default!)
     sybila::EngineConfig cfg;
-    cfg.model_dir = sctx.opt.model_dir;
-    cfg.opt_dir   = sctx.opt.opt_dir;
-    cfg.tp_size   = sctx.opt.tp_size;
+    cfg.model_dir      = sctx.opt.model_dir;
+    cfg.opt_dir        = sctx.opt.opt_dir;
+    cfg.kernel_backend = sctx.opt.kernel_backend;
+    cfg.tp_size        = sctx.opt.tp_size;
     cfg.pp_size   = sctx.opt.pp_size;
     const int total_ranks = cfg.total_ranks();
     if (!select_safe_default_devices(total_ranks, dev_cnt, sctx.opt.devices, cfg.device_ids, &err)) {

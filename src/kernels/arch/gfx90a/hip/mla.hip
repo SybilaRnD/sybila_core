@@ -2837,7 +2837,7 @@ void mega_qrope_and_swa_insert_kernel(
 // ============================================================================
 // Extern "C" Entry Points (Exact signatures matching include/sybila/ops.h)
 // ============================================================================
-extern "C" {
+namespace sybila::kernels::gfx90a {
 
 void sybila_mla_compressor_r2_pool_kv_insert(
     const float*   kv_score_f32,
@@ -3261,4 +3261,4 @@ void sybila_mla_qrope_swa_insert(
             block_size, blk_stride, cs_stride);
 }
 
-} // extern "C"
+} // namespace sybila::kernels::gfx90a

@@ -1483,7 +1483,7 @@ static void launch_shared_dn_scaled_2048(
 
 } // namespace sybila_moe_fp8
 
-extern "C" {
+namespace sybila::kernels::gfx90a {
 
 void sybila_moe_fp8_g1_swiglu(
     const void*    x_bf16,
@@ -1809,5 +1809,5 @@ void sybila_shared_expert_fused_bf16(
         x_bf16, shared_gate_bf16, shared_out_bf16, num_tokens, hidden_size, stream);
 }
 
-} // extern "C"
+} // namespace sybila::kernels::gfx90a
 

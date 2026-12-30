@@ -2405,7 +2405,7 @@ void moe_mxfp4_grouped_swiglu_fp16_kernel(
 // ============================================================================
 // C ABI Entry Points (include/sybila/ops.h Section A3)
 // ============================================================================
-extern "C" {
+namespace sybila::kernels::gfx90a {
 
 void sybila_moe_router_topk(
     const void*  x_bf16,
@@ -2816,4 +2816,4 @@ void sybila_moe_mxfp4_grouped_w2_reduce(
     }
 }
 
-} // extern "C"
+} // namespace sybila::kernels::gfx90a

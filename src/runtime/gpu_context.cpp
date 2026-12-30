@@ -633,6 +633,20 @@ bool GpuContext::init(const EngineConfig& config,
 
     impl_ = std::make_unique<Impl>();
 
+    // 0. Select multi-rack kernel backend via OpTable (auto -> detected arch, or --kernel-backend / $SYBILA_KERNEL_BACKEND)
+    if (hipSetDevice(cfg.device_ids[0]) != hipSuccess) return false;
+    {
+        const char* req_backend = (cfg.kernel_backend.empty() || cfg.kernel_backend == "auto")
+            ? nullptr
+            : cfg.kernel_backend.c_str();
+        if (sybila_kernel_set_backend(req_backend) != 0) {
+            std::fprintf(stderr, "[sybila] WARNING: Requested kernel_backend='%s' unavailable; active='%s' (arch='%s')\n",
+                         cfg.kernel_backend.c_str(),
+                         sybila_kernel_active_backend(),
+                         sybila_kernel_detected_arch());
+        }
+    }
+
     // 1. Enable all-pairs direct UVA P2P across ALL total_ranks (intra-stage + inter-stage!)
     for (int i = 0; i < total_ranks; ++i) {
         const int di = cfg.device_ids[static_cast<size_t>(i)];
@@ -1016,9 +1030,11 @@ bool GpuContext::init(const EngineConfig& config,
     const double elapsed_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-        "[sybila] GpuContext initialized in %.2fs: family=%s PP=%d x TP=%d (%d GPUs, 1-proc UVA P2P, kRing64), "
+        "[sybila] GpuContext initialized in %.2fs: family=%s backend=%s (arch=%s) PP=%d x TP=%d (%d GPUs, 1-proc UVA P2P, kRing64), "
         "arena=%.2f MiB/GPU, idx_scratch=32 MiB, ring_max_dim=%d, pp_act_dim=%d, track_a=%d\n",
-        elapsed_s, model_family_name(manifest.family), pp_size, tp_size, total_ranks,
+        elapsed_s, model_family_name(manifest.family),
+        sybila_kernel_active_backend(), sybila_kernel_detected_arch(),
+        pp_size, tp_size, total_ranks,
         static_cast<double>(arena[root].total_bytes) / (1024.0 * 1024.0),
         ring_max_dim, eff_pp_act_dim, track_a_streams_ready ? 1 : 0);
     return true;
