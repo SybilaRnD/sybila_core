@@ -2730,8 +2730,8 @@ void sybila_wide_dual_read_rmsnorm(
             reinterpret_cast<uint4*>(out2_bf16),
             num_tokens, eps);
     } else {
-        sybila_wide_read_rmsnorm(streams_bf16, read_logit1_bf16, norm_w1_bf16, out1_bf16, num_tokens, hidden_size, eps, stream);
-        sybila_wide_read_rmsnorm(streams_bf16, read_logit2_bf16, norm_w2_bf16, out2_bf16, num_tokens, hidden_size, eps, stream);
+        gfx90a::sybila_wide_read_rmsnorm(streams_bf16, read_logit1_bf16, norm_w1_bf16, out1_bf16, num_tokens, hidden_size, eps, stream);
+        gfx90a::sybila_wide_read_rmsnorm(streams_bf16, read_logit2_bf16, norm_w2_bf16, out2_bf16, num_tokens, hidden_size, eps, stream);
     }
 }
 
@@ -2932,7 +2932,7 @@ void sybila_qwen4_mtp_input_fuse(
     int32_t num_tokens, int32_t vocab_size, hipStream_t stream
 ) {
     if (num_tokens <= 0 || vocab_size <= 0) return;
-    sybila_qwen4_mtp_pre_fc_norms(
+    gfx90a::sybila_qwen4_mtp_pre_fc_norms(
         next_ids, embed_weight, visual_embeds_bf16, vis_map,
         hc_hidden_bf16, norm_embed_w, norm_hidden_w,
         scratch_embed_bf16, scratch_hn_bf16, num_tokens, vocab_size, stream);
@@ -2947,7 +2947,7 @@ void sybila_qwen4_mtp_input_fuse(
         num_tokens);
 
     if (mtp_attn_hc_norm_w != nullptr && h_norm_out_bf16 != nullptr) {
-        sybila_gemma_rmsnorm_bf16(
+        gfx90a::sybila_gemma_rmsnorm_bf16(
             h_out_bf16, mtp_attn_hc_norm_w, h_norm_out_bf16,
             num_tokens, 8192, 2048, 1.0e-6f, stream);
     }

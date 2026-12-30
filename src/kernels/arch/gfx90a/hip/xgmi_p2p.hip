@@ -3274,7 +3274,7 @@ void sybila_xgmi_ar_wide_write_read_norm(
 
     // Generic fallback for any hidden_size != 3072 (calls unfused primitives!)
     if (latent_partial_f32 != nullptr && latent_dim > 0 && latent_norm_out_bf16 != nullptr) {
-        sybila_xgmi_allreduce(peers, latent_partial_f32, 1, nullptr, 0, latent_norm_out_bf16, num_tokens, latent_dim, seq_counter_dev, stream);
+        gfx90a::sybila_xgmi_allreduce(peers, latent_partial_f32, 1, nullptr, 0, latent_norm_out_bf16, num_tokens, latent_dim, seq_counter_dev, stream);
         if (latent_norm_w_bf16 != nullptr) {
             sybila_rmsnorm_bf16(latent_norm_out_bf16, latent_norm_w_bf16, latent_norm_out_bf16, num_tokens, latent_dim, eps, stream);
         }
@@ -3287,7 +3287,7 @@ void sybila_xgmi_ar_wide_write_read_norm(
                 ? next_out2_bf16
                 : ((streams_out_bf16 != streams_in_bf16) ? streams_out_bf16 : nullptr));
         if (tmp != nullptr) {
-            sybila_xgmi_allreduce(peers, partial_in, in_is_f32, extra_update_bf16, extra_before_ar, tmp, num_tokens, hidden_size, seq_counter_dev, stream);
+            gfx90a::sybila_xgmi_allreduce(peers, partial_in, in_is_f32, extra_update_bf16, extra_before_ar, tmp, num_tokens, hidden_size, seq_counter_dev, stream);
             sybila_residual_add_rmsnorm_bf16(tmp, nullptr, streams_in_bf16, next_norm_w1, streams_out_bf16, next_out1_bf16, num_tokens, hidden_size, eps, stream);
             if (next_norm_w2 != nullptr && next_out2_bf16 != nullptr) {
                 sybila_rmsnorm_bf16(streams_out_bf16, next_norm_w2, next_out2_bf16, num_tokens, hidden_size, eps, stream);
@@ -3370,7 +3370,7 @@ void sybila_xgmi_ar_hc_combine_norm(
 
     // Generic hidden_size != 2048: unfused AR into y_out_bf16 + TP1 HC epilogue!
     if (y_out_bf16 != nullptr) {
-        sybila_xgmi_allreduce(peers, partial_in, in_is_f32, shared_in_bf16, 1, y_out_bf16, num_tokens, hidden_size, seq_counter_dev, stream);
+        gfx90a::sybila_xgmi_allreduce(peers, partial_in, in_is_f32, shared_in_bf16, 1, y_out_bf16, num_tokens, hidden_size, seq_counter_dev, stream);
         sybila_xgmi::hc_tp1_generic_kernel<<<num_tokens, 256, 0, stream>>>(
             y_out_bf16, 0, nullptr, nullptr,
             static_cast<const uint16_t*>(h_in_bf16), inj_w_f32,
@@ -3457,7 +3457,7 @@ void sybila_xgmi_ar_mhc_combine_norm(
 
     // Generic hidden_size != 5120: reduce into out_normed_bf16 (or scratch) + TP1 mHC epilogue
     if (out_normed_bf16 != nullptr) {
-        sybila_xgmi_allreduce(peers, partial_in, in_is_f32, extra_in_bf16, 1, out_normed_bf16, num_tokens, hidden_size, seq_counter_dev, stream);
+        gfx90a::sybila_xgmi_allreduce(peers, partial_in, in_is_f32, extra_in_bf16, 1, out_normed_bf16, num_tokens, hidden_size, seq_counter_dev, stream);
         sybila_xgmi::mhc_tp1_generic_kernel<<<num_tokens, 256, 0, stream>>>(
             out_normed_bf16, 0, nullptr,
             static_cast<const uint16_t*>(res_in_4h_bf16), post_mix_f32, comb_mix_f32, pre_mix_f32,

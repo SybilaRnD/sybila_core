@@ -1805,7 +1805,7 @@ void sybila_shared_expert_fused_bf16(
     sybila_gemm_bf16_small_m(
         inter_scratch, shared_dn_bf16, shared_out_bf16,
         num_tokens, hidden_size, inter_local, 0, 1, stream);
-    sybila_shared_expert_gate_mul(
+    gfx90a::sybila_shared_expert_gate_mul(
         x_bf16, shared_gate_bf16, shared_out_bf16, num_tokens, hidden_size, stream);
 }
 

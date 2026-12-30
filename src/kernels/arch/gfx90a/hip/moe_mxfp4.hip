@@ -2510,7 +2510,7 @@ void sybila_moe_router_topk10_down_fused(
     }
 
     // Fallback for any other T (e.g., 5, 6, 7, >8)
-    sybila_moe_router_topk(
+    gfx90a::sybila_moe_router_topk(
         x_bf16, gate_w_bf16, router_biases_f32, topk_ids, topk_weights,
         num_tokens, 3072, 512, 10, SYBILA_ROUTER_NORM_SIGMOID_BIAS, 1, routed_scale, stream);
     sybila_gemm_bf16_small_m(
