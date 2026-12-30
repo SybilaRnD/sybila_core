@@ -1262,9 +1262,9 @@ void test_multirack_backend_dispatch(std::mt19937& rng) {
     constexpr int T = 4, H = 256, N = 128;
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     std::vector<uint16_t> hX(T * H), hW(H), hB(N * H);
-    for (auto& v : hX) v = f32_to_bf16(dist(rng));
-    for (auto& v : hW) v = f32_to_bf16(0.5f + 0.5f * dist(rng));
-    for (auto& v : hB) v = f32_to_bf16(0.25f * dist(rng));
+    for (auto& v : hX) v = f32_to_bf16_rne(dist(rng));
+    for (auto& v : hW) v = f32_to_bf16_rne(0.5f + 0.5f * dist(rng));
+    for (auto& v : hB) v = f32_to_bf16_rne(0.25f * dist(rng));
 
     DevBuf<uint16_t> dX, dW, dB, dOutGen, dOutArch;
     DevBuf<float> dGemmGen, dGemmArch;
