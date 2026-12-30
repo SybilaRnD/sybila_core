@@ -1,77 +1,76 @@
-// Unified 0-Spill gfx90a Vision HIP Kernels for sybila_core (Pixtral + Qwen4 + DSV4.1)
-// IRON RULES: STRICT IEEE-754 RNE (NO -ffast-math, NO FTZ), 0 VGPR/SGPR spills, 0 B private scratch,
+// ============================================================================
+// sybila_core: 100% Portable Pure-HIP 0-Spill Vision Kernels (Pixtral + Qwen4 + DSV4.1)
+//
+// Targets: CDNA2 (gfx90a), CDNA3 (gfx942), CDNA4 (gfx950), RDNA3/4 (gfx11/12)
+// Wave32 + Wave64 safe, STRICT IEEE-754 RNE (NO -ffast-math, NO FTZ),
+// 0 VGPR/SGPR spills & 0 B private scratch on gfx90a (used directly on gfx90a!),
 // NaN-guarded online softmax across EVERY SDPA path!
+// ZERO inline ASM, ZERO MFMA intrinsics, ZERO hardcoded Wave64!
+//
+// Exports (11 ops in namespace sybila::kernels::generic):
+//   - sybila_vision_rmsnorm_bf16
+//   - sybila_vision_layernorm_bf16
+//   - sybila_vision_patch_bias_pos_embed_bf16
+//   - sybila_vision_qkv_rope_split_bf16
+//   - sybila_vision_sdpa_varlen_bf16
+//   - sybila_vision_softmax_scale_f32_to_bf16
+//   - sybila_vision_bias_residual_bf16
+//   - sybila_vision_swiglu_bf16
+//   - sybila_vision_bias_gelu_bf16
+//   - sybila_vision_patch_merge_unfold_bf16
+//   - sybila_vision_aligner_unfold_3x3_bf16
+// ============================================================================
 
-#include "sybila/ops.h"
+#include "kernels/api/kernel_ops.hpp"
+#include "kernels/core/arch_traits.cuh"
+#include "kernels/core/math_safe.cuh"
+#include "kernels/core/quant_codecs.cuh"
 
 #include <cmath>
 #include <cstdint>
 #include <hip/hip_runtime.h>
 
-namespace sybila_vision_k {
+namespace sybila_gen_vision {
 
-__device__ __forceinline__ float bf16_to_f32(uint16_t b) {
-    return __builtin_bit_cast(float, uint32_t(b) << 16);
-}
+namespace core = sybila::kernels::core;
 
-__device__ __forceinline__ float bf16_lo_to_f32(uint32_t packed) {
-    return __builtin_bit_cast(float, (packed & 0xFFFFu) << 16);
-}
-
-__device__ __forceinline__ float bf16_hi_to_f32(uint32_t packed) {
-    return __builtin_bit_cast(float, packed & 0xFFFF0000u);
-}
-
-__device__ __forceinline__ uint16_t f32_to_bf16_rne(float x) {
-    uint32_t u = __builtin_bit_cast(uint32_t, x);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-        return uint16_t((u >> 16) | 0x0040u);
+// Portable 64-lane subgroup reductions inside a 256-thread block:
+//   - On Wave64 (kWarpSize == 64): compiles directly to core::warp_{sum,max}_f32 (0 LDS, 0 extra barriers!)
+//   - On Wave32 (kWarpSize == 32): combines adjacent wave pairs via shared memory (deadlock-free when called uniformly)
+__device__ __forceinline__ float group64_sum_f32(float v, float* s_grp, int tid) {
+    if constexpr (core::kWarpSize == 64) {
+        (void)s_grp;
+        (void)tid;
+        return core::warp_sum_f32(v);
+    } else {
+        const float ws = core::warp_sum_f32(v);
+        const int wave = tid >> core::kWarpShift;
+        const int lane = tid & core::kWarpMask;
+        if (lane == 0) s_grp[wave] = ws;
+        __syncthreads();
+        const int base_w = wave & ~1;
+        const float tot = s_grp[base_w] + s_grp[base_w + 1];
+        __syncthreads();
+        return tot;
     }
-    return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 
-__device__ __forceinline__ float warp_sum_64(float v) {
-    v += __shfl_xor(v, 32, 64);
-    v += __shfl_xor(v, 16, 64);
-    v += __shfl_xor(v, 8, 64);
-    v += __shfl_xor(v, 4, 64);
-    v += __shfl_xor(v, 2, 64);
-    v += __shfl_xor(v, 1, 64);
-    return v;
-}
-
-__device__ __forceinline__ float warp_max_64(float v) {
-    v = fmaxf(v, __shfl_xor(v, 32, 64));
-    v = fmaxf(v, __shfl_xor(v, 16, 64));
-    v = fmaxf(v, __shfl_xor(v, 8, 64));
-    v = fmaxf(v, __shfl_xor(v, 4, 64));
-    v = fmaxf(v, __shfl_xor(v, 2, 64));
-    v = fmaxf(v, __shfl_xor(v, 1, 64));
-    return v;
-}
-
-__device__ __forceinline__ float block_sum_256(float v, float* s_wave) {
-    const int tid  = int(threadIdx.x);
-    const int wave = tid >> 6;
-    const int lane = tid & 63;
-    const float ws = warp_sum_64(v);
-    if (lane == 0) s_wave[wave] = ws;
-    __syncthreads();
-    const float tot = (s_wave[0] + s_wave[1]) + (s_wave[2] + s_wave[3]);
-    __syncthreads();
-    return tot;
-}
-
-__device__ __forceinline__ float block_max_256(float v, float* s_wave) {
-    const int tid  = int(threadIdx.x);
-    const int wave = tid >> 6;
-    const int lane = tid & 63;
-    const float wm = warp_max_64(v);
-    if (lane == 0) s_wave[wave] = wm;
-    __syncthreads();
-    const float m = fmaxf(fmaxf(s_wave[0], s_wave[1]), fmaxf(s_wave[2], s_wave[3]));
-    __syncthreads();
-    return m;
+__device__ __forceinline__ float group64_max_f32(float v, float* s_grp, int tid) {
+    if constexpr (core::kWarpSize == 64) {
+        (void)s_grp;
+        (void)tid;
+        return core::warp_max_f32(v);
+    } else {
+        const float wm = core::warp_max_f32(v);
+        const int wave = tid >> core::kWarpShift;
+        const int lane = tid & core::kWarpMask;
+        if (lane == 0) s_grp[wave] = wm;
+        __syncthreads();
+        const int base_w = wave & ~1;
+        const float m = fmaxf(s_grp[base_w], s_grp[base_w + 1]);
+        __syncthreads();
+        return m;
+    }
 }
 
 // ============================================================================
@@ -89,7 +88,7 @@ void vision_rmsnorm_bf16_kernel(
     const int tid = int(threadIdx.x);
     const uint16_t* x_row = x + int64_t(tok) * dim;
     uint16_t*       o_row = out + int64_t(tok) * dim;
-    __shared__ float s_wave[4];
+    __shared__ float s_wave[core::kWavesPerBlock<256>];
 
     if (dim <= 2048) {
         float vals[8];
@@ -97,29 +96,29 @@ void vision_rmsnorm_bf16_kernel(
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int d = tid + u * 256;
-            const float v = (d < dim) ? bf16_to_f32(x_row[d]) : 0.0f;
+            const float v = (d < dim) ? core::bf16_to_f32(x_row[d]) : 0.0f;
             vals[u] = v;
             sum_sq = fmaf(v, v, sum_sq);
         }
-        const float mean_sq = block_sum_256(sum_sq, s_wave) / float(dim);
+        const float mean_sq = core::block_sum_f32<256>(sum_sq, s_wave) / float(dim);
         const float inv_rms = rsqrtf(mean_sq + eps);
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int d = tid + u * 256;
             if (d < dim) {
-                o_row[d] = f32_to_bf16_rne(vals[u] * inv_rms * bf16_to_f32(weight[d]));
+                o_row[d] = core::f32_to_bf16_rne(vals[u] * inv_rms * core::bf16_to_f32(weight[d]));
             }
         }
     } else {
         float sum_sq = 0.0f;
         for (int d = tid; d < dim; d += 256) {
-            const float v = bf16_to_f32(x_row[d]);
+            const float v = core::bf16_to_f32(x_row[d]);
             sum_sq = fmaf(v, v, sum_sq);
         }
-        const float mean_sq = block_sum_256(sum_sq, s_wave) / float(dim);
+        const float mean_sq = core::block_sum_f32<256>(sum_sq, s_wave) / float(dim);
         const float inv_rms = rsqrtf(mean_sq + eps);
         for (int d = tid; d < dim; d += 256) {
-            o_row[d] = f32_to_bf16_rne(bf16_to_f32(x_row[d]) * inv_rms * bf16_to_f32(weight[d]));
+            o_row[d] = core::f32_to_bf16_rne(core::bf16_to_f32(x_row[d]) * inv_rms * core::bf16_to_f32(weight[d]));
         }
     }
 }
@@ -140,7 +139,7 @@ void vision_layernorm_bf16_kernel(
     const int tid = int(threadIdx.x);
     const uint16_t* x_row = x + int64_t(tok) * dim;
     uint16_t*       o_row = out + int64_t(tok) * dim;
-    __shared__ float s_wave[4];
+    __shared__ float s_wave[core::kWavesPerBlock<256>];
     const float inv_dim = 1.0f / float(dim);
 
     if (dim <= 2048) {
@@ -149,11 +148,11 @@ void vision_layernorm_bf16_kernel(
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int d = tid + u * 256;
-            const float v = (d < dim) ? bf16_to_f32(x_row[d]) : 0.0f;
+            const float v = (d < dim) ? core::bf16_to_f32(x_row[d]) : 0.0f;
             vals[u] = v;
             lsum += v;
         }
-        const float mean = block_sum_256(lsum, s_wave) * inv_dim;
+        const float mean = core::block_sum_f32<256>(lsum, s_wave) * inv_dim;
         float lvar = 0.0f;
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
@@ -163,28 +162,28 @@ void vision_layernorm_bf16_kernel(
                 lvar = fmaf(diff, diff, lvar);
             }
         }
-        const float inv_std = rsqrtf(block_sum_256(lvar, s_wave) * inv_dim + eps);
+        const float inv_std = rsqrtf(core::block_sum_f32<256>(lvar, s_wave) * inv_dim + eps);
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int d = tid + u * 256;
             if (d < dim) {
-                const float y = fmaf((vals[u] - mean) * inv_std, bf16_to_f32(weight[d]), bf16_to_f32(bias[d]));
-                o_row[d] = f32_to_bf16_rne(y);
+                const float y = fmaf((vals[u] - mean) * inv_std, core::bf16_to_f32(weight[d]), core::bf16_to_f32(bias[d]));
+                o_row[d] = core::f32_to_bf16_rne(y);
             }
         }
     } else {
         float lsum = 0.0f;
-        for (int d = tid; d < dim; d += 256) lsum += bf16_to_f32(x_row[d]);
-        const float mean = block_sum_256(lsum, s_wave) * inv_dim;
+        for (int d = tid; d < dim; d += 256) lsum += core::bf16_to_f32(x_row[d]);
+        const float mean = core::block_sum_f32<256>(lsum, s_wave) * inv_dim;
         float lvar = 0.0f;
         for (int d = tid; d < dim; d += 256) {
-            const float diff = bf16_to_f32(x_row[d]) - mean;
+            const float diff = core::bf16_to_f32(x_row[d]) - mean;
             lvar = fmaf(diff, diff, lvar);
         }
-        const float inv_std = rsqrtf(block_sum_256(lvar, s_wave) * inv_dim + eps);
+        const float inv_std = rsqrtf(core::block_sum_f32<256>(lvar, s_wave) * inv_dim + eps);
         for (int d = tid; d < dim; d += 256) {
-            const float y = fmaf((bf16_to_f32(x_row[d]) - mean) * inv_std, bf16_to_f32(weight[d]), bf16_to_f32(bias[d]));
-            o_row[d] = f32_to_bf16_rne(y);
+            const float y = fmaf((core::bf16_to_f32(x_row[d]) - mean) * inv_std, core::bf16_to_f32(weight[d]), core::bf16_to_f32(bias[d]));
+            o_row[d] = core::f32_to_bf16_rne(y);
         }
     }
 }
@@ -219,13 +218,14 @@ void vision_patch_bias_pos_embed_kernel(
     const float w3 = pos_w[idx4 + 3];
     const int64_t row_off = int64_t(p) * hidden_size;
     for (int d = tid; d < hidden_size; d += 256) {
-        float h = bf16_to_f32(f32_to_bf16_rne(bf16_to_f32(proj_out[row_off + d]) + bf16_to_f32(proj_bias[d])));
-        float pe = ((i0 >= 0) ? (w0 * bf16_to_f32(pos_embed[i0 + d])) : 0.0f)
-                 + ((i1 >= 0) ? (w1 * bf16_to_f32(pos_embed[i1 + d])) : 0.0f)
-                 + ((i2 >= 0) ? (w2 * bf16_to_f32(pos_embed[i2 + d])) : 0.0f)
-                 + ((i3 >= 0) ? (w3 * bf16_to_f32(pos_embed[i3 + d])) : 0.0f);
-        pe = bf16_to_f32(f32_to_bf16_rne(pe));
-        out[row_off + d] = f32_to_bf16_rne(h + pe);
+        float h = core::bf16_to_f32(core::f32_to_bf16_rne(
+            core::bf16_to_f32(proj_out[row_off + d]) + core::bf16_to_f32(proj_bias[d])));
+        float pe = ((i0 >= 0) ? (w0 * core::bf16_to_f32(pos_embed[i0 + d])) : 0.0f)
+                 + ((i1 >= 0) ? (w1 * core::bf16_to_f32(pos_embed[i1 + d])) : 0.0f)
+                 + ((i2 >= 0) ? (w2 * core::bf16_to_f32(pos_embed[i2 + d])) : 0.0f)
+                 + ((i3 >= 0) ? (w3 * core::bf16_to_f32(pos_embed[i3 + d])) : 0.0f);
+        pe = core::bf16_to_f32(core::f32_to_bf16_rne(pe));
+        out[row_off + d] = core::f32_to_bf16_rne(h + pe);
     }
 }
 
@@ -272,26 +272,26 @@ void vision_qkv_rope_split_kernel(
         const float c1 = (ROPE_MODE == 1) ? cos_row[d1] : c0;
         const float s1 = (ROPE_MODE == 1) ? sin_row[d1] : s0;
 
-        float q0 = bf16_to_f32(row[q_base + d0]);
-        float q1 = bf16_to_f32(row[q_base + d1]);
-        float k0 = bf16_to_f32(row[k_base + d0]);
-        float k1 = bf16_to_f32(row[k_base + d1]);
+        float q0 = core::bf16_to_f32(row[q_base + d0]);
+        float q1 = core::bf16_to_f32(row[q_base + d1]);
+        float k0 = core::bf16_to_f32(row[k_base + d0]);
+        float k1 = core::bf16_to_f32(row[k_base + d1]);
         if constexpr (HAS_BIAS) {
-            q0 = bf16_to_f32(f32_to_bf16_rne(q0 + bf16_to_f32(qkv_bias[q_base + d0])));
-            q1 = bf16_to_f32(f32_to_bf16_rne(q1 + bf16_to_f32(qkv_bias[q_base + d1])));
-            k0 = bf16_to_f32(f32_to_bf16_rne(k0 + bf16_to_f32(qkv_bias[k_base + d0])));
-            k1 = bf16_to_f32(f32_to_bf16_rne(k1 + bf16_to_f32(qkv_bias[k_base + d1])));
-            v_out[dst_base + d0] = f32_to_bf16_rne(bf16_to_f32(row[v_base + d0]) + bf16_to_f32(qkv_bias[v_base + d0]));
-            v_out[dst_base + d1] = f32_to_bf16_rne(bf16_to_f32(row[v_base + d1]) + bf16_to_f32(qkv_bias[v_base + d1]));
+            q0 = core::bf16_to_f32(core::f32_to_bf16_rne(q0 + core::bf16_to_f32(qkv_bias[q_base + d0])));
+            q1 = core::bf16_to_f32(core::f32_to_bf16_rne(q1 + core::bf16_to_f32(qkv_bias[q_base + d1])));
+            k0 = core::bf16_to_f32(core::f32_to_bf16_rne(k0 + core::bf16_to_f32(qkv_bias[k_base + d0])));
+            k1 = core::bf16_to_f32(core::f32_to_bf16_rne(k1 + core::bf16_to_f32(qkv_bias[k_base + d1])));
+            v_out[dst_base + d0] = core::f32_to_bf16_rne(core::bf16_to_f32(row[v_base + d0]) + core::bf16_to_f32(qkv_bias[v_base + d0]));
+            v_out[dst_base + d1] = core::f32_to_bf16_rne(core::bf16_to_f32(row[v_base + d1]) + core::bf16_to_f32(qkv_bias[v_base + d1]));
         } else {
             v_out[dst_base + d0] = row[v_base + d0];
             v_out[dst_base + d1] = row[v_base + d1];
         }
 
-        q_out[dst_base + d0] = f32_to_bf16_rne(fmaf(q0, c0, -q1 * s0));
-        q_out[dst_base + d1] = f32_to_bf16_rne(fmaf(q0, s1,  q1 * c1));
-        k_out[dst_base + d0] = f32_to_bf16_rne(fmaf(k0, c0, -k1 * s0));
-        k_out[dst_base + d1] = f32_to_bf16_rne(fmaf(k0, s1,  k1 * c1));
+        q_out[dst_base + d0] = core::f32_to_bf16_rne(fmaf(q0, c0, -q1 * s0));
+        q_out[dst_base + d1] = core::f32_to_bf16_rne(fmaf(q0, s1,  q1 * c1));
+        k_out[dst_base + d0] = core::f32_to_bf16_rne(fmaf(k0, c0, -k1 * s0));
+        k_out[dst_base + d1] = core::f32_to_bf16_rne(fmaf(k0, s1,  k1 * c1));
     }
 }
 
@@ -310,13 +310,14 @@ void vision_sdpa_hd128_kernel(
     int32_t                      num_heads,
     float                        scale
 ) {
-    constexpr int kTileKV = 16;
-    constexpr int kHD     = 128;
-    const int tid  = int(threadIdx.x);
-    const int wave = tid >> 6;
-    const int lane = tid & 63;
-    const int h    = int(blockIdx.y);
-    const int q_loc = int(blockIdx.x) * 4 + wave;
+    constexpr int kTileKV      = 16;
+    constexpr int kHD          = 128;
+    constexpr int kThreadsPerQ = kHD / 2; // 64 threads per Q row (4 Q rows per 256-thread block)
+    const int tid    = int(threadIdx.x);
+    const int q_grp  = tid / kThreadsPerQ;
+    const int q_lane = tid % kThreadsPerQ;
+    const int h      = int(blockIdx.y);
+    const int q_loc  = int(blockIdx.x) * 4 + q_grp;
     const bool q_valid = (q_loc < seq_len);
 
     const int64_t head_off = int64_t(h) * total_patches * kHD;
@@ -327,8 +328,8 @@ void vision_sdpa_hd128_kernel(
     float q0 = 0.0f, q1 = 0.0f;
     if (q_valid) {
         const uint16_t* qp = Qh + int64_t(seq_start + q_loc) * kHD;
-        q0 = bf16_to_f32(qp[lane * 2]);
-        q1 = bf16_to_f32(qp[lane * 2 + 1]);
+        q0 = core::bf16_to_f32(qp[q_lane * 2]);
+        q1 = core::bf16_to_f32(qp[q_lane * 2 + 1]);
     }
     float acc0 = 0.0f, acc1 = 0.0f;
     float m_i = -INFINITY;
@@ -336,6 +337,7 @@ void vision_sdpa_hd128_kernel(
 
     __shared__ uint16_t s_k[kTileKV][kHD];
     __shared__ uint16_t s_v[kTileKV][kHD];
+    __shared__ float    s_grp[core::kWavesPerBlock<256>];
 
     for (int kv_start = 0; kv_start < seq_len; kv_start += kTileKV) {
         const int tile_len = min(kTileKV, seq_len - kv_start);
@@ -347,17 +349,18 @@ void vision_sdpa_hd128_kernel(
             *reinterpret_cast<uint32_t*>(&s_v[r][c2]) = *reinterpret_cast<const uint32_t*>(Vh + g_off);
         }
         __syncthreads();
-        if (q_valid) {
-            for (int j = 0; j < tile_len; ++j) {
-                float dot = fmaf(q0, bf16_to_f32(s_k[j][lane * 2]), q1 * bf16_to_f32(s_k[j][lane * 2 + 1]));
-                const float score = warp_sum_64(dot) * scale;
+        for (int j = 0; j < tile_len; ++j) {
+            const float dot = fmaf(q0, core::bf16_to_f32(s_k[j][q_lane * 2]),
+                                   q1 * core::bf16_to_f32(s_k[j][q_lane * 2 + 1]));
+            const float score = group64_sum_f32(dot, s_grp, tid) * scale;
+            if (q_valid) {
                 const float m_new = fmaxf(m_i, score);
                 const bool  m_fin = isfinite(m_new);
                 const float alpha = (!m_fin || m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
                 const float p     = (m_fin && isfinite(score))   ? expf(score - m_new) : 0.0f;
                 l_i  = fmaf(l_i, alpha, p);
-                acc0 = fmaf(acc0, alpha, p * bf16_to_f32(s_v[j][lane * 2]));
-                acc1 = fmaf(acc1, alpha, p * bf16_to_f32(s_v[j][lane * 2 + 1]));
+                acc0 = fmaf(acc0, alpha, p * core::bf16_to_f32(s_v[j][q_lane * 2]));
+                acc1 = fmaf(acc1, alpha, p * core::bf16_to_f32(s_v[j][q_lane * 2 + 1]));
                 m_i  = m_new;
             }
         }
@@ -366,8 +369,8 @@ void vision_sdpa_hd128_kernel(
     if (q_valid) {
         const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
         uint16_t* op = out + int64_t(seq_start + q_loc) * (num_heads * kHD) + h * kHD;
-        op[lane * 2]     = f32_to_bf16_rne(acc0 * inv_l);
-        op[lane * 2 + 1] = f32_to_bf16_rne(acc1 * inv_l);
+        op[q_lane * 2]     = core::f32_to_bf16_rne(acc0 * inv_l);
+        op[q_lane * 2 + 1] = core::f32_to_bf16_rne(acc1 * inv_l);
     }
 }
 
@@ -392,8 +395,8 @@ void vision_sdpa_hd72_kernel(
     constexpr int D2 = 36;
 
     const int tid    = int(threadIdx.x);
-    const int wave   = tid >> 6;
-    const int lane   = tid & 63;
+    const int q_grp  = tid / BK; // 0..3 (4 groups of 64 threads)
+    const int k_lane = tid % BK; // 0..63
     const int q_base = int(blockIdx.x) * BQ;
     const int h      = int(blockIdx.y);
 
@@ -401,6 +404,7 @@ void vision_sdpa_hd72_kernel(
     __shared__ alignas(4) uint16_t s_v[BK][D + 2];
     __shared__ float s_q[BQ][D];
     __shared__ float s_p[BQ][BK];
+    __shared__ float s_grp[core::kWavesPerBlock<256>];
 
     const int64_t head_base = int64_t(h) * total_patches * D;
     const uint16_t* q_head = q_bf16 + head_base;
@@ -411,12 +415,12 @@ void vision_sdpa_hd72_kernel(
         const int qi = idx / D;
         const int di = idx % D;
         const int ql = q_base + qi;
-        s_q[qi][di] = (ql < seq_len) ? bf16_to_f32(q_head[int64_t(seq_start + ql) * D + di]) : 0.0f;
+        s_q[qi][di] = (ql < seq_len) ? core::bf16_to_f32(q_head[int64_t(seq_start + ql) * D + di]) : 0.0f;
     }
     __syncthreads();
 
-    const int qi0 = wave * 2 + 0;
-    const int qi1 = wave * 2 + 1;
+    const int qi0 = q_grp * 2 + 0;
+    const int qi1 = q_grp * 2 + 1;
     float m0 = -INFINITY, l0 = 0.0f, m1 = -INFINITY, l1 = 0.0f;
     float o_a0 = 0.0f, o_b0 = 0.0f, o_a1 = 0.0f, o_b1 = 0.0f;
 
@@ -433,16 +437,16 @@ void vision_sdpa_hd72_kernel(
         __syncthreads();
 
         float sc0 = -INFINITY, sc1 = -INFINITY;
-        if (lane < bk_len) {
+        if (k_lane < bk_len) {
             float dot0 = 0.0f, dot1 = 0.0f;
-            const uint32_t* k_row = s_k[lane];
+            const uint32_t* k_row = s_k[k_lane];
             const float* q0_ptr = s_q[qi0];
             const float* q1_ptr = s_q[qi1];
             #pragma unroll 4
             for (int dj = 0; dj < D2; ++dj) {
                 const uint32_t kv = k_row[dj];
-                const float klo = bf16_lo_to_f32(kv);
-                const float khi = bf16_hi_to_f32(kv);
+                const float klo = core::bf16_lo_to_f32(kv);
+                const float khi = core::bf16_hi_to_f32(kv);
                 const int d = dj * 2;
                 dot0 = fmaf(q0_ptr[d + 0], klo, dot0);
                 dot0 = fmaf(q0_ptr[d + 1], khi, dot0);
@@ -453,23 +457,23 @@ void vision_sdpa_hd72_kernel(
             sc1 = dot1 * scale;
         }
 
-        const float mt0    = warp_max_64(sc0);
+        const float mt0    = group64_max_f32(sc0, s_grp, tid);
         const float m_new0 = fmaxf(m0, mt0);
         const bool  fin0   = isfinite(m_new0);
         const float alpha0 = (!fin0 || m0 == -INFINITY) ? 0.0f : expf(m0 - m_new0);
-        const float p0     = (lane < bk_len && fin0 && isfinite(sc0)) ? expf(sc0 - m_new0) : 0.0f;
-        l0 = fmaf(l0, alpha0, warp_sum_64(p0));
+        const float p0     = (k_lane < bk_len && fin0 && isfinite(sc0)) ? expf(sc0 - m_new0) : 0.0f;
+        l0 = fmaf(l0, alpha0, group64_sum_f32(p0, s_grp, tid));
         m0 = m_new0;
-        s_p[qi0][lane] = p0;
+        s_p[qi0][k_lane] = p0;
 
-        const float mt1    = warp_max_64(sc1);
+        const float mt1    = group64_max_f32(sc1, s_grp, tid);
         const float m_new1 = fmaxf(m1, mt1);
         const bool  fin1   = isfinite(m_new1);
         const float alpha1 = (!fin1 || m1 == -INFINITY) ? 0.0f : expf(m1 - m_new1);
-        const float p1     = (lane < bk_len && fin1 && isfinite(sc1)) ? expf(sc1 - m_new1) : 0.0f;
-        l1 = fmaf(l1, alpha1, warp_sum_64(p1));
+        const float p1     = (k_lane < bk_len && fin1 && isfinite(sc1)) ? expf(sc1 - m_new1) : 0.0f;
+        l1 = fmaf(l1, alpha1, group64_sum_f32(p1, s_grp, tid));
         m1 = m_new1;
-        s_p[qi1][lane] = p1;
+        s_p[qi1][k_lane] = p1;
 
         __syncthreads();
 
@@ -477,18 +481,18 @@ void vision_sdpa_hd72_kernel(
         o_a1 *= alpha1; o_b1 *= alpha1;
         const float* p0_row = s_p[qi0];
         const float* p1_row = s_p[qi1];
-        if (lane < 8) {
-            const int d_hi = lane + 64;
+        if (k_lane < 8) {
+            const int d_hi = k_lane + 64;
             for (int ki = 0; ki < bk_len; ++ki) {
                 const float pw0 = p0_row[ki], pw1 = p1_row[ki];
-                const float va = bf16_to_f32(s_v[ki][lane]);
-                const float vb = bf16_to_f32(s_v[ki][d_hi]);
+                const float va = core::bf16_to_f32(s_v[ki][k_lane]);
+                const float vb = core::bf16_to_f32(s_v[ki][d_hi]);
                 o_a0 = fmaf(pw0, va, o_a0); o_b0 = fmaf(pw0, vb, o_b0);
                 o_a1 = fmaf(pw1, va, o_a1); o_b1 = fmaf(pw1, vb, o_b1);
             }
         } else {
             for (int ki = 0; ki < bk_len; ++ki) {
-                const float va = bf16_to_f32(s_v[ki][lane]);
+                const float va = core::bf16_to_f32(s_v[ki][k_lane]);
                 o_a0 = fmaf(p0_row[ki], va, o_a0);
                 o_a1 = fmaf(p1_row[ki], va, o_a1);
             }
@@ -501,15 +505,15 @@ void vision_sdpa_hd72_kernel(
     if (ql0 < seq_len) {
         const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
         uint16_t* dst0 = out_bf16 + int64_t(seq_start + ql0) * out_stride + h * D;
-        dst0[lane] = f32_to_bf16_rne(o_a0 * inv_l0);
-        if (lane < 8) dst0[lane + 64] = f32_to_bf16_rne(o_b0 * inv_l0);
+        dst0[k_lane] = core::f32_to_bf16_rne(o_a0 * inv_l0);
+        if (k_lane < 8) dst0[k_lane + 64] = core::f32_to_bf16_rne(o_b0 * inv_l0);
     }
     const int ql1 = q_base + qi1;
     if (ql1 < seq_len) {
         const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
         uint16_t* dst1 = out_bf16 + int64_t(seq_start + ql1) * out_stride + h * D;
-        dst1[lane] = f32_to_bf16_rne(o_a1 * inv_l1);
-        if (lane < 8) dst1[lane + 64] = f32_to_bf16_rne(o_b1 * inv_l1);
+        dst1[k_lane] = core::f32_to_bf16_rne(o_a1 * inv_l1);
+        if (k_lane < 8) dst1[k_lane + 64] = core::f32_to_bf16_rne(o_b1 * inv_l1);
     }
 }
 
@@ -531,10 +535,10 @@ void vision_sdpa_hd64_kernel(
 ) {
     constexpr int kTileKV = 32;
     constexpr int kHD     = 64;
-    const int tid  = int(threadIdx.x);
-    const int wave = tid >> 6;
-    const int lane = tid & 63; // 0..63 == head_dim d!
-    const int h    = int(blockIdx.y);
+    const int tid    = int(threadIdx.x);
+    const int q_grp  = tid / kHD; // 0..3
+    const int d_lane = tid % kHD; // 0..63 == head_dim d
+    const int h      = int(blockIdx.y);
     const int q_base = int(blockIdx.x) * 16;
 
     const int64_t head_off = int64_t(h) * total_patches * kHD;
@@ -546,9 +550,9 @@ void vision_sdpa_hd64_kernel(
     int q_idx[4];
     #pragma unroll
     for (int qs = 0; qs < 4; ++qs) {
-        const int ql = q_base + wave * 4 + qs;
+        const int ql = q_base + q_grp * 4 + qs;
         q_idx[qs] = ql;
-        q_reg[qs] = (ql < seq_len) ? bf16_to_f32(Qh[int64_t(seq_start + ql) * kHD + lane]) : 0.0f;
+        q_reg[qs] = (ql < seq_len) ? core::bf16_to_f32(Qh[int64_t(seq_start + ql) * kHD + d_lane]) : 0.0f;
         acc[qs]   = 0.0f;
         m_val[qs] = -INFINITY;
         l_val[qs] = 0.0f;
@@ -556,6 +560,7 @@ void vision_sdpa_hd64_kernel(
 
     __shared__ uint16_t s_k[kTileKV][kHD];
     __shared__ uint16_t s_v[kTileKV][kHD];
+    __shared__ float    s_grp[core::kWavesPerBlock<256>];
     const int load_r  = tid >> 3; // 0..31
     const int load_c8 = tid & 7;  // 0..7 (8 BF16 = 1 uint4)
 
@@ -569,12 +574,12 @@ void vision_sdpa_hd64_kernel(
         __syncthreads();
 
         for (int j = 0; j < tile_len; ++j) {
-            const float kj = bf16_to_f32(s_k[j][lane]);
-            const float vj = bf16_to_f32(s_v[j][lane]);
+            const float kj = core::bf16_to_f32(s_k[j][d_lane]);
+            const float vj = core::bf16_to_f32(s_v[j][d_lane]);
             #pragma unroll
             for (int qs = 0; qs < 4; ++qs) {
+                const float score = group64_sum_f32(q_reg[qs] * kj, s_grp, tid) * scale;
                 if (q_idx[qs] < seq_len) {
-                    const float score = warp_sum_64(q_reg[qs] * kj) * scale;
                     const float m_new = fmaxf(m_val[qs], score);
                     const bool  m_fin = isfinite(m_new);
                     const float alpha = (!m_fin || m_val[qs] == -INFINITY) ? 0.0f : expf(m_val[qs] - m_new);
@@ -594,7 +599,7 @@ void vision_sdpa_hd64_kernel(
         const int ql = q_idx[qs];
         if (ql < seq_len) {
             const float inv_l = (l_val[qs] > 0.0f) ? (1.0f / l_val[qs]) : 0.0f;
-            out[int64_t(seq_start + ql) * out_stride + h * kHD + lane] = f32_to_bf16_rne(acc[qs] * inv_l);
+            out[int64_t(seq_start + ql) * out_stride + h * kHD + d_lane] = core::f32_to_bf16_rne(acc[qs] * inv_l);
         }
     }
 }
@@ -613,11 +618,11 @@ void vision_softmax_scale_f32_to_bf16_kernel(
     const int tid = int(threadIdx.x);
     const float* s_row = scores + int64_t(row) * cols;
     uint16_t*    p_row = probs  + int64_t(row) * cols;
-    __shared__ float s_wave[4];
+    __shared__ float s_wave[core::kWavesPerBlock<256>];
 
     float lmax = -INFINITY;
     for (int c = tid; c < cols; c += 256) lmax = fmaxf(lmax, s_row[c] * scale);
-    const float rmax = block_max_256(lmax, s_wave);
+    const float rmax = core::block_max_f32<256>(lmax, s_wave);
     const bool rmax_fin = isfinite(rmax);
 
     float lsum = 0.0f;
@@ -625,13 +630,13 @@ void vision_softmax_scale_f32_to_bf16_kernel(
         const float sc = s_row[c] * scale;
         lsum += (rmax_fin && isfinite(sc)) ? expf(sc - rmax) : 0.0f;
     }
-    const float rsum = block_sum_256(lsum, s_wave);
+    const float rsum = core::block_sum_f32<256>(lsum, s_wave);
     const float inv_sum = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
 
     for (int c = tid; c < cols; c += 256) {
         const float sc = s_row[c] * scale;
         const float p = (rmax_fin && isfinite(sc)) ? (expf(sc - rmax) * inv_sum) : 0.0f;
-        p_row[c] = f32_to_bf16_rne(p);
+        p_row[c] = core::f32_to_bf16_rne(p);
     }
 }
 
@@ -651,14 +656,14 @@ void vision_bias_residual_kernel(
     const int d   = int(blockIdx.y) * 256 + int(threadIdx.x);
     if (d >= dim) return;
     const int64_t off = int64_t(tok) * dim + d;
-    float y = bf16_to_f32(in_bf16[off]);
+    float y = core::bf16_to_f32(in_bf16[off]);
     if constexpr (HAS_BIAS) {
-        y = bf16_to_f32(f32_to_bf16_rne(y + bf16_to_f32(bias_bf16[d])));
+        y = core::bf16_to_f32(core::f32_to_bf16_rne(y + core::bf16_to_f32(bias_bf16[d])));
     }
     if constexpr (HAS_RESIDUAL) {
-        y = y + bf16_to_f32(res_bf16[off]);
+        y = y + core::bf16_to_f32(res_bf16[off]);
     }
-    out_bf16[off] = f32_to_bf16_rne(y);
+    out_bf16[off] = core::f32_to_bf16_rne(y);
 }
 
 // ============================================================================
@@ -674,10 +679,9 @@ void vision_swiglu_bf16_kernel(
     const int d   = int(blockIdx.y) * 256 + int(threadIdx.x);
     if (d >= inter_size) return;
     const uint16_t* row = gate_up + int64_t(tok) * (2 * inter_size);
-    const float g = bf16_to_f32(row[d]);
-    const float u = bf16_to_f32(row[inter_size + d]);
-    const float silu_g = g / (1.0f + expf(-g));
-    out[int64_t(tok) * inter_size + d] = f32_to_bf16_rne(silu_g * u);
+    const float g = core::bf16_to_f32(row[d]);
+    const float u = core::bf16_to_f32(row[inter_size + d]);
+    out[int64_t(tok) * inter_size + d] = core::f32_to_bf16_rne(core::safe_silu_f32(g) * u);
 }
 
 // ============================================================================
@@ -695,9 +699,9 @@ void vision_bias_gelu_kernel(
     const int d   = int(blockIdx.y) * 256 + int(threadIdx.x);
     if (d >= dim) return;
     const int64_t off = int64_t(tok) * dim + d;
-    float x = bf16_to_f32(in_bf16[off]);
+    float x = core::bf16_to_f32(in_bf16[off]);
     if constexpr (HAS_BIAS) {
-        x = bf16_to_f32(f32_to_bf16_rne(x + bf16_to_f32(bias_bf16[d])));
+        x = core::bf16_to_f32(core::f32_to_bf16_rne(x + core::bf16_to_f32(bias_bf16[d])));
     }
     float y;
     if constexpr (GELU_MODE == 0) {
@@ -708,7 +712,7 @@ void vision_bias_gelu_kernel(
         constexpr float kInvSqrt2 = 0.7071067811865475f;
         y = 0.5f * x * (1.0f + erff(x * kInvSqrt2));
     }
-    out_bf16[off] = f32_to_bf16_rne(y);
+    out_bf16[off] = core::f32_to_bf16_rne(y);
 }
 
 // ============================================================================
@@ -779,12 +783,12 @@ void vision_aligner_unfold_3x3_kernel(
     }
 }
 
-} // namespace sybila_vision_k
+} // namespace sybila_gen_vision
 
 // ============================================================================
-// Extern "C" ABI Wrappers (include/sybila/ops.h Section C)
+// Portable Generic Entry Points (11 ops in namespace sybila::kernels::generic)
 // ============================================================================
-extern "C" {
+namespace sybila::kernels::generic {
 
 void sybila_vision_rmsnorm_bf16(
     const void* x_bf16, const void* weight_bf16, void* out_bf16,
@@ -792,7 +796,7 @@ void sybila_vision_rmsnorm_bf16(
 ) {
     if (num_tokens <= 0 || dim <= 0) return;
     hipLaunchKernelGGL(
-        sybila_vision_k::vision_rmsnorm_bf16_kernel,
+        sybila_gen_vision::vision_rmsnorm_bf16_kernel,
         dim3(uint32_t(num_tokens)), dim3(256), 0, stream,
         reinterpret_cast<const uint16_t*>(x_bf16),
         reinterpret_cast<const uint16_t*>(weight_bf16),
@@ -806,7 +810,7 @@ void sybila_vision_layernorm_bf16(
 ) {
     if (num_tokens <= 0 || dim <= 0) return;
     hipLaunchKernelGGL(
-        sybila_vision_k::vision_layernorm_bf16_kernel,
+        sybila_gen_vision::vision_layernorm_bf16_kernel,
         dim3(uint32_t(num_tokens)), dim3(256), 0, stream,
         reinterpret_cast<const uint16_t*>(x_bf16),
         reinterpret_cast<const uint16_t*>(weight_bf16),
@@ -822,7 +826,7 @@ void sybila_vision_patch_bias_pos_embed_bf16(
 ) {
     if (num_patches <= 0 || hidden_size <= 0) return;
     hipLaunchKernelGGL(
-        sybila_vision_k::vision_patch_bias_pos_embed_kernel,
+        sybila_gen_vision::vision_patch_bias_pos_embed_kernel,
         dim3(uint32_t(num_patches)), dim3(256), 0, stream,
         reinterpret_cast<const uint16_t*>(proj_out_bf16),
         reinterpret_cast<const uint16_t*>(proj_bias_bf16),
@@ -848,7 +852,7 @@ void sybila_vision_qkv_rope_split_bf16(
     auto* vo = reinterpret_cast<uint16_t*>(v_out_bf16);
 
     #define LAUNCH_QKV(RM, HB) \
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_vision_k::vision_qkv_rope_split_kernel<RM, HB>), \
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_gen_vision::vision_qkv_rope_split_kernel<RM, HB>), \
             grid, dim3(64), 0, stream, qkv, b, cos_f32, sin_f32, qo, ko, vo, num_patches, num_heads, head_dim)
 
     if (rope_mode == 1) {
@@ -885,17 +889,17 @@ void sybila_vision_sdpa_varlen_bf16(
 
         if (head_dim == 128) {
             hipLaunchKernelGGL(
-                sybila_vision_k::vision_sdpa_hd128_kernel,
+                sybila_gen_vision::vision_sdpa_hd128_kernel,
                 dim3(uint32_t((len + 3) / 4), uint32_t(num_heads)), dim3(256), 0, stream,
                 qp, kp, vp, op, s0, len, total_patches, num_heads, scale);
         } else if (head_dim == 72) {
             hipLaunchKernelGGL(
-                sybila_vision_k::vision_sdpa_hd72_kernel,
+                sybila_gen_vision::vision_sdpa_hd72_kernel,
                 dim3(uint32_t((len + 7) / 8), uint32_t(num_heads)), dim3(256), 0, stream,
                 qp, kp, vp, op, s0, len, total_patches, num_heads, scale);
         } else if (head_dim == 64) {
             hipLaunchKernelGGL(
-                sybila_vision_k::vision_sdpa_hd64_kernel,
+                sybila_gen_vision::vision_sdpa_hd64_kernel,
                 dim3(uint32_t((len + 15) / 16), uint32_t(num_heads)), dim3(256), 0, stream,
                 qp, kp, vp, op, s0, len, total_patches, num_heads, scale);
         }
@@ -908,7 +912,7 @@ void sybila_vision_softmax_scale_f32_to_bf16(
 ) {
     if (num_rows <= 0 || cols <= 0) return;
     hipLaunchKernelGGL(
-        sybila_vision_k::vision_softmax_scale_f32_to_bf16_kernel,
+        sybila_gen_vision::vision_softmax_scale_f32_to_bf16_kernel,
         dim3(uint32_t(num_rows)), dim3(256), 0, stream,
         scores_f32, reinterpret_cast<uint16_t*>(probs_bf16), cols, scale);
 }
@@ -925,16 +929,16 @@ void sybila_vision_bias_residual_bf16(
     auto*       op  = reinterpret_cast<uint16_t*>(out_bf16);
 
     if (bp && rp) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_vision_k::vision_bias_residual_kernel<true, true>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_gen_vision::vision_bias_residual_kernel<true, true>),
                            grid, dim3(256), 0, stream, inp, bp, rp, op, dim);
     } else if (bp) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_vision_k::vision_bias_residual_kernel<true, false>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_gen_vision::vision_bias_residual_kernel<true, false>),
                            grid, dim3(256), 0, stream, inp, bp, nullptr, op, dim);
     } else if (rp) {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_vision_k::vision_bias_residual_kernel<false, true>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_gen_vision::vision_bias_residual_kernel<false, true>),
                            grid, dim3(256), 0, stream, inp, nullptr, rp, op, dim);
     } else {
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_vision_k::vision_bias_residual_kernel<false, false>),
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_gen_vision::vision_bias_residual_kernel<false, false>),
                            grid, dim3(256), 0, stream, inp, nullptr, nullptr, op, dim);
     }
 }
@@ -945,7 +949,7 @@ void sybila_vision_swiglu_bf16(
 ) {
     if (num_tokens <= 0 || inter_size <= 0) return;
     hipLaunchKernelGGL(
-        sybila_vision_k::vision_swiglu_bf16_kernel,
+        sybila_gen_vision::vision_swiglu_bf16_kernel,
         dim3(uint32_t(num_tokens), uint32_t((inter_size + 255) / 256)), dim3(256), 0, stream,
         reinterpret_cast<const uint16_t*>(gate_up_bf16),
         reinterpret_cast<uint16_t*>(out_bf16), inter_size);
@@ -962,11 +966,11 @@ void sybila_vision_bias_gelu_bf16(
     auto*       op  = reinterpret_cast<uint16_t*>(out_bf16);
 
     if (gelu_mode == 0) {
-        if (bp) hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_vision_k::vision_bias_gelu_kernel<true, 0>),  grid, dim3(256), 0, stream, inp, bp, op, dim);
-        else    hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_vision_k::vision_bias_gelu_kernel<false, 0>), grid, dim3(256), 0, stream, inp, nullptr, op, dim);
+        if (bp) hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_gen_vision::vision_bias_gelu_kernel<true, 0>),  grid, dim3(256), 0, stream, inp, bp, op, dim);
+        else    hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_gen_vision::vision_bias_gelu_kernel<false, 0>), grid, dim3(256), 0, stream, inp, nullptr, op, dim);
     } else {
-        if (bp) hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_vision_k::vision_bias_gelu_kernel<true, 1>),  grid, dim3(256), 0, stream, inp, bp, op, dim);
-        else    hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_vision_k::vision_bias_gelu_kernel<false, 1>), grid, dim3(256), 0, stream, inp, nullptr, op, dim);
+        if (bp) hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_gen_vision::vision_bias_gelu_kernel<true, 1>),  grid, dim3(256), 0, stream, inp, bp, op, dim);
+        else    hipLaunchKernelGGL(HIP_KERNEL_NAME(sybila_gen_vision::vision_bias_gelu_kernel<false, 1>), grid, dim3(256), 0, stream, inp, nullptr, op, dim);
     }
 }
 
@@ -978,7 +982,7 @@ void sybila_vision_patch_merge_unfold_bf16(
     const int64_t n_merged = int64_t(grid_h >> 1) * int64_t(grid_w >> 1);
     if (n_merged <= 0 || n_merged > 0x7FFFFFFFLL) return;
     hipLaunchKernelGGL(
-        sybila_vision_k::vision_patch_merge_unfold_2x2_kernel,
+        sybila_gen_vision::vision_patch_merge_unfold_2x2_kernel,
         dim3(uint32_t(n_merged), uint32_t((dim + 255) / 256)), dim3(256), 0, stream,
         reinterpret_cast<const uint16_t*>(in_bf16),
         reinterpret_cast<uint16_t*>(out_bf16), grid_h, grid_w, dim);
@@ -992,10 +996,10 @@ void sybila_vision_aligner_unfold_3x3_bf16(
     const int64_t n_out = int64_t((grid_h + 2) / 3) * int64_t((grid_w + 2) / 3);
     if (n_out <= 0 || n_out > 0x7FFFFFFFLL) return;
     hipLaunchKernelGGL(
-        sybila_vision_k::vision_aligner_unfold_3x3_kernel,
+        sybila_gen_vision::vision_aligner_unfold_3x3_kernel,
         dim3(uint32_t(n_out), uint32_t((dim + 255) / 256)), dim3(256), 0, stream,
         reinterpret_cast<const uint16_t*>(in_bf16),
         reinterpret_cast<uint16_t*>(out_bf16), grid_h, grid_w, dim);
 }
 
-} // extern "C"
+} // namespace sybila::kernels::generic
