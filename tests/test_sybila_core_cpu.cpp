@@ -1,0 +1,509 @@
+#include "sybila/config.hpp"
+#include "sybila/engine.hpp"
+#include "sybila/kv_cache.hpp"
+#include "sybila/runtime.hpp"
+#include "sybila/types.hpp"
+#include "runtime/mini_json.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+#define CHECK(cond, msg)                                                           \
+    do {                                                                           \
+        if (cond) {                                                                \
+            ++g_pass;                                                              \
+        } else {                                                                   \
+            ++g_fail;                                                              \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+        }                                                                          \
+    } while (0)
+
+void test_mini_json_u64_overflow() {
+    using namespace sybila::json;
+    // 1. Exact 2^63 and 2^64 - 1 (Audit Fix Q11 + Safetensors 64-bit offsets!)
+    const char* s =
+        R"({"i64_max":9223372036854775807,"u64_mid":9223372036854775808,"u64_max":18446744073709551615,"neg":-42,"surr":"\uD83D\uDE80"})";
+    JsonValue root;
+    std::string err;
+    CHECK(parse(s, std::strlen(s), root, &err), "mini_json parse valid u64 object");
+    CHECK(root.is_object(), "root is object");
+
+    const auto* i64m = root.get("i64_max");
+    const auto* u64m = root.get("u64_mid");
+    const auto* u64x = root.get("u64_max");
+    const auto* neg  = root.get("neg");
+    const auto* surr = root.get("surr");
+
+    CHECK(i64m && !i64m->is_u64_overflow && i64m->as_i64() == INT64_MAX && i64m->as_u64() == 9223372036854775807ULL,
+          "i64_max exact");
+    CHECK(u64m && u64m->is_u64_overflow && u64m->as_u64() == 9223372036854775808ULL,
+          "u64_mid (2^63) parsed with is_u64_overflow");
+    CHECK(u64m && u64m->as_double() > 0.0 && std::fabs(u64m->as_double() - 9223372036854775808.0) < 1024.0,
+          "u64_mid as_double() positive (Audit Q11 fix!)");
+    CHECK(u64x && u64x->is_u64_overflow && u64x->as_u64() == UINT64_MAX,
+          "u64_max (2^64-1) exact");
+    CHECK(u64x && u64x->as_double() > 1.8e19,
+          "u64_max as_double() > 1.8e19 (Audit Q11 fix!)");
+    CHECK(neg && neg->as_i64() == -42 && neg->as_u64(999ULL) == 999ULL,
+          "negative int returns fallback for as_u64");
+    CHECK(surr && surr->as_string() == "\xF0\x9F\x9A\x80",
+          "UTF-16 surrogate pair decoded to UTF-8 rocket");
+
+    // 2. Nesting depth cap (> 128 rejected cleanly without stack overflow)
+    std::string deep(200, '[');
+    deep.append(200, ']');
+    JsonValue bad;
+    CHECK(!parse(deep.data(), deep.size(), bad, &err), "depth > 128 rejected");
+}
+
+void test_manifest_autodetect_all_3_models() {
+    using namespace sybila;
+    struct Case {
+        const char* path;
+        ModelFamily expect_family;
+        TokenizerKind expect_tok;
+        int expect_vocab;
+        int expect_hidden;
+        int expect_layers;
+        bool check_safetensors;
+    };
+    const Case cases[] = {
+        {"/data/models/NemoChonk-Nano-95B-A7B-Preview",
+         ModelFamily::kNemoChonk, TokenizerKind::kTekken, 262144, 3072, 72, true},
+        {"/data/models/Qwen4-35B-A3B-FP8-Abliterated",
+         ModelFamily::kQwen4, TokenizerKind::kTiktoken, 248320, 2048, 40, true},
+        {"/data/models/DeepSeek-V4.1-Flash-1214-Uncensored",
+         ModelFamily::kDsv41, TokenizerKind::kHfBpe, 129280, 5120, 40, true},
+    };
+
+    for (const auto& c : cases) {
+        // Check if directory exists (skip gracefully if running outside rack)
+        std::ifstream p1(std::string(c.path) + "/params.json");
+        std::ifstream p2(std::string(c.path) + "/config.json");
+        if (!p1.good() && !p2.good()) {
+            std::printf("[INFO] Skipping missing model dir %s (not on rack)\n", c.path);
+            continue;
+        }
+        ModelManifest m;
+        std::string err;
+        const bool ok = ModelManifest::detect_and_load(c.path, m, &err);
+        CHECK(ok, (std::string("detect_and_load ") + c.path + " err=" + err).c_str());
+        CHECK(m.family == c.expect_family, "auto-detected ModelFamily matches");
+        CHECK(m.tokenizer_kind == c.expect_tok, "auto-detected TokenizerKind matches");
+        CHECK(m.vocab_size == c.expect_vocab, "manifest vocab_size matches");
+        CHECK(m.hidden_size == c.expect_hidden, "manifest hidden_size matches");
+        CHECK(m.num_layers == c.expect_layers, "manifest num_layers matches");
+        CHECK(m.has_vision, "manifest detected vision config");
+
+        if (c.expect_family == ModelFamily::kNemoChonk) {
+            CHECK(m.nemochonk.num_experts == 512 && m.nemochonk.num_experts_per_tok == 10,
+                  "NemoChonk 512E top-10");
+            CHECK(m.nemochonk.gdp_num_hh == 3 && m.nemochonk.gdp_n_heads == 24,
+                  "NemoChonk 3-HH GDP 24 heads");
+            CHECK(m.nemochonk.dsa_topk == 2048 && m.nemochonk.mtp_depth == 3,
+                  "NemoChonk DSA topk=2048 MTP-3");
+            CHECK(m.xgmi_max_dim() == 3840, "NemoChonk piggyback xgmi_max_dim=3840");
+            CHECK(m.pp_activation_dim() == 9216, "NemoChonk 3-stream WideRes pp_activation_dim=9216");
+            CHECK(m.is_eos_token(2) && !m.is_eos_token(0), "NemoChonk EOS token set");
+        } else if (c.expect_family == ModelFamily::kQwen4) {
+            CHECK(m.qwen4.num_experts == 256 && m.qwen4.num_experts_per_tok == 8,
+                  "Qwen4 256E top-8");
+            CHECK(m.qwen4.num_linear_layers == 30 && m.qwen4.num_full_layers == 10,
+                  "Qwen4 30 linear + 10 full attn layers");
+            CHECK(m.qwen4.vision_patch_size == 16 && m.qwen4.vision_hidden == 1152,
+                  "Qwen4 ViT patch=16 hidden=1152");
+            CHECK(m.pp_activation_dim() == 8192, "Qwen4 4-stream HC pp_activation_dim=8192");
+            CHECK(m.is_eos_token(248046) && m.is_eos_token(248044) && !m.is_eos_token(0) &&
+                  m.eos_token_ids.size() >= 2,
+                  "Qwen4 multi-EOS includes <|im_end|>=248046 and <|endoftext|>=248044");
+        } else if (c.expect_family == ModelFamily::kDsv41) {
+            CHECK(m.dsv41.n_routed_experts == 384 && m.dsv41.num_experts_per_tok == 6,
+                  "DSV4.1 384E top-6");
+            CHECK(m.dsv41.engram_layer_ids[0] == 1 && m.dsv41.engram_layer_ids[1] == 14,
+                  "DSV4.1 Engram layers {1, 14}");
+            CHECK(m.dsv41.dspark_block_size == 5 && m.dsv41.dspark_markov_rank == 256,
+                  "DSV4.1 DSpark block=5 markov=256");
+            CHECK(m.pp_activation_dim() == 20480, "DSV4.1 4-stream mHC pp_activation_dim=20480");
+            CHECK(m.is_eos_token(1) && !m.is_eos_token(0), "DSV4.1 EOS token set");
+        }
+
+        if (c.check_safetensors) {
+            SafetensorsIndex ckpt;
+            std::string serr;
+            CHECK(ckpt.open(c.path, &serr),
+                  (std::string("SafetensorsIndex::open ") + c.path + " err=" + serr).c_str());
+            CHECK(ckpt.num_tensors() > 100 && ckpt.num_shards() >= 1,
+                  "SafetensorsIndex loaded real shards and tensors");
+            // Overflow guard test on first real tensor
+            const auto& first_name = ckpt.tensors().begin()->first;
+            uint8_t dummy = 0;
+            CHECK(!ckpt.read_slice(first_name, UINT64_MAX - 2ULL, 8ULL, &dummy),
+                  "read_slice rejects uint64 rel_off+bytes overflow!");
+        }
+    }
+}
+
+void test_safetensors_corrupt_bounds_and_mxfp8() {
+    using namespace sybila;
+    // 1. Corrupt safetensors shard with o1 > file_size must be rejected cleanly
+    const std::string tmp_dir = "/tmp/sybila_corrupt_st_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    {
+        const std::string hdr = R"({"bad":{"dtype":"BF16","shape":[4],"data_offsets":[0,999999]}})";
+        const uint64_t hlen = hdr.size();
+        std::ofstream ofs(tmp_dir + "/bad.safetensors", std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+        ofs.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        const uint64_t zeros = 0;
+        ofs.write(reinterpret_cast<const char*>(&zeros), 8);
+    }
+    {
+        SafetensorsIndex idx;
+        std::string err;
+        CHECK(!idx.open(tmp_dir, &err), "Corrupt safetensors o1 > file_size rejected");
+    }
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    // 2. MXFP8 quantizer safety: scales strictly in [0..254], zero row -> scale=0, large values -> <=254
+    std::vector<uint16_t> bf16(64, 0);
+    for (int i = 0; i < 32; ++i) bf16[32 + i] = f32_to_bf16_rne_cpu(static_cast<float>(i - 16) * 1.5f);
+    std::vector<uint8_t> q(64, 0xFF), s(2, 0xFF);
+    SafetensorsIndex::quantize_bf16_to_mxfp8(bf16.data(), 2, 32, q.data(), s.data());
+    CHECK(s[0] == 0u, "MXFP8 zero block emits UE8M0 scale 0");
+    CHECK(s[1] >= 1u && s[1] <= 254u, "MXFP8 non-zero block emits safe UE8M0 in [1..254]");
+}
+
+void test_radix_prefix_cache_mm_partial_replay_and_admission() {
+    using namespace sybila;
+
+    PagedKvPool pool;
+    pool.init(/*max_reqs=*/4, /*max_blocks=*/32, /*max_blocks_per_req=*/16, /*block_size=*/64);
+
+    RadixPrefixCache pc;
+    RadixPrefixCache::Config pcfg;
+    pcfg.max_entries    = 4;
+    pcfg.kv_block_size  = 64;
+    pcfg.min_prefix_len = 64;
+    pcfg.swa_replay_toks = 0;
+    pc.init(pcfg);
+
+    // 1. Prefix-local 256-bit mm_tag WITHOUT whole-request length mix-in!
+    // Turn 1: prompt length 200 with image at [10 .. 74)
+    std::vector<int32_t> turn1(200);
+    for (int i = 0; i < 200; ++i) turn1[i] = 1000 + i;
+    const uint8_t img_a_bytes[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const uint8_t img_b_bytes[16] = {9, 9, 9, 9, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const Digest256 dig_a = compute_digest_256(img_a_bytes, sizeof(img_a_bytes), 1);
+    const Digest256 dig_b = compute_digest_256(img_b_bytes, sizeof(img_b_bytes), 1);
+
+    std::vector<ImageHashSpan> spans_a1 = {{10, 64, dig_a}};
+    std::vector<ImageHashSpan> spans_a2 = {{10, 64, dig_a}, {250, 32, dig_b}}; // Turn 2 adds 2nd image later!
+    std::vector<ImageHashSpan> spans_b1 = {{10, 64, dig_b}};                   // Different image at [10..74)!
+
+    // Allocate blocks for turn1 (prefix_len = 160 -> 2 full blocks + 1 private boundary block)
+    CHECK(pool.ensure_blocks_allocated(0, 160), "alloc blocks for slot 0");
+    std::vector<int32_t> full_blks = {pool.block_at(0, 0), pool.block_at(0, 1)};
+    int32_t priv_boundary = pool.alloc_block();
+    CHECK(priv_boundary >= 0 && priv_boundary != pool.block_at(0, 2),
+          "private boundary block distinct from active request block");
+
+    int pc_slot = -1;
+    int e_sys = pc.insert(turn1, 160, full_blks, priv_boundary, /*is_sys_anchor=*/true,
+                          pool, spans_a1, nullptr, &pc_slot);
+    CHECK(e_sys >= 0 && pc_slot >= 0 && pc.is_sys_anchor(e_sys), "inserted sys_anchor multimodal prefix");
+    pool.release_slot_blocks(0);
+    // Cached entry MUST still keep refcount == 1 on its full_blocks + private boundary block!
+    CHECK(pool.refcount(full_blks[0]) == 1 && pool.refcount(priv_boundary) == 1,
+          "cached prefix retains refcount after active slot release");
+
+    // Turn 2: longer prompt (350 tokens) sharing first 160 tokens + same first image + new 2nd image at 250!
+    // MUST HIT despite different total prompt length AND second image past prefix_len!
+    std::vector<int32_t> turn2(350);
+    for (int i = 0; i < 160; ++i) turn2[i] = turn1[i];
+    for (int i = 160; i < 350; ++i) turn2[i] = 5000 + i;
+    auto hit2 = pc.lookup(turn2, spans_a2);
+    CHECK(hit2.entry_idx == e_sys && hit2.matched_tokens == 160 && hit2.effective_hit_toks == 160 &&
+          hit2.boundary_block == priv_boundary && hit2.boundary_rem_toks == 32,
+          "Multi-turn longer prompt with extra later image HITS prefix-local 256-bit mm_tag!");
+
+    // Different image bytes at identical token IDs MUST MISS!
+    auto miss_diff_img = pc.lookup(turn2, spans_b1);
+    CHECK(miss_diff_img.entry_idx == -1, "Different image bytes at same tokens MUST MISS!");
+
+    // 2. is_sys_anchor eviction protection: insert 3 non-sys entries + 1 more -> sys_anchor survives!
+    for (int k = 0; k < 4; ++k) {
+        std::vector<int32_t> p(128, 7000 + k);
+        int32_t b0 = pool.alloc_block();
+        int32_t b1 = pool.alloc_block();
+        CHECK(b0 >= 0 && b1 >= 0, "alloc blocks for transient prefix");
+        pc.insert(p, 128, {b0, b1}, -1, /*is_sys_anchor=*/false, pool);
+    }
+    CHECK(pc.is_sys_anchor(e_sys), "is_sys_anchor survived transient LRU eviction!");
+
+    // 3. Partial-span replay (DSV4.1 128-tok SWA replay window!)
+    RadixPrefixCache pc_swa;
+    RadixPrefixCache::Config swa_cfg;
+    swa_cfg.max_entries     = 4;
+    swa_cfg.kv_block_size   = 64;
+    swa_cfg.min_prefix_len  = 64;
+    swa_cfg.swa_replay_toks = 128;
+    pc_swa.init(swa_cfg);
+    PagedKvPool pool_swa;
+    pool_swa.init(2, 32, 16, 64);
+    std::vector<int32_t> long_p(320);
+    for (int i = 0; i < 320; ++i) long_p[i] = i + 10;
+    pc_swa.insert(long_p, 256, {0, 1, 2, 3}, -1, false, pool_swa);
+    auto swa_hit = pc_swa.lookup(long_p);
+    CHECK(swa_hit.matched_tokens == 256 && swa_hit.effective_hit_toks == 128 && swa_hit.replay_start == 128,
+          "Partial-span SWA 128-tok replay sets effective_hit=128, replay_start=128");
+
+    // 4. Adaptive periodic stride check up to 1M tokens (<= 10 total checkpoints!)
+    auto ckpts_1m = pc.compute_checkpoint_lengths(1000000, /*sys_anchor_len=*/512);
+    CHECK(!ckpts_1m.empty() && ckpts_1m.size() <= 10 && ckpts_1m.front() == 512,
+          "Adaptive periodic stride keeps <=10 checkpoints at 1M tokens with sys_anchor");
+
+    // 5. Zero un-admittable waiting req LRU thrashing!
+    const int before_pc_size = pc.size();
+    const int evictable = pc.count_evictable_blocks(pool);
+    CHECK(!pool.can_admit(/*needed_blocks=*/1000, evictable),
+          "Un-admittable request rejected BEFORE evicting anything!");
+    CHECK(pc.size() == before_pc_size,
+          "PrefixCache untouched when waiting request is un-admittable (0 LRU thrash!)");
+}
+
+void test_shm_arc_offload_and_war_guard() {
+    using namespace sybila;
+
+    ShmArcOffload arc;
+    // Pure CPU mode (bounce_mb = 0): 4 slots * 4096 B stride = 16 KiB
+    CHECK(arc.init(/*cpu_bytes=*/4ULL * 4096ULL, /*block_payload_bytes=*/1024, /*bounce_mb=*/0),
+          "ShmArcOffload CPU-only init");
+    CHECK(arc.enabled() && arc.blocks_total() == 4, "ARC capacity == 4 blocks");
+
+    const uint8_t img_bytes[8] = {42, 43, 44, 45, 46, 47, 48, 49};
+    const Digest256 tag1 = compute_digest_256(img_bytes, 8, 7);
+    const Digest256 tag2 = compute_digest_256(img_bytes, 8, 8);
+
+    std::vector<uint8_t> payload(1024);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
+
+    // Enable test hold so D2H ticket stays pending and triggers WAR guard on block reuse!
+    arc.set_test_hold_d2h_completion(true);
+    uint64_t ticket1 = 0;
+    CHECK(arc.enqueue_store_from_gpu0(0x1111ULL, {payload.data()}, {payload.size()},
+                                      nullptr, &ticket1, &tag1),
+          "ARC enqueue_store block 0x1111");
+    CHECK(ticket1 == 1ULL && arc.completed_d2h_ticket() == 0ULL,
+          "D2H ticket held pending for WAR guard test");
+
+    // Verify 256-bit mm_tag validation on ARC lookup
+    CHECK(arc.lookup_and_pin(0x1111ULL, &tag2) == -1, "ARC lookup rejects wrong 256-bit mm_tag");
+    int64_t slot = arc.lookup_and_pin(0x1111ULL, &tag1);
+    CHECK(slot >= 0, "ARC lookup succeeds with matching 256-bit mm_tag");
+
+    // Verify data integrity roundtrip
+    std::vector<uint8_t> readback(1024, 0);
+    CHECK(arc.load_block_to_gpu(0, slot, {readback.data()}, {readback.size()}, nullptr),
+          "ARC load_block_to_gpu readback");
+    CHECK(readback == payload, "ARC payload roundtrip bit-exact!");
+    arc.unpin(slot);
+
+    // Exercise PagedKvPool block reuse triggering ShmArcOffload WAR guard!
+    PagedKvPool pool;
+    pool.init(1, 1, 1, 64);
+    pool.set_block_d2h_ticket(0, ticket1);
+    CHECK(arc.war_wait_count() == 0, "war_wait_count starts at 0");
+    int32_t reused = pool.alloc_block(nullptr, &arc, nullptr, 0);
+    CHECK(reused == 0, "reused physical block 0");
+    CHECK(arc.war_wait_count() == 1 && arc.completed_d2h_ticket() >= ticket1,
+          "Monotonic D2H WAR guard fired on block reuse and advanced ticket!");
+    CHECK(pool.block_d2h_ticket(0) == 0ULL, "block D2H ticket cleared after WAR wait");
+
+    // Test ARC eviction past capacity (4 slots -> store 6 blocks -> pinned block protected!)
+    arc.set_test_hold_d2h_completion(false);
+    int64_t pinned_slot = arc.lookup_and_pin(0x1111ULL, &tag1);
+    CHECK(pinned_slot >= 0, "pin block 0x1111");
+    for (uint64_t h = 2; h <= 6; ++h) {
+        uint64_t tk = 0;
+        CHECK(arc.enqueue_store_from_gpu0(0x1000ULL + h, {payload.data()}, {payload.size()},
+                                          nullptr, &tk, &tag1),
+              "ARC store extra block");
+    }
+    CHECK(arc.contains(0x1111ULL, &tag1), "Pinned ARC block protected from eviction!");
+    arc.unpin(pinned_slot);
+    arc.shutdown();
+}
+
+void test_sparse_horizon_and_tight_kv_helpers() {
+    using namespace sybila;
+    ModelCapabilities caps{};
+    caps.has_sparse_attention = true;
+    caps.sparse_budget        = 2048;
+
+    // Audit Q2: sparse_mode is NEVER 0 when has_sparse_attention==true (always updates indexer keys!)
+    CHECK(compute_sparse_mode(caps, true, 128)  == 1, "short ctx => mode 1 (update_only, NEVER skip!)");
+    CHECK(compute_sparse_mode(caps, true, 2048) == 1, "at budget => mode 1 (update_only)");
+    CHECK(compute_sparse_mode(caps, true, 2049) == 2, "past budget => mode 2 (update_and_select)");
+    CHECK(compute_sparse_mode(caps, false, 128) == 2, "short bypass off => mode 2");
+
+    // Audit Q9: 2*K sparse horizon
+    CHECK(compute_max_step_ctx(2040, 3) == 2046, "K=3 => cur + 2*K = +6");
+    CHECK(compute_max_step_ctx(2045, 3) == 2051, "K=3 crosses 2048 safely with 2*K horizon");
+    CHECK(compute_max_step_ctx(2047, 1) == 2049, "K=1 => cur + (K+1) = +2");
+
+    // 2*qlen tight-KV headroom
+    CHECK(compute_tight_kv_target_len(100, 3, 8192) == 108, "K=3 qlen=4 => cur + 2*qlen = +8");
+    CHECK(compute_tight_kv_target_len(8190, 3, 8192) == 8192, "clamped to max_seq_len");
+
+    // 1-indexed burst ring slot mapping (Bug S1 regression check: seq_num = s + 1 -> slot = (s + 1) & 63)
+    CHECK(((0ULL + 1ULL) & (static_cast<uint64_t>(kRingDepth) - 1ULL)) == 1ULL, "step 0 -> ring slot 1");
+    CHECK(((62ULL + 1ULL) & (static_cast<uint64_t>(kRingDepth) - 1ULL)) == 63ULL, "step 62 -> ring slot 63");
+    CHECK(((63ULL + 1ULL) & (static_cast<uint64_t>(kRingDepth) - 1ULL)) == 0ULL, "step 63 -> ring slot 0");
+    CHECK(((64ULL + 1ULL) & (static_cast<uint64_t>(kRingDepth) - 1ULL)) == 1ULL, "step 64 -> ring slot 1");
+}
+
+void test_hybrid_pp_tp_partitioning_and_kv_scaling() {
+    using namespace sybila;
+
+    // 1. Rank <-> (stage, tp_rank) bijection across all valid PP x TP grids (<= 8 GPUs)
+    const int configs[][2] = {{1,1}, {1,2}, {1,4}, {1,8}, {2,1}, {2,2}, {2,4}, {4,1}, {4,2}, {8,1}};
+    for (const auto& cfg_pair : configs) {
+        const int pp = cfg_pair[0];
+        const int tp = cfg_pair[1];
+        const int total = pp * tp;
+        EngineConfig ec;
+        ec.pp_size = pp;
+        ec.tp_size = tp;
+        CHECK(ec.total_ranks() == total, "EngineConfig::total_ranks == pp*tp");
+        for (int g = 0; g < total; ++g) {
+            const int s  = stage_of_rank(g, tp);
+            const int tr = tp_rank_of(g, tp);
+            CHECK(s >= 0 && s < pp && tr >= 0 && tr < tp, "stage & tp_rank in bounds");
+            CHECK(global_rank_of(s, tr, tp) == g, "global_rank_of inverse matches");
+        }
+    }
+
+    // 2. Balanced contiguous layer_range_for_stage across 40-layer models + uneven counts
+    const int layer_counts[] = {40, 72, 37, 1};
+    const int pp_vals[]      = {1, 2, 4, 8};
+    for (int L : layer_counts) {
+        for (int pp : pp_vals) {
+            int covered = 0;
+            int prev_end = 0;
+            for (int s = 0; s < pp; ++s) {
+                const StageLayerRange lr = layer_range_for_stage(L, pp, s);
+                CHECK(lr.start == prev_end && lr.end >= lr.start, "contiguous non-overlapping stage range");
+                if (lr.count() > 0) {
+                    CHECK(lr.contains(lr.start) && lr.contains(lr.end - 1) && !lr.contains(lr.end),
+                          "StageLayerRange::contains exact");
+                }
+                covered += lr.count();
+                prev_end = lr.end;
+            }
+            CHECK(covered == L && prev_end == L, "stages cover exact num_layers");
+        }
+    }
+
+    // 3. Exact 40-block PP=2/PP=4 splits (NemoChonk / Qwen4 / DSV4.1)
+    CHECK(layer_range_for_stage(40, 2, 0).start == 0  && layer_range_for_stage(40, 2, 0).end == 20, "40L PP=2 s0=[0,20)");
+    CHECK(layer_range_for_stage(40, 2, 1).start == 20 && layer_range_for_stage(40, 2, 1).end == 40, "40L PP=2 s1=[20,40)");
+    CHECK(layer_range_for_stage(40, 4, 2).start == 20 && layer_range_for_stage(40, 4, 2).end == 30, "40L PP=4 s2=[20,30)");
+    CHECK(layer_range_for_stage(40, 4, 3).start == 30 && layer_range_for_stage(40, 4, 3).end == 40, "40L PP=4 s3=[30,40)");
+
+    // 4. Per-stage KV pool sizing multiplies unique KV blocks by ~PP on fixed 64 GiB MI250 VRAM!
+    constexpr size_t k64GiB = 64ULL << 30;
+    constexpr size_t kNonKv = 24ULL << 30; // ~24 GiB weights + scratch per GPU (same for TP=4 vs PP=2xTP=2!)
+    constexpr size_t kFullBlkBytes = 8ULL * 64ULL * 512ULL; // 8 replicated KV layers * 64 toks * 512 B
+    EngineConfig ec_tp4;
+    ec_tp4.pp_size = 1; ec_tp4.tp_size = 4; ec_tp4.max_seq_len = 1048576; ec_tp4.max_batch_size = 32;
+    EngineConfig ec_pp2;
+    ec_pp2.pp_size = 2; ec_pp2.tp_size = 2; ec_pp2.max_seq_len = 1048576; ec_pp2.max_batch_size = 32;
+    EngineConfig ec_pp4;
+    ec_pp4.pp_size = 4; ec_pp4.tp_size = 2; ec_pp4.max_seq_len = 1048576; ec_pp4.max_batch_size = 32;
+
+    const int blks_pp1 = compute_unified_kv_pool_blocks(ec_tp4, k64GiB, kFullBlkBytes,     kNonKv);
+    const int blks_pp2 = compute_unified_kv_pool_blocks(ec_pp2, k64GiB, kFullBlkBytes / 2, kNonKv);
+    const int blks_pp4 = compute_unified_kv_pool_blocks(ec_pp4, k64GiB, kFullBlkBytes / 4, kNonKv);
+    CHECK(blks_pp2 == blks_pp1 * 2, "PP=2 halves per-stage KV bytes -> exact 2x unique KV blocks!");
+    CHECK(blks_pp4 == blks_pp1 * 4, "PP=4 quarters per-stage KV bytes -> exact 4x unique KV blocks!");
+
+    // 5. Micro-batch wave partition covers all B requests disjointly for B=1..16, PP=2/4
+    for (int pp : {2, 4}) {
+        for (int B = 1; B <= 16; ++B) {
+            const int M = std::min(pp, B);
+            int total_covered = 0;
+            int prev = 0;
+            for (int m = 0; m < M; ++m) {
+                const int s0 = (m * B) / M;
+                const int s1 = ((m + 1) * B) / M;
+                CHECK(s0 == prev && s1 > s0, "micro-batch slice non-empty & contiguous");
+                total_covered += (s1 - s0);
+                prev = s1;
+            }
+            CHECK(total_covered == B && prev == B, "micro-batches partition B requests exactly");
+        }
+    }
+}
+
+void test_kv_and_offload_security_hardening() {
+    // 1. RadixPrefixCache::compute_checkpoint_lengths near INT_MAX must NOT overflow / loop infinitely!
+    sybila::RadixPrefixCache pc;
+    sybila::RadixPrefixCache::Config pcfg;
+    pcfg.max_entries    = 8;
+    pcfg.kv_block_size  = 64;
+    pcfg.min_prefix_len = 64;
+    pc.init(pcfg);
+    auto pts = pc.compute_checkpoint_lengths(2000000000, 0);
+    CHECK(!pts.empty() && pts.size() <= 16, "compute_checkpoint_lengths near INT_MAX bounded without int32 overflow");
+
+    // 2. PagedKvPool::blocks_needed_for_len near INT_MAX + ensure_blocks_allocated rejects > max_blocks_per_req
+    sybila::PagedKvPool pool;
+    pool.init(/*max_reqs=*/2, /*max_blocks=*/16, /*max_blocks_per_req=*/4, /*block_size=*/64);
+    CHECK(pool.blocks_needed_for_len(2147483647) == 33554432, "blocks_needed_for_len INT_MAX no signed overflow");
+    CHECK(!pool.ensure_blocks_allocated(0, 64 * 5), "ensure_blocks_allocated rejects target_len > max_blocks_per_req");
+
+    // 3. ShmArcOffload rejects size_t overflow in sizes[] & block_payload_bytes overflow & null ptrs
+    sybila::ShmArcOffload arc;
+    CHECK(!arc.init(1024 * 1024, std::numeric_limits<size_t>::max() - 100ULL, 0, 0, 0), "ShmArcOffload rejects align_up_4096 overflow");
+    CHECK(arc.init(64 * 1024, 4096, 0, 0, 0), "ShmArcOffload CPU-only init ok");
+    uint8_t dummy[16] = {};
+    const std::vector<const void*> bad_ptrs = {dummy, dummy};
+    const std::vector<size_t> wrap_sizes    = {std::numeric_limits<size_t>::max(), 16ULL};
+    CHECK(!arc.enqueue_store_from_gpu0(0x1234ULL, bad_ptrs, wrap_sizes, nullptr), "ShmArcOffload blocks sizes[] wraparound");
+    const std::vector<const void*> null_ptrs = {nullptr};
+    const std::vector<size_t> ok_sizes       = {16ULL};
+    CHECK(!arc.enqueue_store_from_gpu0(0x1235ULL, null_ptrs, ok_sizes, nullptr), "ShmArcOffload blocks null src ptr");
+    arc.shutdown();
+}
+
+} // namespace
+
+int main() {
+    test_mini_json_u64_overflow();
+    test_manifest_autodetect_all_3_models();
+    test_safetensors_corrupt_bounds_and_mxfp8();
+    test_radix_prefix_cache_mm_partial_replay_and_admission();
+    test_shm_arc_offload_and_war_guard();
+    test_sparse_horizon_and_tight_kv_helpers();
+    test_hybrid_pp_tp_partitioning_and_kv_scaling();
+    test_kv_and_offload_security_hardening();
+
+    std::printf("test_sybila_core_cpu: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}

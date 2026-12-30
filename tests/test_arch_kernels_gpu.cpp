@@ -1,0 +1,1923 @@
+// sybila_core GPU Unit Test Suite: ALL 7 Architecture Kernel TUs (@uni-models)
+// Covers:
+//   1. gdp.hip    - 3-Householder GDP decode/verify (ring wrap) vs 3.30x V3 BF16-MFMA FLA prefill,
+//                   -104.0f spike clamp, gated RMSNorm vs fused T<=2 o_proj
+//   2. dsa.hip    - NoPE KV insert (FP8/BF16), Indexer K insert, V7 MFMA Indexer with explicit
+//                   E4M3FN subnormals (1-cycle v_pk_mul_f16(..., 256.0h) fix), V5 MQA decode vs prefill
+//   3. gdn.hip    - 0-spill __launch_bounds__(64,4) GDN decode vs 3.30x V3 BF16-MFMA FLA prefill,
+//                   -104.0f spike clamp, gated RMSNorm sigmoid
+//   4. qsa.hip    - Audit Q2 unconditional QSA K update across >2048, Audit Q6 3D M-RoPE & decode
+//                   rope_delta_dev in BOTH attn & QSA indexer, Audit Q8 softmax NaN guard,
+//                   NVFP4 & BF16 paged GQA decode (splits=1/4) vs prefill
+//   5. ple.hip    - 128-shard FP8 PLE hash+gather (EOS reset, TP2 shards, ring wrap) &
+//                   dilated causal conv (k=4, d=3) + gate + optional L1 Gemma RMSNorm
+//   6. mla.hip    - r=2 compressor (1-launch decode + 2-launch race-free prefill), L20 r=1 comp,
+//                   Q-RoPE+SWA insert, idx_q_rope_quant, idx_wk_norm_rope_store (decode & prefill),
+//                   Audit max_end CTA-max heterogeneous ctx_lens={200,32,144,64}, TopK512/2048/dense,
+//                   Audit num_splits==1 LDS WAR __syncthreads() fix vs splits=4 (2-kernel & coop)
+//   7. engram.hip - TP8 local partials + finish with token_mask vs exact CPU FP32 reference
+//   8. PP x TP    - Hybrid PP x TP stage-split invariants + GPU bit-exact PP=2 vs PP=1
+//                   activation handoff for WideRes (9216), HC4 (8192), and mHC4 (20480)!
+//
+// Run on GPU 6 ONLY via:
+//   flock /tmp/gpu6.lock env -u HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES=6 HIP_ENABLE_DEFERRED_LOADING=0 ./test_arch_kernels_gpu
+
+#include "sybila/config.hpp"
+#include "sybila/ops.h"
+#include "sybila/types.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <hip/hip_runtime.h>
+#include <limits>
+#include <numeric>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+#define HIP_CHECK(expr)                                                                     \
+    do {                                                                                    \
+        hipError_t _err = (expr);                                                           \
+        if (_err != hipSuccess) {                                                           \
+            std::fprintf(stderr, "[FATAL HIP] %s:%d: %s -> %s\n", __FILE__, __LINE__, #expr, \
+                         hipGetErrorString(_err));                                          \
+            std::exit(2);                                                                   \
+        }                                                                                   \
+    } while (0)
+
+#define CHECK(cond, fmt, ...)                                                               \
+    do {                                                                                    \
+        if (cond) {                                                                         \
+            ++g_pass;                                                                       \
+        } else {                                                                            \
+            ++g_fail;                                                                       \
+            std::fprintf(stderr, "  [FAIL] %s:%d: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        }                                                                                   \
+    } while (0)
+
+// ============================================================================
+// Exact IEEE-754 Host Helpers & Deterministic PRNG
+// ============================================================================
+
+struct Rng {
+    uint64_t state;
+    explicit Rng(uint64_t seed) : state(seed ? seed : 0x9E3779B97F4A7C15ULL) {}
+    uint64_t next_u64() {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    float uniform(float lo, float hi) {
+        const double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+        return static_cast<float>(lo + (hi - lo) * u);
+    }
+    int32_t randint(int32_t lo, int32_t hi_excl) {
+        return lo + static_cast<int32_t>(next_u64() % static_cast<uint64_t>(hi_excl - lo));
+    }
+};
+
+inline uint16_t f32_to_bf16_rne(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+inline float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline float ceil_pow2_ue8m0(float raw_scale) {
+    uint32_t u = 0;
+    std::memcpy(&u, &raw_scale, 4);
+    if (u == 0u) return 0.0f;
+    uint32_t rounded = (u + 0x007FFFFFu) & 0x7F800000u;
+    float out = 0.0f;
+    std::memcpy(&out, &rounded, 4);
+    return out;
+}
+
+inline uint8_t f32_to_fp8_e4m3fn_rne(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, 4);
+    const uint32_t sign  = (u >> 24) & 0x80u;
+    const uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (abs_u > 0x7F800000u) return static_cast<uint8_t>(sign | 0x7Fu);
+    if (abs_u >= 0x43E00000u) return static_cast<uint8_t>(sign | 0x7Eu);
+    if (abs_u < 0x3C800000u) {
+        float abs_f = 0.0f;
+        std::memcpy(&abs_f, &abs_u, 4);
+        const float scaled = abs_f * 512.0f + 8388608.0f;
+        uint32_t su = 0;
+        std::memcpy(&su, &scaled, 4);
+        const uint32_t m = su & 0x7FFFFFu;
+        if (m >= 8u) return static_cast<uint8_t>(sign | 0x08u);
+        return static_cast<uint8_t>(sign | m);
+    }
+    const uint32_t exp_m   = abs_u - 0x3C000000u;
+    const uint32_t lsb     = (exp_m >> 20) & 1u;
+    const uint32_t rounded = exp_m + 0x7FFFFu + lsb;
+    uint32_t code          = rounded >> 20;
+    if (code >= 0x7Eu) code = 0x7Eu;
+    return static_cast<uint8_t>(sign | code);
+}
+
+inline float fp8_e4m3fn_to_f32(uint8_t b) {
+    const uint32_t sign = (static_cast<uint32_t>(b) & 0x80u) << 24;
+    const uint32_t mag  = static_cast<uint32_t>(b) & 0x7Fu;
+    if (mag == 0x7Fu) {
+        uint32_t u = sign | 0x7FC00000u;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    }
+    if (mag < 8u) {
+        const float v = static_cast<float>(mag) * (1.0f / 512.0f);
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        u |= sign;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    }
+    const uint32_t u = sign | (0x3C000000u + (mag << 20));
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline float silu_f32(float x) { return x / (1.0f + std::exp(-x)); }
+inline float sigmoid_f32(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+struct DiffStats {
+    double cos_sim  = 0.0;
+    float  max_abs  = 0.0f;
+    int    nonfinite = 0;
+};
+
+DiffStats compare_f32(const std::vector<float>& a, const std::vector<float>& b) {
+    DiffStats s{};
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            ++s.nonfinite;
+            continue;
+        }
+        const float d = std::fabs(a[i] - b[i]);
+        if (d > s.max_abs) s.max_abs = d;
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        na  += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        nb  += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    s.cos_sim = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : ((na == 0.0 && nb == 0.0) ? 1.0 : 0.0);
+    return s;
+}
+
+std::vector<float> bf16_vec_to_f32(const std::vector<uint16_t>& v) {
+    std::vector<float> out(v.size());
+    for (size_t i = 0; i < v.size(); ++i) out[i] = bf16_to_f32(v[i]);
+    return out;
+}
+
+template <typename T>
+struct GpuBuf {
+    T*     ptr   = nullptr;
+    size_t count = 0;
+
+    GpuBuf() = default;
+    explicit GpuBuf(size_t n) : count(n) {
+        if (n > 0) HIP_CHECK(hipMalloc(&ptr, n * sizeof(T)));
+    }
+    ~GpuBuf() {
+        if (ptr) (void)hipFree(ptr);
+    }
+    GpuBuf(const GpuBuf&) = delete;
+    GpuBuf& operator=(const GpuBuf&) = delete;
+
+    void zero() {
+        if (ptr && count > 0) HIP_CHECK(hipMemset(ptr, 0, count * sizeof(T)));
+    }
+    void upload(const std::vector<T>& h) {
+        if (h.size() > count) {
+            std::fprintf(stderr, "GpuBuf upload overflow: %zu > %zu\n", h.size(), count);
+            std::exit(2);
+        }
+        if (!h.empty()) HIP_CHECK(hipMemcpy(ptr, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice));
+    }
+    std::vector<T> download(size_t n = 0) const {
+        if (n == 0) n = count;
+        std::vector<T> h(n);
+        if (n > 0) HIP_CHECK(hipMemcpy(h.data(), ptr, n * sizeof(T), hipMemcpyDeviceToHost));
+        return h;
+    }
+};
+
+void build_rope_table(int max_pos, int rotary_dim, double theta, std::vector<float>& cos_sin) {
+    const int half = rotary_dim / 2;
+    cos_sin.resize(static_cast<size_t>(max_pos) * rotary_dim);
+    for (int p = 0; p < max_pos; ++p) {
+        for (int i = 0; i < half; ++i) {
+            const double inv_freq = 1.0 / std::pow(theta, static_cast<double>(2 * i) / static_cast<double>(rotary_dim));
+            const double ang = static_cast<double>(p) * inv_freq;
+            cos_sin[static_cast<size_t>(p) * rotary_dim + i]        = static_cast<float>(std::cos(ang));
+            cos_sin[static_cast<size_t>(p) * rotary_dim + half + i] = static_cast<float>(std::sin(ang));
+        }
+    }
+}
+
+// ============================================================================
+// SUITE 1: NemoChonk GDP (gdp.hip)
+// ============================================================================
+void test_gdp(hipStream_t stream) {
+    std::printf("[Suite 1] gdp.hip (3-Householder GDP Decode vs 3.30x V3 FLA Prefill + Fused o_proj)\n");
+    Rng rng(1001);
+
+    constexpr int HL = 6;
+    constexpr int STATE_SLOTS = 12;
+    constexpr int CONV_DIM = HL * 704;
+    constexpr int Z_OFF    = HL * 704;
+    constexpr int IN_ROWS  = HL * 772;
+    constexpr int V_DIM    = HL * 64;
+    constexpr int L1 = 133; // non-multiple of 64!
+    constexpr int L2 = 67;  // continuation chunk!
+    constexpr int L_TOT = L1 + L2;
+
+    std::vector<uint16_t> h_qkvz(static_cast<size_t>(L_TOT) * IN_ROWS);
+    for (int t = 0; t < L_TOT; ++t) {
+        for (int c = 0; c < HL * 768; ++c) {
+            h_qkvz[static_cast<size_t>(t) * IN_ROWS + c] = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+        }
+        for (int h = 0; h < HL; ++h) {
+            h_qkvz[static_cast<size_t>(t) * IN_ROWS + HL * 768 + h] = f32_to_bf16_rne(rng.uniform(-1.5f, 1.5f));
+            for (int r = 0; r < 3; ++r) {
+                h_qkvz[static_cast<size_t>(t) * IN_ROWS + HL * 769 + h * 3 + r] = f32_to_bf16_rne(rng.uniform(-1.0f, 1.0f));
+            }
+        }
+    }
+    std::vector<uint16_t> h_convw(static_cast<size_t>(CONV_DIM) * 4);
+    for (auto& v : h_convw) v = f32_to_bf16_rne(rng.uniform(-0.35f, 0.35f));
+
+    std::vector<float> h_neg_exp_A(HL), h_dt_bias(HL);
+    for (int h = 0; h < HL; ++h) {
+        h_neg_exp_A[h] = -rng.uniform(0.05f, 0.4f);
+        h_dt_bias[h]   = rng.uniform(-0.5f, 0.5f);
+    }
+
+    GpuBuf<uint16_t> d_qkvz(h_qkvz.size()), d_convw(h_convw.size());
+    GpuBuf<float>    d_A(HL), d_dt(HL);
+    d_qkvz.upload(h_qkvz);
+    d_convw.upload(h_convw);
+    d_A.upload(h_neg_exp_A);
+    d_dt.upload(h_dt_bias);
+
+    // Reference path: step-by-step fused_conv_householder (prefill_mode=0 with ring wrap starting at slot 10!)
+    constexpr int MAX_REQS = 2;
+    constexpr int REQ_SLOT = 1;
+    const size_t conv_pool_elems = static_cast<size_t>(MAX_REQS) * STATE_SLOTS * CONV_DIM * 3;
+    const size_t ssm_pool_elems  = static_cast<size_t>(MAX_REQS) * STATE_SLOTS * HL * 64 * 128;
+
+    GpuBuf<uint16_t> d_conv_step(conv_pool_elems), d_conv_fla(conv_pool_elems);
+    GpuBuf<float>    d_ssm_step(ssm_pool_elems),   d_ssm_fla(ssm_pool_elems);
+    GpuBuf<int32_t>  d_req_slots(1), d_cslot_step(MAX_REQS), d_cslot_fla(MAX_REQS);
+    GpuBuf<uint16_t> d_out_step(static_cast<size_t>(L_TOT) * V_DIM);
+    GpuBuf<uint16_t> d_out_fla(static_cast<size_t>(L_TOT) * V_DIM);
+
+    d_conv_step.zero(); d_ssm_step.zero();
+    d_conv_fla.zero();  d_ssm_fla.zero();
+    d_req_slots.upload({REQ_SLOT});
+
+    // Run decode step-by-step with ring wrap across state_pool_slots=12 (start at committed_slot=10)
+    int32_t cur_slot = 10;
+    for (int t = 0; t < L_TOT; ++t) {
+        std::vector<int32_t> hc(MAX_REQS, 0);
+        hc[REQ_SLOT] = cur_slot;
+        d_cslot_step.upload(hc);
+        sybila_gdp_fused_conv_householder(
+            d_qkvz.ptr + static_cast<size_t>(t) * IN_ROWS, IN_ROWS,
+            d_convw.ptr, d_A.ptr, d_dt.ptr,
+            d_req_slots.ptr, nullptr, 1, 1, HL, STATE_SLOTS,
+            d_conv_step.ptr, d_ssm_step.ptr, d_cslot_step.ptr,
+            /*prefill_mode=*/0,
+            d_out_step.ptr + static_cast<size_t>(t) * V_DIM, stream);
+        cur_slot = (cur_slot + 1) % STATE_SLOTS;
+    }
+
+    // FLA V3 chunkwise prefill: chunk 1 (L1=133, mode=1 -> slot 0), chunk 2 (L2=67, mode=2, cslot=0 -> slot 1)
+    const size_t scratch_b = sybila_gdp_chunkwise_scratch_bytes(L1, HL);
+    GpuBuf<uint8_t> d_scratch(scratch_b);
+    d_cslot_fla.zero();
+
+    sybila_gdp_chunkwise_prefill(
+        d_qkvz.ptr, IN_ROWS, d_convw.ptr, d_A.ptr, d_dt.ptr,
+        REQ_SLOT, L1, HL, STATE_SLOTS,
+        d_conv_fla.ptr, d_ssm_fla.ptr, d_cslot_fla.ptr,
+        /*prefill_mode=*/1, d_scratch.ptr, d_out_fla.ptr, stream);
+
+    sybila_gdp_chunkwise_prefill(
+        d_qkvz.ptr + static_cast<size_t>(L1) * IN_ROWS, IN_ROWS, d_convw.ptr, d_A.ptr, d_dt.ptr,
+        REQ_SLOT, L2, HL, STATE_SLOTS,
+        d_conv_fla.ptr, d_ssm_fla.ptr, d_cslot_fla.ptr,
+        /*prefill_mode=*/2, d_scratch.ptr, d_out_fla.ptr + static_cast<size_t>(L1) * V_DIM, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    const auto out_step_f = bf16_vec_to_f32(d_out_step.download());
+    const auto out_fla_f  = bf16_vec_to_f32(d_out_fla.download());
+    const auto st_out     = compare_f32(out_step_f, out_fla_f);
+    CHECK(st_out.nonfinite == 0 && st_out.cos_sim > 0.999,
+          "GDP V3 FLA vs step decode output: cos=%.6f max_abs=%.5f nonfin=%d",
+          st_out.cos_sim, st_out.max_abs, st_out.nonfinite);
+
+    // Compare final SSM state (step is in cur_slot, FLA chunk 2 wrote to slot 1)
+    const size_t s_slot_stride = static_cast<size_t>(HL) * 64 * 128;
+    const auto h_ssm_step = d_ssm_step.download();
+    const auto h_ssm_fla  = d_ssm_fla.download();
+    const size_t off_s_step = (static_cast<size_t>(REQ_SLOT) * STATE_SLOTS + cur_slot) * s_slot_stride;
+    const size_t off_s_fla  = (static_cast<size_t>(REQ_SLOT) * STATE_SLOTS + 1)        * s_slot_stride;
+    std::vector<float> ssm_a(h_ssm_step.begin() + off_s_step, h_ssm_step.begin() + off_s_step + s_slot_stride);
+    std::vector<float> ssm_b(h_ssm_fla.begin()  + off_s_fla,  h_ssm_fla.begin()  + off_s_fla  + s_slot_stride);
+    const auto st_ssm = compare_f32(ssm_a, ssm_b);
+    CHECK(st_ssm.nonfinite == 0 && st_ssm.cos_sim > 0.999,
+          "GDP V3 FLA vs step decode final SSM: cos=%.6f max_abs=%.5f nonfin=%d",
+          st_ssm.cos_sim, st_ssm.max_abs, st_ssm.nonfinite);
+
+    // Compare final Conv state bit-exact!
+    const size_t c_slot_stride = static_cast<size_t>(CONV_DIM) * 3;
+    const auto h_conv_step = d_conv_step.download();
+    const auto h_conv_fla  = d_conv_fla.download();
+    const size_t off_c_step = (static_cast<size_t>(REQ_SLOT) * STATE_SLOTS + cur_slot) * c_slot_stride;
+    const size_t off_c_fla  = (static_cast<size_t>(REQ_SLOT) * STATE_SLOTS + 1)        * c_slot_stride;
+    int conv_mismatch = 0;
+    for (size_t i = 0; i < c_slot_stride; ++i) {
+        if (h_conv_step[off_c_step + i] != h_conv_fla[off_c_fla + i]) ++conv_mismatch;
+    }
+    CHECK(conv_mismatch == 0, "GDP V3 FLA vs step conv state exact match: mismatches=%d", conv_mismatch);
+
+    // Test 1b: -104.0f extreme negative decay spike (no NaN/Inf!)
+    std::vector<uint16_t> h_spike = h_qkvz;
+    for (int t = 10; t < 20; ++t) {
+        for (int h = 0; h < HL; ++h) {
+            h_spike[static_cast<size_t>(t) * IN_ROWS + HL * 768 + h] = f32_to_bf16_rne(40.0f);
+        }
+    }
+    std::vector<float> h_big_A(HL, -12.0f);
+    d_qkvz.upload(h_spike);
+    d_A.upload(h_big_A);
+    d_conv_fla.zero(); d_ssm_fla.zero();
+    sybila_gdp_chunkwise_prefill(
+        d_qkvz.ptr, IN_ROWS, d_convw.ptr, d_A.ptr, d_dt.ptr,
+        REQ_SLOT, L1, HL, STATE_SLOTS,
+        d_conv_fla.ptr, d_ssm_fla.ptr, d_cslot_fla.ptr,
+        1, d_scratch.ptr, d_out_fla.ptr, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    const auto spike_f = bf16_vec_to_f32(d_out_fla.download(static_cast<size_t>(L1) * V_DIM));
+    int spike_nan = 0;
+    for (float x : spike_f) if (!std::isfinite(x)) ++spike_nan;
+    CHECK(spike_nan == 0, "GDP -104.0f clamp extreme decay spike: nonfinite=%d", spike_nan);
+
+    // Test 1c: gated_rmsnorm_silu vs fused gated_rmsnorm_oproj_fused (T=2, hidden=512)
+    constexpr int T_FUSED = 2;
+    constexpr int HIDDEN  = 512;
+    std::vector<uint16_t> h_onorm(V_DIM), h_oproj(static_cast<size_t>(HIDDEN) * V_DIM);
+    for (auto& v : h_onorm) v = f32_to_bf16_rne(rng.uniform(0.5f, 1.5f));
+    for (auto& v : h_oproj) v = f32_to_bf16_rne(rng.uniform(-0.2f, 0.2f));
+    GpuBuf<uint16_t> d_onorm(V_DIM), d_oproj(h_oproj.size()), d_norm_out(T_FUSED * V_DIM), d_fused_out(T_FUSED * HIDDEN);
+    d_onorm.upload(h_onorm);
+    d_oproj.upload(h_oproj);
+    d_qkvz.upload(h_qkvz);
+    sybila_gdp_gated_rmsnorm_silu(
+        d_out_step.ptr, d_qkvz.ptr, IN_ROWS, Z_OFF, d_onorm.ptr,
+        d_norm_out.ptr, T_FUSED, HL, 1e-5f, stream);
+    sybila_gdp_gated_rmsnorm_oproj_fused(
+        d_out_step.ptr, d_qkvz.ptr, IN_ROWS, Z_OFF, d_onorm.ptr, d_oproj.ptr,
+        d_fused_out.ptr, T_FUSED, HL, HIDDEN, 1e-5f, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    const auto h_norm_out  = bf16_vec_to_f32(d_norm_out.download());
+    const auto h_fused_out = bf16_vec_to_f32(d_fused_out.download());
+    std::vector<float> ref_oproj(T_FUSED * HIDDEN, 0.0f);
+    for (int t = 0; t < T_FUSED; ++t) {
+        for (int n = 0; n < HIDDEN; ++n) {
+            float acc = 0.0f;
+            for (int k = 0; k < V_DIM; ++k) {
+                acc += h_norm_out[t * V_DIM + k] * bf16_to_f32(h_oproj[n * V_DIM + k]);
+            }
+            ref_oproj[t * HIDDEN + n] = acc;
+        }
+    }
+    const auto st_fus = compare_f32(h_fused_out, ref_oproj);
+    CHECK(st_fus.nonfinite == 0 && st_fus.cos_sim > 0.9999 && st_fus.max_abs < 0.05f,
+          "GDP gated_rmsnorm_oproj_fused T=2: cos=%.6f max_abs=%.5f", st_fus.cos_sim, st_fus.max_abs);
+}
+
+// ============================================================================
+// SUITE 2: NemoChonk DSA (dsa.hip)
+// ============================================================================
+void test_dsa(hipStream_t stream) {
+    std::printf("[Suite 2] dsa.hip (V7 MFMA Indexer w/ Subnormal Fix + V5 Paged MQA Decode vs Prefill)\n");
+    Rng rng(2002);
+
+    constexpr int KV_BS     = sybila::kKvBlockSize; // 64
+    constexpr int SEQ_LEN   = 2304;                 // > 2048 so V7 radix path runs!
+    constexpr int NUM_BLKS  = (SEQ_LEN + KV_BS - 1) / KV_BS;
+    constexpr int Q_HEADS   = 4;
+    constexpr int QKV_ROWS  = (Q_HEADS + 2) * 256;
+    constexpr int IDX_STR   = 128 + 4;
+
+    // Non-trivial block table permutation
+    std::vector<int32_t> h_bt(NUM_BLKS);
+    for (int b = 0; b < NUM_BLKS; ++b) h_bt[b] = NUM_BLKS - 1 - b;
+
+    std::vector<int64_t> h_slots(SEQ_LEN);
+    std::vector<int64_t> h_pos(SEQ_LEN);
+    std::vector<int32_t> h_tok_req(SEQ_LEN, 0);
+    for (int t = 0; t < SEQ_LEN; ++t) {
+        h_pos[t]   = t;
+        h_slots[t] = static_cast<int64_t>(h_bt[t / KV_BS]) * KV_BS + (t % KV_BS);
+    }
+
+    // Build QKV and Indexer WK/weights; inject explicit subnormal E4M3FN keys!
+    std::vector<uint16_t> h_qkv(static_cast<size_t>(SEQ_LEN) * QKV_ROWS);
+    std::vector<uint16_t> h_wk(static_cast<size_t>(SEQ_LEN) * IDX_STR);
+    std::vector<uint16_t> h_qidx(static_cast<size_t>(SEQ_LEN) * 512);
+    for (auto& v : h_qkv)  v = f32_to_bf16_rne(rng.uniform(-0.8f, 0.8f));
+    for (auto& v : h_wk)   v = f32_to_bf16_rne(rng.uniform(-0.5f, 0.5f));
+    for (auto& v : h_qidx) v = f32_to_bf16_rne(rng.uniform(-0.5f, 0.5f));
+
+    // For tokens 0..63, make dim 0 = +100 and dim 1 = -100 (zero mean, std=12.5 => normalized ±8.0,
+    // scale=1/32=0.03125) and dims 2..127 = ±2e-3 (normalized ±1.6e-4 => /scale = ±0.00512 => E4M3FN 0x03 subnormal!)
+    for (int t = 0; t < 64; ++t) {
+        h_wk[static_cast<size_t>(t) * IDX_STR + 0] = f32_to_bf16_rne(100.0f);
+        h_wk[static_cast<size_t>(t) * IDX_STR + 1] = f32_to_bf16_rne(-100.0f);
+        for (int d = 2; d < 128; ++d) {
+            h_wk[static_cast<size_t>(t) * IDX_STR + d] = f32_to_bf16_rne(2.0e-3f * ((d & 1) ? 1.0f : -1.0f));
+        }
+    }
+    // Make last token query nonzero ONLY on subnormal dims 2..127 so score comes 100% from subnormals!
+    const int qtok = SEQ_LEN - 1;
+    for (int h = 0; h < 4; ++h) {
+        h_wk[static_cast<size_t>(qtok) * IDX_STR + 128 + h] = f32_to_bf16_rne(1.0f);
+        h_qidx[static_cast<size_t>(qtok) * 512 + h * 128 + 0] = f32_to_bf16_rne(0.0f);
+        h_qidx[static_cast<size_t>(qtok) * 512 + h * 128 + 1] = f32_to_bf16_rne(0.0f);
+        for (int d = 2; d < 128; ++d) {
+            h_qidx[static_cast<size_t>(qtok) * 512 + h * 128 + d] = f32_to_bf16_rne((d & 1) ? 1.0f : -1.0f);
+        }
+    }
+
+    std::vector<uint16_t> h_knw(128, f32_to_bf16_rne(1.0f));
+    std::vector<uint16_t> h_knb(128, f32_to_bf16_rne(0.0f));
+
+    GpuBuf<uint16_t> d_qkv(h_qkv.size()), d_wk(h_wk.size()), d_qidx(h_qidx.size());
+    GpuBuf<uint16_t> d_knw(128), d_knb(128), d_q_out(static_cast<size_t>(SEQ_LEN) * Q_HEADS * 256);
+    GpuBuf<int64_t>  d_slots(SEQ_LEN), d_pos(SEQ_LEN);
+    GpuBuf<int32_t>  d_bt(NUM_BLKS), d_tok_req(SEQ_LEN);
+    GpuBuf<uint8_t>  d_kv_fp8(static_cast<size_t>(NUM_BLKS) * KV_BS * 528);
+    GpuBuf<uint8_t>  d_kv_bf16(static_cast<size_t>(NUM_BLKS) * KV_BS * 1024);
+    GpuBuf<uint8_t>  d_idx_k(static_cast<size_t>(NUM_BLKS) * KV_BS * 132);
+    GpuBuf<uint8_t>  d_idx_scratch(32ULL * 1024 * 1024);
+    GpuBuf<int32_t>  d_topk(2048);
+
+    d_qkv.upload(h_qkv); d_wk.upload(h_wk); d_qidx.upload(h_qidx);
+    d_knw.upload(h_knw); d_knb.upload(h_knb);
+    d_slots.upload(h_slots); d_pos.upload(h_pos);
+    d_bt.upload(h_bt); d_tok_req.upload(h_tok_req);
+    d_kv_fp8.zero(); d_kv_bf16.zero(); d_idx_k.zero(); d_idx_scratch.zero();
+
+    // Insert KV (both FP8 and BF16) + Indexer K (FP8)
+    sybila_dsa_kv_insert(d_qkv.ptr, QKV_ROWS, d_slots.ptr, d_kv_fp8.ptr,  d_q_out.ptr, SEQ_LEN, Q_HEADS, 1, stream);
+    sybila_dsa_kv_insert(d_qkv.ptr, QKV_ROWS, d_slots.ptr, d_kv_bf16.ptr, d_q_out.ptr, SEQ_LEN, Q_HEADS, 0, stream);
+    sybila_dsa_indexer_k_insert(d_wk.ptr, IDX_STR, d_knw.ptr, d_knb.ptr, d_slots.ptr, d_idx_k.ptr, SEQ_LEN, 1e-6f, 1, stream);
+
+    // Run V7 MFMA Indexer TopK-2048 for qtok
+    sybila_dsa_indexer_select_topk(
+        d_qidx.ptr + static_cast<size_t>(qtok) * 512,
+        d_wk.ptr   + static_cast<size_t>(qtok) * IDX_STR, IDX_STR,
+        d_pos.ptr  + qtok,
+        d_tok_req.ptr + qtok,
+        d_bt.ptr, NUM_BLKS,
+        d_idx_k.ptr, d_topk.ptr, d_idx_scratch.ptr,
+        /*num_tokens=*/1, /*idx_fp8=*/1, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    // Verify cached FP8 indexer K actually contains E4M3FN subnormals (0x01..0x07) & check CPU exact recall!
+    const auto h_idx_k = d_idx_k.download();
+    int subnormal_bytes = 0;
+    for (int t = 0; t < 64; ++t) {
+        const size_t base = static_cast<size_t>(h_slots[t]) * 132;
+        for (int d = 0; d < 128; ++d) {
+            const uint8_t mag = h_idx_k[base + d] & 0x7Fu;
+            if (mag >= 1u && mag <= 7u) ++subnormal_bytes;
+        }
+    }
+    CHECK(subnormal_bytes > 0, "DSA subnormal test precondition: subnormal_bytes=%d", subnormal_bytes);
+
+    // Exact CPU reference score for qtok over all SEQ_LEN cached FP8 K rows
+    float q_fp8[4][128], w_eff[4];
+    constexpr float kIdxWScale = 0.04419417382415922f;
+    for (int h = 0; h < 4; ++h) {
+        float amax = 1e-10f;
+        for (int d = 0; d < 128; ++d) {
+            amax = std::max(amax, std::fabs(bf16_to_f32(h_qidx[static_cast<size_t>(qtok) * 512 + h * 128 + d])));
+        }
+        const float qsc = ceil_pow2_ue8m0(amax / 448.0f);
+        for (int d = 0; d < 128; ++d) {
+            const float x = bf16_to_f32(h_qidx[static_cast<size_t>(qtok) * 512 + h * 128 + d]);
+            q_fp8[h][d] = fp8_e4m3fn_to_f32(f32_to_fp8_e4m3fn_rne(std::clamp(x / qsc, -448.0f, 448.0f)));
+        }
+        w_eff[h] = bf16_to_f32(h_wk[static_cast<size_t>(qtok) * IDX_STR + 128 + h]) * qsc * kIdxWScale;
+    }
+    std::vector<std::pair<float, int32_t>> cpu_scores(SEQ_LEN);
+    for (int t = 0; t < SEQ_LEN; ++t) {
+        const uint8_t* kr = h_idx_k.data() + static_cast<size_t>(h_slots[t]) * 132;
+        float ksc = 0.0f;
+        std::memcpy(&ksc, kr + 128, 4);
+        float tot = 0.0f;
+        for (int h = 0; h < 4; ++h) {
+            float dot = 0.0f;
+            for (int d = 0; d < 128; ++d) dot += q_fp8[h][d] * fp8_e4m3fn_to_f32(kr[d]);
+            tot += w_eff[h] * std::max(0.0f, dot * ksc);
+        }
+        cpu_scores[t] = {tot, t};
+    }
+    std::sort(cpu_scores.begin(), cpu_scores.end(), [](auto& a, auto& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    });
+    std::unordered_set<int32_t> ref_top;
+    for (int i = 0; i < 2048; ++i) ref_top.insert(cpu_scores[i].second);
+
+    const auto gpu_topk = d_topk.download();
+    int valid_cnt = 0, overlap = 0;
+    std::unordered_set<int32_t> seen;
+    for (int32_t idx : gpu_topk) {
+        if (idx >= 0 && idx < SEQ_LEN && seen.insert(idx).second) {
+            ++valid_cnt;
+            if (ref_top.count(idx)) ++overlap;
+        }
+    }
+    CHECK(valid_cnt == 2048 && overlap >= 2044,
+          "DSA V7 MFMA Indexer subnormal-exact top-2048: valid=%d overlap=%d/2048", valid_cnt, overlap);
+
+    // Test 2b: V5 Paged MQA Decode (splits=1 & splits=8, FP8 & BF16, sparse & dense) vs Prefill vs CPU
+    constexpr int SPLITS = 8;
+    GpuBuf<float>    d_sm(SPLITS * Q_HEADS), d_sl(SPLITS * Q_HEADS), d_so(SPLITS * Q_HEADS * 256);
+    GpuBuf<uint16_t> d_o_dec1(Q_HEADS * 256), d_o_dec8(Q_HEADS * 256), d_o_pf(Q_HEADS * 256);
+
+    for (int kv_fp8 = 0; kv_fp8 <= 1; ++kv_fp8) {
+        const void* kvp = kv_fp8 ? static_cast<const void*>(d_kv_fp8.ptr) : static_cast<const void*>(d_kv_bf16.ptr);
+        const uint16_t* qp = d_q_out.ptr + static_cast<size_t>(qtok) * Q_HEADS * 256;
+        sybila_dsa_paged_mqa_decode(
+            qp, kvp, d_bt.ptr, NUM_BLKS, d_tok_req.ptr + qtok, d_pos.ptr + qtok,
+            d_topk.ptr, 2048, d_sm.ptr, d_sl.ptr, d_so.ptr, d_o_dec1.ptr,
+            1, Q_HEADS, 1, kv_fp8, stream);
+        sybila_dsa_paged_mqa_decode(
+            qp, kvp, d_bt.ptr, NUM_BLKS, d_tok_req.ptr + qtok, d_pos.ptr + qtok,
+            d_topk.ptr, 2048, d_sm.ptr, d_sl.ptr, d_so.ptr, d_o_dec8.ptr,
+            1, Q_HEADS, SPLITS, kv_fp8, stream);
+        sybila_dsa_paged_mqa_prefill(
+            qp, kvp, d_bt.ptr, NUM_BLKS, d_tok_req.ptr + qtok, d_pos.ptr + qtok,
+            d_topk.ptr, 2048, d_o_pf.ptr, 1, Q_HEADS, kv_fp8, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        const auto o1 = bf16_vec_to_f32(d_o_dec1.download());
+        const auto o8 = bf16_vec_to_f32(d_o_dec8.download());
+        const auto op = bf16_vec_to_f32(d_o_pf.download());
+        const auto s18 = compare_f32(o1, o8);
+        const auto s1p = compare_f32(o1, op);
+        CHECK(s18.nonfinite == 0 && s18.cos_sim > 0.9999 && s18.max_abs < 0.02f,
+              "DSA MQA decode sp=1 vs sp=8 (fp8=%d): cos=%.6f max_abs=%.5f", kv_fp8, s18.cos_sim, s18.max_abs);
+        CHECK(s1p.nonfinite == 0 && s1p.cos_sim > 0.9995 && s1p.max_abs < 0.05f,
+              "DSA MQA decode vs prefill (fp8=%d): cos=%.6f max_abs=%.5f", kv_fp8, s1p.cos_sim, s1p.max_abs);
+    }
+}
+
+// ============================================================================
+// SUITE 3: Qwen4 GDN (gdn.hip)
+// ============================================================================
+void test_gdn(hipStream_t stream) {
+    std::printf("[Suite 3] gdn.hip (0-Spill GDN Decode vs 3.30x V3 FLA Prefill + Gated RMSNorm Sigmoid)\n");
+    Rng rng(3003);
+
+    constexpr int KH = 4;
+    constexpr int VH = 8;
+    constexpr int KD = KH * 128;
+    constexpr int VD = VH * 128;
+    constexpr int CONV_DIM = 2 * KD + VD;
+    constexpr int Z_OFF    = CONV_DIM;
+    constexpr int IN_ROWS  = 2 * KD + 2 * VD + 2 * VH;
+    constexpr int STATE_SLOTS = 12;
+    constexpr int L1 = 133;
+    constexpr int L2 = 67;
+    constexpr int L_TOT = L1 + L2;
+
+    std::vector<uint16_t> h_qkvz(static_cast<size_t>(L_TOT) * IN_ROWS);
+    for (int t = 0; t < L_TOT; ++t) {
+        for (int c = 0; c < 2 * KD + 2 * VD; ++c) {
+            h_qkvz[static_cast<size_t>(t) * IN_ROWS + c] = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+        }
+        for (int h = 0; h < 2 * VH; ++h) {
+            h_qkvz[static_cast<size_t>(t) * IN_ROWS + 2 * KD + 2 * VD + h] = f32_to_bf16_rne(rng.uniform(-1.5f, 1.5f));
+        }
+    }
+    std::vector<uint16_t> h_convw(static_cast<size_t>(CONV_DIM) * 4);
+    for (auto& v : h_convw) v = f32_to_bf16_rne(rng.uniform(-0.35f, 0.35f));
+
+    std::vector<float> h_A(VH), h_dt(VH);
+    for (int h = 0; h < VH; ++h) {
+        h_A[h]  = -rng.uniform(0.05f, 0.4f);
+        h_dt[h] = rng.uniform(-0.5f, 0.5f);
+    }
+
+    GpuBuf<uint16_t> d_qkvz(h_qkvz.size()), d_convw(h_convw.size());
+    GpuBuf<float>    d_A(VH), d_dt(VH);
+    d_qkvz.upload(h_qkvz); d_convw.upload(h_convw); d_A.upload(h_A); d_dt.upload(h_dt);
+
+    constexpr int MAX_REQS = 2;
+    constexpr int REQ_SLOT = 1;
+    const size_t conv_pool_elems = static_cast<size_t>(MAX_REQS) * STATE_SLOTS * CONV_DIM * 3;
+    const size_t ssm_pool_elems  = static_cast<size_t>(MAX_REQS) * STATE_SLOTS * VH * 128 * 128;
+
+    GpuBuf<uint16_t> d_conv_step(conv_pool_elems), d_conv_fla(conv_pool_elems);
+    GpuBuf<float>    d_ssm_step(ssm_pool_elems),   d_ssm_fla(ssm_pool_elems);
+    GpuBuf<int32_t>  d_req_slots(1), d_cslot_step(MAX_REQS), d_cslot_fla(MAX_REQS);
+    GpuBuf<uint16_t> d_out_step(static_cast<size_t>(L_TOT) * VD);
+    GpuBuf<uint16_t> d_out_fla(static_cast<size_t>(L_TOT) * VD);
+
+    d_conv_step.zero(); d_ssm_step.zero();
+    d_conv_fla.zero();  d_ssm_fla.zero();
+    d_req_slots.upload({REQ_SLOT});
+
+    int32_t cur_slot = 11; // wrap immediately on step 0!
+    for (int t = 0; t < L_TOT; ++t) {
+        std::vector<int32_t> hc(MAX_REQS, 0);
+        hc[REQ_SLOT] = cur_slot;
+        d_cslot_step.upload(hc);
+        sybila_gdn_fused_conv_delta(
+            d_qkvz.ptr + static_cast<size_t>(t) * IN_ROWS, IN_ROWS,
+            d_convw.ptr, d_A.ptr, d_dt.ptr,
+            d_req_slots.ptr, nullptr, 1, 1, KH, VH, STATE_SLOTS,
+            d_conv_step.ptr, d_ssm_step.ptr, d_cslot_step.ptr,
+            0, d_out_step.ptr + static_cast<size_t>(t) * VD, stream);
+        cur_slot = (cur_slot + 1) % STATE_SLOTS;
+    }
+
+    const size_t scratch_b = sybila_gdn_chunkwise_scratch_bytes(L1, VH);
+    GpuBuf<uint8_t> d_scratch(scratch_b);
+    d_cslot_fla.zero();
+
+    sybila_gdn_chunkwise_prefill(
+        d_qkvz.ptr, IN_ROWS, d_convw.ptr, d_A.ptr, d_dt.ptr,
+        REQ_SLOT, L1, KH, VH, STATE_SLOTS,
+        d_conv_fla.ptr, d_ssm_fla.ptr, d_cslot_fla.ptr,
+        1, d_scratch.ptr, d_out_fla.ptr, stream);
+
+    sybila_gdn_chunkwise_prefill(
+        d_qkvz.ptr + static_cast<size_t>(L1) * IN_ROWS, IN_ROWS, d_convw.ptr, d_A.ptr, d_dt.ptr,
+        REQ_SLOT, L2, KH, VH, STATE_SLOTS,
+        d_conv_fla.ptr, d_ssm_fla.ptr, d_cslot_fla.ptr,
+        2, d_scratch.ptr, d_out_fla.ptr + static_cast<size_t>(L1) * VD, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    const auto out_step_f = bf16_vec_to_f32(d_out_step.download());
+    const auto out_fla_f  = bf16_vec_to_f32(d_out_fla.download());
+    const auto st_out     = compare_f32(out_step_f, out_fla_f);
+    CHECK(st_out.nonfinite == 0 && st_out.cos_sim > 0.999,
+          "GDN V3 FLA vs step decode output: cos=%.6f max_abs=%.5f nonfin=%d",
+          st_out.cos_sim, st_out.max_abs, st_out.nonfinite);
+
+    const size_t s_slot_stride = static_cast<size_t>(VH) * 128 * 128;
+    const auto h_ssm_step = d_ssm_step.download();
+    const auto h_ssm_fla  = d_ssm_fla.download();
+    const size_t off_s_step = (static_cast<size_t>(REQ_SLOT) * STATE_SLOTS + cur_slot) * s_slot_stride;
+    const size_t off_s_fla  = (static_cast<size_t>(REQ_SLOT) * STATE_SLOTS + 1)        * s_slot_stride;
+    std::vector<float> ssm_a(h_ssm_step.begin() + off_s_step, h_ssm_step.begin() + off_s_step + s_slot_stride);
+    std::vector<float> ssm_b(h_ssm_fla.begin()  + off_s_fla,  h_ssm_fla.begin()  + off_s_fla  + s_slot_stride);
+    const auto st_ssm = compare_f32(ssm_a, ssm_b);
+    CHECK(st_ssm.nonfinite == 0 && st_ssm.cos_sim > 0.999,
+          "GDN V3 FLA vs step decode final SSM: cos=%.6f max_abs=%.5f", st_ssm.cos_sim, st_ssm.max_abs);
+
+    // Gated RMSNorm Sigmoid check vs CPU reference
+    constexpr int T_NORM = 4;
+    std::vector<uint16_t> h_nw(128);
+    for (auto& v : h_nw) v = f32_to_bf16_rne(rng.uniform(0.5f, 1.5f));
+    GpuBuf<uint16_t> d_nw(128), d_gn_out(T_NORM * VD);
+    d_nw.upload(h_nw);
+    sybila_gdn_gated_rmsnorm_sigmoid(
+        d_out_step.ptr, d_qkvz.ptr, IN_ROWS, Z_OFF, d_nw.ptr, d_gn_out.ptr, T_NORM, VH, 1e-6f, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    const auto gpu_gn = bf16_vec_to_f32(d_gn_out.download());
+
+    std::vector<float> cpu_gn(T_NORM * VD);
+    for (int t = 0; t < T_NORM; ++t) {
+        for (int h = 0; h < VH; ++h) {
+            float sq = 0.0f;
+            for (int d = 0; d < 128; ++d) {
+                const float x = out_step_f[t * VD + h * 128 + d];
+                sq += x * x;
+            }
+            const float inv = 1.0f / std::sqrt(sq / 128.0f + 1e-6f);
+            for (int d = 0; d < 128; ++d) {
+                const float x = out_step_f[t * VD + h * 128 + d];
+                const float w = bf16_to_f32(h_nw[d]);
+                const float z = bf16_to_f32(h_qkvz[t * IN_ROWS + Z_OFF + h * 128 + d]);
+                const float xn = bf16_to_f32(f32_to_bf16_rne(x * inv));
+                cpu_gn[t * VD + h * 128 + d] = (xn * w) * sigmoid_f32(z);
+            }
+        }
+    }
+    const auto st_gn = compare_f32(gpu_gn, cpu_gn);
+    CHECK(st_gn.nonfinite == 0 && st_gn.cos_sim > 0.9999 && st_gn.max_abs < 0.03f,
+          "GDN gated_rmsnorm_sigmoid: cos=%.6f max_abs=%.5f", st_gn.cos_sim, st_gn.max_abs);
+}
+
+// ============================================================================
+// SUITE 4: Qwen4 QSA + Full Attention (qsa.hip) — Audit Q2, Q6, Q8!
+// ============================================================================
+void test_qsa(hipStream_t stream) {
+    std::printf("[Suite 4] qsa.hip (Audit Q2 Uncond K-Update + Q6 3D M-RoPE/rope_delta + Q8 NaN Guard)\n");
+    Rng rng(4004);
+
+    constexpr int KV_BS     = sybila::kKvBlockSize; // 64
+    constexpr int SEQ_LEN   = 2120;                 // > 2048 so sparse QSA selection runs!
+    constexpr int NUM_BLKS  = (SEQ_LEN + KV_BS - 1) / KV_BS;
+    constexpr int QH        = 8;
+    constexpr int KVH       = 2;
+    constexpr int QKV_ROWS  = QH * 512 + 2 * KVH * 256;
+    constexpr int MAX_POS   = 4096;
+
+    std::vector<float> h_cos_sin;
+    build_rope_table(MAX_POS, 64, 1000000.0, h_cos_sin);
+
+    std::vector<int32_t> h_bt(NUM_BLKS);
+    for (int b = 0; b < NUM_BLKS; ++b) h_bt[b] = NUM_BLKS - 1 - b;
+
+    std::vector<int64_t> h_pos(SEQ_LEN), h_slots(SEQ_LEN), h_mrope(SEQ_LEN * 3);
+    std::vector<int32_t> h_tok_req(SEQ_LEN, 0);
+    for (int t = 0; t < SEQ_LEN; ++t) {
+        h_pos[t]   = t;
+        h_slots[t] = static_cast<int64_t>(h_bt[t / KV_BS]) * KV_BS + (t % KV_BS);
+        // Non-trivial 3D M-RoPE coordinates (T, H, W) for prefill!
+        h_mrope[t * 3 + 0] = t;
+        h_mrope[t * 3 + 1] = (t / 4) + 5;
+        h_mrope[t * 3 + 2] = (t % 16) + 11;
+    }
+
+    std::vector<uint16_t> h_qkv(static_cast<size_t>(SEQ_LEN) * QKV_ROWS);
+    std::vector<uint16_t> h_qsa_qk(static_cast<size_t>(SEQ_LEN) * 640);
+    std::vector<uint16_t> h_qn(256), h_kn(256), h_idx_qn(128), h_idx_kn(128);
+    for (auto& v : h_qkv)    v = f32_to_bf16_rne(rng.uniform(-0.6f, 0.6f));
+    for (auto& v : h_qsa_qk) v = f32_to_bf16_rne(rng.uniform(-0.6f, 0.6f));
+    for (auto& v : h_qn)     v = f32_to_bf16_rne(rng.uniform(-0.1f, 0.3f));
+    for (auto& v : h_kn)     v = f32_to_bf16_rne(rng.uniform(-0.1f, 0.3f));
+    for (auto& v : h_idx_qn) v = f32_to_bf16_rne(rng.uniform(-0.1f, 0.3f));
+    for (auto& v : h_idx_kn) v = f32_to_bf16_rne(rng.uniform(-0.1f, 0.3f));
+
+    GpuBuf<float>    d_cos_sin(h_cos_sin.size());
+    GpuBuf<uint16_t> d_qkv(h_qkv.size()), d_qsa_qk(h_qsa_qk.size());
+    GpuBuf<uint16_t> d_qn(256), d_kn(256), d_idx_qn(128), d_idx_kn(128);
+    GpuBuf<int64_t>  d_pos(SEQ_LEN), d_slots(SEQ_LEN), d_mrope(h_mrope.size()), d_delta(1);
+    GpuBuf<int32_t>  d_bt(NUM_BLKS), d_tok_req(SEQ_LEN);
+    GpuBuf<uint8_t>  d_k_nvfp4(static_cast<size_t>(NUM_BLKS) * KVH * KV_BS * 144);
+    GpuBuf<uint8_t>  d_v_nvfp4(static_cast<size_t>(NUM_BLKS) * KVH * KV_BS * 144);
+    GpuBuf<uint16_t> d_k_bf16(static_cast<size_t>(NUM_BLKS) * KVH * KV_BS * 256);
+    GpuBuf<uint16_t> d_v_bf16(static_cast<size_t>(NUM_BLKS) * KVH * KV_BS * 256);
+    GpuBuf<uint16_t> d_q_out(static_cast<size_t>(SEQ_LEN) * QH * 256);
+    GpuBuf<uint16_t> d_g_out(static_cast<size_t>(SEQ_LEN) * QH * 256);
+    GpuBuf<uint16_t> d_k_raw(16 * 128);
+    GpuBuf<uint16_t> d_k_comp(static_cast<size_t>(NUM_BLKS) * 16 * 128);
+    GpuBuf<int32_t>  d_topk_d0(2051), d_topk_d17(2051);
+    GpuBuf<float>    d_qsa_scratch(32 * 512 * 2);
+
+    d_cos_sin.upload(h_cos_sin); d_qkv.upload(h_qkv); d_qsa_qk.upload(h_qsa_qk);
+    d_qn.upload(h_qn); d_kn.upload(h_kn); d_idx_qn.upload(h_idx_qn); d_idx_kn.upload(h_idx_kn);
+    d_pos.upload(h_pos); d_slots.upload(h_slots); d_mrope.upload(h_mrope);
+    d_bt.upload(h_bt); d_tok_req.upload(h_tok_req);
+    d_k_nvfp4.zero(); d_v_nvfp4.zero(); d_k_bf16.zero(); d_v_bf16.zero();
+    d_k_raw.zero(); d_k_comp.zero();
+
+    // Prefill first 2100 tokens with 3D M-RoPE, then decode last 20 tokens one-by-one with rope_delta=+17!
+    constexpr int PF_LEN = 2100;
+    d_delta.upload({17LL});
+
+    sybila_qsa_qkv_norm_rope_kv_insert(
+        d_qkv.ptr, QKV_ROWS, d_qn.ptr, d_kn.ptr, d_cos_sin.ptr,
+        d_pos.ptr, d_mrope.ptr, nullptr, d_slots.ptr,
+        d_k_bf16.ptr, d_v_bf16.ptr, d_q_out.ptr, d_g_out.ptr,
+        PF_LEN, QH, KVH, 0, stream);
+    sybila_qsa_qkv_norm_rope_kv_insert(
+        d_qkv.ptr, QKV_ROWS, d_qn.ptr, d_kn.ptr, d_cos_sin.ptr,
+        d_pos.ptr, d_mrope.ptr, nullptr, d_slots.ptr,
+        d_k_nvfp4.ptr, d_v_nvfp4.ptr, d_q_out.ptr, d_g_out.ptr,
+        PF_LEN, QH, KVH, 1, stream);
+
+    sybila_qsa_paged_update(
+        d_qsa_qk.ptr, d_idx_kn.ptr, d_cos_sin.ptr,
+        d_pos.ptr, d_mrope.ptr, nullptr,
+        d_tok_req.ptr, d_bt.ptr, NUM_BLKS,
+        d_k_raw.ptr, d_k_comp.ptr, PF_LEN, stream);
+
+    for (int t = PF_LEN; t < SEQ_LEN; ++t) {
+        sybila_qsa_qkv_norm_rope_kv_insert(
+            d_qkv.ptr + static_cast<size_t>(t) * QKV_ROWS, QKV_ROWS, d_qn.ptr, d_kn.ptr, d_cos_sin.ptr,
+            d_pos.ptr + t, nullptr, d_delta.ptr, d_slots.ptr + t,
+            d_k_bf16.ptr, d_v_bf16.ptr,
+            d_q_out.ptr + static_cast<size_t>(t) * QH * 256,
+            d_g_out.ptr + static_cast<size_t>(t) * QH * 256,
+            1, QH, KVH, 0, stream);
+        sybila_qsa_qkv_norm_rope_kv_insert(
+            d_qkv.ptr + static_cast<size_t>(t) * QKV_ROWS, QKV_ROWS, d_qn.ptr, d_kn.ptr, d_cos_sin.ptr,
+            d_pos.ptr + t, nullptr, d_delta.ptr, d_slots.ptr + t,
+            d_k_nvfp4.ptr, d_v_nvfp4.ptr,
+            d_q_out.ptr + static_cast<size_t>(t) * QH * 256,
+            d_g_out.ptr + static_cast<size_t>(t) * QH * 256,
+            1, QH, KVH, 1, stream);
+        // Audit Q2 + Q6: unconditional update with rope_delta_dev
+        sybila_qsa_paged_update(
+            d_qsa_qk.ptr + static_cast<size_t>(t) * 640, d_idx_kn.ptr, d_cos_sin.ptr,
+            d_pos.ptr + t, nullptr, d_delta.ptr,
+            d_tok_req.ptr + t, d_bt.ptr, NUM_BLKS,
+            d_k_raw.ptr, d_k_comp.ptr, 1, stream);
+    }
+
+    const int qtok = SEQ_LEN - 1; // pos = 2119
+    sybila_qsa_paged_select_decode(
+        d_qsa_qk.ptr + static_cast<size_t>(qtok) * 640, d_idx_qn.ptr, d_cos_sin.ptr,
+        d_pos.ptr + qtok, nullptr, d_delta.ptr,
+        d_tok_req.ptr + qtok, d_bt.ptr, NUM_BLKS,
+        d_k_comp.ptr, d_topk_d17.ptr, d_qsa_scratch.ptr, 1, stream);
+    sybila_qsa_paged_select_decode(
+        d_qsa_qk.ptr + static_cast<size_t>(qtok) * 640, d_idx_qn.ptr, d_cos_sin.ptr,
+        d_pos.ptr + qtok, nullptr, nullptr,
+        d_tok_req.ptr + qtok, d_bt.ptr, NUM_BLKS,
+        d_k_comp.ptr, d_topk_d0.ptr, d_qsa_scratch.ptr, 1, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    const auto topk17 = d_topk_d17.download();
+    const auto topk0  = d_topk_d0.download();
+    int valid17 = 0, diff_delta = 0;
+    for (int i = 0; i < 2051; ++i) {
+        if (topk17[i] >= 0 && topk17[i] <= qtok) ++valid17;
+        if (topk17[i] != topk0[i]) ++diff_delta;
+    }
+    CHECK(valid17 >= 2048, "QSA paged_select_decode valid indices: %d/2051", valid17);
+    CHECK(diff_delta > 0, "QSA Audit Q6 rope_delta_dev plumbed into indexer Q-RoPE: diff=%d", diff_delta);
+
+    // Check QSA GQA decode (splits=1 & splits=4) vs prefill for BOTH BF16 and NVFP4!
+    constexpr int SPLITS = 4;
+    GpuBuf<float>    d_sm(SPLITS * QH), d_sl(SPLITS * QH), d_so(SPLITS * QH * 256);
+    GpuBuf<uint16_t> d_o1(QH * 256), d_o4(QH * 256), d_opf(QH * 256);
+    const uint16_t* qp = d_q_out.ptr + static_cast<size_t>(qtok) * QH * 256;
+    const uint16_t* gp = d_g_out.ptr + static_cast<size_t>(qtok) * QH * 256;
+
+    for (int nvfp4 = 0; nvfp4 <= 1; ++nvfp4) {
+        const void* kc = nvfp4 ? static_cast<const void*>(d_k_nvfp4.ptr) : static_cast<const void*>(d_k_bf16.ptr);
+        const void* vc = nvfp4 ? static_cast<const void*>(d_v_nvfp4.ptr) : static_cast<const void*>(d_v_bf16.ptr);
+        sybila_qsa_paged_gqa_gated(
+            qp, gp, kc, vc, d_bt.ptr, NUM_BLKS, d_tok_req.ptr + qtok, d_pos.ptr + qtok,
+            d_topk_d17.ptr, 2051, d_sm.ptr, d_sl.ptr, d_so.ptr, d_o1.ptr,
+            1, QH, KVH, 1, nvfp4, stream);
+        sybila_qsa_paged_gqa_gated(
+            qp, gp, kc, vc, d_bt.ptr, NUM_BLKS, d_tok_req.ptr + qtok, d_pos.ptr + qtok,
+            d_topk_d17.ptr, 2051, d_sm.ptr, d_sl.ptr, d_so.ptr, d_o4.ptr,
+            1, QH, KVH, SPLITS, nvfp4, stream);
+        sybila_qsa_paged_gqa_prefill_gated(
+            qp, gp, kc, vc, d_bt.ptr, NUM_BLKS, d_tok_req.ptr + qtok, d_pos.ptr + qtok,
+            d_topk_d17.ptr, 2051, d_opf.ptr, 1, QH, KVH, nvfp4, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        const auto o1  = bf16_vec_to_f32(d_o1.download());
+        const auto o4  = bf16_vec_to_f32(d_o4.download());
+        const auto opf = bf16_vec_to_f32(d_opf.download());
+        const auto s14 = compare_f32(o1, o4);
+        const auto s1p = compare_f32(o1, opf);
+        CHECK(s14.nonfinite == 0 && s14.cos_sim > 0.9999 && s14.max_abs < 0.02f,
+              "QSA GQA decode sp=1 vs sp=4 (nvfp4=%d): cos=%.6f max_abs=%.5f", nvfp4, s14.cos_sim, s14.max_abs);
+        CHECK(s1p.nonfinite == 0 && s1p.cos_sim > 0.999 && s1p.max_abs < 0.05f,
+              "QSA GQA decode vs prefill (nvfp4=%d): cos=%.6f max_abs=%.5f", nvfp4, s1p.cos_sim, s1p.max_abs);
+    }
+
+    // Audit Q8: Inject NaN into BF16 K cache and verify ZERO NaNs escape decode/prefill softmax!
+    const uint16_t kBf16Nan = 0x7FC0u;
+    std::vector<uint16_t> h_nan_k(256, kBf16Nan);
+    HIP_CHECK(hipMemcpy(d_k_bf16.ptr, h_nan_k.data(), 256 * sizeof(uint16_t), hipMemcpyHostToDevice));
+    sybila_qsa_paged_gqa_gated(
+        qp, gp, d_k_bf16.ptr, d_v_bf16.ptr, d_bt.ptr, NUM_BLKS, d_tok_req.ptr + qtok, d_pos.ptr + qtok,
+        nullptr, 0, d_sm.ptr, d_sl.ptr, d_so.ptr, d_o1.ptr,
+        1, QH, KVH, 1, 0, stream);
+    sybila_qsa_paged_gqa_prefill_gated(
+        qp, gp, d_k_bf16.ptr, d_v_bf16.ptr, d_bt.ptr, NUM_BLKS, d_tok_req.ptr + qtok, d_pos.ptr + qtok,
+        nullptr, 0, d_opf.ptr, 1, QH, KVH, 0, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    int nan_dec = 0, nan_pf = 0;
+    for (float x : bf16_vec_to_f32(d_o1.download()))  if (!std::isfinite(x)) ++nan_dec;
+    for (float x : bf16_vec_to_f32(d_opf.download())) if (!std::isfinite(x)) ++nan_pf;
+    CHECK(nan_dec == 0 && nan_pf == 0,
+          "QSA Audit Q8 Softmax NaN Guard: nan_dec=%d nan_pf=%d", nan_dec, nan_pf);
+}
+
+// ============================================================================
+// SUITE 5: Qwen4 PLE (ple.hip)
+// ============================================================================
+void test_ple(hipStream_t stream) {
+    std::printf("[Suite 5] ple.hip (128-Shard FP8 Hash+Gather + Dilated Conv k=4 d=3 + L1 Norm)\n");
+    Rng rng(5005);
+
+    constexpr int64_t ROWS_PER_RANK = 256;
+    constexpr int     TP_SIZE       = 2;
+    constexpr int     STATE_SLOTS   = 12;
+    constexpr int32_t EOS_ID        = 248044;
+    constexpr float   W_SCALE       = 0.25f;
+
+    std::vector<uint8_t> h_tab0(ROWS_PER_RANK * 128), h_tab1(ROWS_PER_RANK * 128);
+    for (auto& b : h_tab0) {
+        uint8_t x = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+        if ((x & 0x7Fu) == 0x7Fu) x = 0x38u; // avoid FP8 NaN
+        b = x;
+    }
+    for (auto& b : h_tab1) {
+        uint8_t x = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+        if ((x & 0x7Fu) == 0x7Fu) x = 0x38u;
+        b = x;
+    }
+
+    std::vector<int64_t> h_mult = {1000003LL, 1000033LL, 1000037LL};
+    std::vector<int64_t> h_vs(16, 32LL);
+    std::vector<int64_t> h_off(16);
+    for (int i = 0; i < 16; ++i) h_off[i] = static_cast<int64_t>(i) * 32LL;
+
+    GpuBuf<uint8_t> d_tab0(h_tab0.size()), d_tab1(h_tab1.size());
+    GpuBuf<int64_t> d_mult(3), d_vs(16), d_off(16);
+    d_tab0.upload(h_tab0); d_tab1.upload(h_tab1);
+    d_mult.upload(h_mult); d_vs.upload(h_vs); d_off.upload(h_off);
+
+    SybilaPleTablePtrs tbl{};
+    tbl.rank_fp8[0]   = d_tab0.ptr;
+    tbl.rank_fp8[1]   = d_tab1.ptr;
+    tbl.rows_per_rank = ROWS_PER_RANK;
+    tbl.tp_size       = TP_SIZE;
+    tbl.weight_scale  = W_SCALE;
+    tbl.multipliers   = d_mult.ptr;
+    tbl.vocab_sizes   = d_vs.ptr;
+    tbl.offsets       = d_off.ptr;
+
+    constexpr int T = 6;
+    std::vector<int32_t> h_ids = {42, 101, EOS_ID, 7, 88, 999};
+    GpuBuf<int32_t>  d_ids(T), d_rslots(1), d_qstart(2), d_cslot(1), d_ngram_pool(STATE_SLOTS * 2);
+    GpuBuf<uint16_t> d_ple_out(T * 2048);
+    d_ids.upload(h_ids);
+    d_rslots.upload({0});
+    d_qstart.upload({0, T});
+    d_cslot.upload({0});
+    d_ngram_pool.zero();
+
+    sybila_ple_hash_and_gather(
+        &tbl, d_ids.ptr, d_rslots.ptr, d_qstart.ptr, 1, 0, STATE_SLOTS,
+        d_ngram_pool.ptr, d_cslot.ptr, /*prefill_mode=*/1, d_ple_out.ptr, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    const auto gpu_ple = d_ple_out.download();
+    int ple_mismatches = 0;
+    for (int t = 0; t < T; ++t) {
+        const int32_t w2 = h_ids[t];
+        const int32_t w1 = (t >= 1) ? h_ids[t - 1] : EOS_ID;
+        const int32_t w0 = (t >= 2) ? h_ids[t - 2] : EOS_ID;
+        for (int h = 0; h < 16; ++h) {
+            const int64_t s0 = w2, s1 = w1;
+            const int64_t s2 = (w1 == EOS_ID || w0 == EOS_ID) ? EOS_ID : w0;
+            uint64_t mix2 = (static_cast<uint64_t>(s0) * static_cast<uint64_t>(h_mult[0])) ^
+                            (static_cast<uint64_t>(s1) * static_cast<uint64_t>(h_mult[1]));
+            int64_t mix = (h < 8) ? static_cast<int64_t>(mix2)
+                                  : static_cast<int64_t>(mix2 ^ (static_cast<uint64_t>(s2) * static_cast<uint64_t>(h_mult[2])));
+            int64_t rem = mix % h_vs[h];
+            if (rem < 0) rem += h_vs[h];
+            const int64_t row_id = rem + h_off[h];
+            const int64_t owner  = row_id / ROWS_PER_RANK;
+            const int64_t lrow   = row_id - owner * ROWS_PER_RANK;
+            const uint8_t* src   = (owner == 0 ? h_tab0.data() : h_tab1.data()) + lrow * 128;
+            for (int d = 0; d < 128; ++d) {
+                const uint16_t exp_b = f32_to_bf16_rne(fp8_e4m3fn_to_f32(src[d]) * W_SCALE);
+                if (gpu_ple[t * 2048 + h * 128 + d] != exp_b) ++ple_mismatches;
+            }
+        }
+    }
+    CHECK(ple_mismatches == 0, "PLE hash_and_gather bit-exact parity (TP2 + EOS reset): mismatches=%d", ple_mismatches);
+
+    // Test 5b: ple_gate_conv_add_norm prefill_mode=1 vs step-by-step prefill_mode=0 (ring wrap at slot 11!)
+    constexpr int T_PLE = 12;
+    std::vector<uint16_t> h_kvp(T_PLE * 10240), h_hin(T_PLE * 8192);
+    std::vector<uint16_t> h_nk(8192), h_nq(8192), h_nc(8192), h_cw(8192 * 4), h_l1w(8192);
+    for (auto& v : h_kvp) v = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+    for (auto& v : h_hin) v = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+    for (auto& v : h_nk)  v = f32_to_bf16_rne(rng.uniform(-0.1f, 0.2f));
+    for (auto& v : h_nq)  v = f32_to_bf16_rne(rng.uniform(-0.1f, 0.2f));
+    for (auto& v : h_nc)  v = f32_to_bf16_rne(rng.uniform(-0.1f, 0.2f));
+    for (auto& v : h_cw)  v = f32_to_bf16_rne(rng.uniform(-0.3f, 0.3f));
+    for (auto& v : h_l1w) v = f32_to_bf16_rne(rng.uniform(-0.1f, 0.2f));
+
+    GpuBuf<uint16_t> d_kvp(h_kvp.size()), d_hin(h_hin.size());
+    GpuBuf<uint16_t> d_nk(8192), d_nq(8192), d_nc(8192), d_cw(8192 * 4), d_l1w(8192);
+    GpuBuf<uint16_t> d_cpool_pf(STATE_SLOTS * 8192 * 9), d_cpool_st(STATE_SLOTS * 8192 * 9);
+    GpuBuf<uint16_t> d_ho_pf(T_PLE * 8192), d_hn_pf(T_PLE * 8192);
+    GpuBuf<uint16_t> d_ho_st(T_PLE * 8192), d_hn_st(T_PLE * 8192);
+    d_kvp.upload(h_kvp); d_hin.upload(h_hin);
+    d_nk.upload(h_nk); d_nq.upload(h_nq); d_nc.upload(h_nc); d_cw.upload(h_cw); d_l1w.upload(h_l1w);
+    d_cpool_pf.zero(); d_cpool_st.zero();
+    d_qstart.upload({0, T_PLE});
+
+    sybila_ple_gate_conv_add_norm(
+        d_kvp.ptr, d_hin.ptr, d_nk.ptr, d_nq.ptr, d_nc.ptr, d_cw.ptr,
+        d_rslots.ptr, d_qstart.ptr, 1, 0, STATE_SLOTS,
+        d_cpool_pf.ptr, d_cslot.ptr, 1, d_ho_pf.ptr, d_l1w.ptr, d_hn_pf.ptr, stream);
+
+    int32_t ps = 11;
+    for (int t = 0; t < T_PLE; ++t) {
+        d_cslot.upload({ps});
+        sybila_ple_gate_conv_add_norm(
+            d_kvp.ptr + static_cast<size_t>(t) * 10240,
+            d_hin.ptr + static_cast<size_t>(t) * 8192,
+            d_nk.ptr, d_nq.ptr, d_nc.ptr, d_cw.ptr,
+            d_rslots.ptr, nullptr, 1, 1, STATE_SLOTS,
+            d_cpool_st.ptr, d_cslot.ptr, 0,
+            d_ho_st.ptr + static_cast<size_t>(t) * 8192,
+            d_l1w.ptr,
+            d_hn_st.ptr + static_cast<size_t>(t) * 8192, stream);
+        ps = (ps + 1) % STATE_SLOTS;
+    }
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    const auto st_ho = compare_f32(bf16_vec_to_f32(d_ho_pf.download()), bf16_vec_to_f32(d_ho_st.download()));
+    const auto st_hn = compare_f32(bf16_vec_to_f32(d_hn_pf.download()), bf16_vec_to_f32(d_hn_st.download()));
+    CHECK(st_ho.nonfinite == 0 && st_ho.max_abs == 0.0f && st_hn.nonfinite == 0 && st_hn.max_abs == 0.0f,
+          "PLE gate_conv_add_norm prefill vs step decode (ring wrap): max_abs_h=%.6f max_abs_hn=%.6f",
+          st_ho.max_abs, st_hn.max_abs);
+}
+
+// ============================================================================
+// SUITE 6: DeepSeek-V4.1 MLA + Indexer + Compressor (mla.hip)
+// ============================================================================
+void test_mla(hipStream_t stream) {
+    std::printf("[Suite 6] mla.hip (r=2 Comp + Audit CTA-Max Indexer + Audit SP1 LDS-WAR Sparse Attn)\n");
+    Rng rng(6006);
+
+    constexpr int MAX_POS = 512;
+    std::vector<float> h_cos_sin;
+    build_rope_table(MAX_POS, 64, 10000.0, h_cos_sin);
+    GpuBuf<float> d_cs(h_cos_sin.size());
+    d_cs.upload(h_cos_sin);
+
+    // --- Test 6a: r=2 Compressor (race-free 2-launch prefill T=34) + L20 r=1 + Q-RoPE/SWA insert ---
+    constexpr int T_COMP = 34; // > 16 triggers 2-launch race-free path!
+    constexpr int BS     = 32;
+    constexpr int COMP_BLK_STRIDE = BS * 584; // 32 * 576 + 32 * 8
+    std::vector<float>    h_kvsc(T_COMP * 1024);
+    std::vector<uint16_t> h_nw(512);
+    std::vector<int32_t>  h_req(T_COMP, 0);
+    std::vector<int64_t>  h_pos(T_COMP);
+    for (auto& v : h_kvsc) v = rng.uniform(-0.8f, 0.8f);
+    for (auto& v : h_nw)   v = f32_to_bf16_rne(rng.uniform(0.7f, 1.3f));
+    for (int t = 0; t < T_COMP; ++t) h_pos[t] = t;
+
+    std::vector<int32_t> h_bt_comp = {1, 2, 3, 4}; // phys_blk > 0!
+    GpuBuf<float>    d_kvsc(h_kvsc.size()), d_tail_kv(16 * 512), d_tail_sc(16 * 512);
+    GpuBuf<uint16_t> d_nw(512), d_out_lat(T_COMP * 512);
+    GpuBuf<int32_t>  d_req(T_COMP), d_bt_comp(4);
+    GpuBuf<int64_t>  d_pos(T_COMP), d_comp_pos(T_COMP), d_comp_slots(T_COMP);
+    GpuBuf<uint8_t>  d_comp_kv(5 * COMP_BLK_STRIDE);
+
+    d_kvsc.upload(h_kvsc); d_nw.upload(h_nw); d_req.upload(h_req);
+    d_pos.upload(h_pos); d_bt_comp.upload(h_bt_comp);
+    d_tail_kv.zero(); d_tail_sc.zero(); d_comp_kv.zero();
+
+    sybila_mla_compressor_r2_pool_kv_insert(
+        d_kvsc.ptr, d_nw.ptr, d_req.ptr, d_pos.ptr,
+        d_tail_kv.ptr, d_tail_sc.ptr, d_out_lat.ptr, d_comp_pos.ptr, d_comp_slots.ptr,
+        d_bt_comp.ptr, d_comp_kv.ptr, d_cs.ptr,
+        4, COMP_BLK_STRIDE, 64, BS, T_COMP, /*save_all_even=*/1, 1e-6f, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    const auto h_cslots = d_comp_slots.download();
+    const auto h_clat   = bf16_vec_to_f32(d_out_lat.download());
+    int slot_ok = 0;
+    for (int t = 0; t < T_COMP; ++t) {
+        if ((t & 1) == 0 && h_cslots[t] == -1) ++slot_ok;
+        if ((t & 1) == 1 && h_cslots[t] == (32 + (t >> 1))) ++slot_ok;
+    }
+    CHECK(slot_ok == T_COMP, "MLA r=2 compressor prefill (T=34) slot layout: %d/%d", slot_ok, T_COMP);
+
+    // Spot-check odd row t=17 pooled latent vs exact CPU reference
+    {
+        const int t = 17;
+        std::vector<float> p(512);
+        float sq = 0.0f;
+        for (int d = 0; d < 512; ++d) {
+            const float kv0 = h_kvsc[(t - 1) * 1024 + d], sc0 = h_kvsc[(t - 1) * 1024 + 512 + d];
+            const float kv1 = h_kvsc[t * 1024 + d],       sc1 = h_kvsc[t * 1024 + 512 + d];
+            const float sm  = std::max(sc0, sc1);
+            const float e0  = std::exp(sc0 - sm), e1 = std::exp(sc1 - sm);
+            p[d] = bf16_to_f32(f32_to_bf16_rne((kv0 * e0 + kv1 * e1) / (e0 + e1)));
+            sq += p[d] * p[d];
+        }
+        const float rstd = 1.0f / std::sqrt(sq / 512.0f + 1e-6f);
+        std::vector<float> ref(512), got(h_clat.begin() + t * 512, h_clat.begin() + (t + 1) * 512);
+        for (int d = 0; d < 512; ++d) ref[d] = bf16_to_f32(f32_to_bf16_rne(p[d] * rstd * bf16_to_f32(h_nw[d])));
+        const auto st = compare_f32(got, ref);
+        CHECK(st.nonfinite == 0 && st.max_abs < 1e-2f && st.cos_sim > 0.99999,
+              "MLA r=2 compressor latent t=17 vs CPU: cos=%.6f max_abs=%.5f", st.cos_sim, st.max_abs);
+    }
+
+    // --- Test 6b: Audit Indexer max_end CTA-max Fix (heterogeneous non-monotonic ctx_lens!) ---
+    constexpr int IDX_BS      = 32;
+    constexpr int IDX_NUM_BLK = 16; // 16 * 32 = 512 total slots
+    constexpr int IDX_VAL_STR = IDX_BS * 128; // 4096 bytes/block
+    constexpr int IDX_SC_STR  = IDX_BS;       // 32 floats/block
+    constexpr int B_IDX       = 4;
+    constexpr int MAX_CTX_IDX = 256;
+    // NON-MONOTONIC ctx_lens: row 0 = 200 > row 3 = 64!
+    // Old buggy kernel took ctx_lens[last_r]=64 as CTA max_end and truncated row 0's logits at 64!
+    std::vector<int32_t> h_ctx_lens = {200, 32, 144, 64};
+
+    // Build idx_wk + k_norm and populate 200 slots via sybila_mla_idx_wk_norm_rope_store (T=200 > 16!)
+    constexpr int N_FILL = 200;
+    std::vector<uint16_t> h_lat_fill(N_FILL * 512), h_idx_wk(128 * 512), h_kn_idx(128);
+    std::vector<int64_t>  h_pos_fill(N_FILL), h_slot_fill(N_FILL);
+    for (auto& v : h_lat_fill) v = f32_to_bf16_rne(rng.uniform(-0.5f, 0.5f));
+    for (auto& v : h_idx_wk)   v = f32_to_bf16_rne(rng.uniform(-0.2f, 0.2f));
+    for (auto& v : h_kn_idx)   v = f32_to_bf16_rne(rng.uniform(0.7f, 1.3f));
+    std::vector<int32_t> h_bt_idx(B_IDX * 8, 0);
+    for (int r = 0; r < B_IDX; ++r) {
+        for (int b = 0; b < 8; ++b) h_bt_idx[r * 8 + b] = b; // shared blocks 0..7
+    }
+    for (int i = 0; i < N_FILL; ++i) {
+        h_pos_fill[i]  = i;
+        h_slot_fill[i] = i; // block i/32, off i%32
+    }
+
+    GpuBuf<uint16_t> d_lat_fill(h_lat_fill.size()), d_idx_wk(h_idx_wk.size()), d_kn_idx(128);
+    GpuBuf<int64_t>  d_pos_fill(N_FILL), d_slot_fill(N_FILL);
+    GpuBuf<uint8_t>  d_idx_kv_val(IDX_NUM_BLK * IDX_VAL_STR);
+    GpuBuf<float>    d_idx_kv_sc(IDX_NUM_BLK * IDX_SC_STR);
+    d_lat_fill.upload(h_lat_fill); d_idx_wk.upload(h_idx_wk); d_kn_idx.upload(h_kn_idx);
+    d_pos_fill.upload(h_pos_fill); d_slot_fill.upload(h_slot_fill);
+    d_idx_kv_val.zero(); d_idx_kv_sc.zero();
+
+    sybila_mla_idx_wk_norm_rope_store(
+        d_lat_fill.ptr, d_idx_wk.ptr, d_kn_idx.ptr,
+        d_pos_fill.ptr, d_slot_fill.ptr, d_cs.ptr,
+        d_idx_kv_val.ptr, d_idx_kv_sc.ptr,
+        N_FILL, IDX_BS, IDX_VAL_STR, IDX_SC_STR, 64, 1e-6f, stream);
+
+    // Prepare 4 query rows via sybila_mla_idx_q_rope_quant
+    std::vector<uint16_t> h_iq(B_IDX * 32 * 128);
+    std::vector<float>    h_iw(B_IDX * 32);
+    std::vector<int64_t>  h_iq_pos = {199, 31, 143, 63};
+    for (auto& v : h_iq) v = f32_to_bf16_rne(rng.uniform(-0.8f, 0.8f));
+    for (auto& v : h_iw) v = rng.uniform(0.2f, 1.2f);
+
+    GpuBuf<uint16_t> d_iq(h_iq.size());
+    GpuBuf<float>    d_iw_in(h_iw.size()), d_iw_out(h_iw.size());
+    GpuBuf<uint8_t>  d_iq_fp8(B_IDX * 32 * 128);
+    GpuBuf<int64_t>  d_iq_pos(B_IDX);
+    GpuBuf<int32_t>  d_comp_rl(B_IDX), d_ctx_lens(B_IDX), d_bt_idx(h_bt_idx.size()), d_oob(1);
+    GpuBuf<float>    d_idx_logits(B_IDX * MAX_CTX_IDX);
+
+    d_iq.upload(h_iq); d_iw_in.upload(h_iw); d_iq_pos.upload(h_iq_pos);
+    d_ctx_lens.upload(h_ctx_lens); d_bt_idx.upload(h_bt_idx); d_oob.zero();
+    d_idx_logits.upload(std::vector<float>(B_IDX * MAX_CTX_IDX, -999.0f));
+
+    sybila_mla_idx_q_rope_quant(
+        d_iq.ptr, d_iw_in.ptr, d_iq_pos.ptr, d_cs.ptr,
+        d_iq_fp8.ptr, d_iw_out.ptr, d_comp_rl.ptr, 1, B_IDX, 64, stream);
+
+    sybila_mla_decode_indexer_logits(
+        d_iq_fp8.ptr, d_idx_kv_val.ptr, d_idx_kv_sc.ptr, d_iw_out.ptr,
+        d_ctx_lens.ptr, d_bt_idx.ptr, d_idx_logits.ptr, d_oob.ptr,
+        32 * 128, 32 * 128, 128, IDX_VAL_STR, IDX_SC_STR, 8, MAX_CTX_IDX,
+        B_IDX, /*next_n=*/1, IDX_BS, 8, MAX_CTX_IDX, IDX_NUM_BLK, /*ctx_per_row=*/1, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    // Exact CPU verification of shuffled FP8 indexer logits on ALL 4 heterogeneous rows!
+    const auto h_qfp8  = d_iq_fp8.download();
+    const auto h_wout  = d_iw_out.download();
+    const auto h_kvval = d_idx_kv_val.download();
+    const auto h_idx_kvsc  = d_idx_kv_sc.download();
+    const auto h_glog      = d_idx_logits.download();
+
+    std::vector<float> ref_live, got_live;
+    int mask_bad = 0, tail_r0_finite = 0;
+    for (int r = 0; r < B_IDX; ++r) {
+        const int cl = h_ctx_lens[r];
+        for (int k = 0; k < MAX_CTX_IDX; ++k) {
+            const float g = h_glog[r * MAX_CTX_IDX + k];
+            if (k >= cl) {
+                if (g != -999.0f) ++mask_bad;
+                continue;
+            }
+            if (r == 0 && k >= 64 && std::isfinite(g)) ++tail_r0_finite;
+            const int blk = k / IDX_BS;
+            const int off = k % IDX_BS;
+            const int tb  = off >> 4, to = off & 15;
+            const uint8_t* sb = h_kvval.data() + static_cast<size_t>(blk) * IDX_VAL_STR + tb * 2048 + to * 16;
+            const float ksc = h_idx_kvsc[blk * IDX_SC_STR + off];
+            float kvec[128];
+            for (int d = 0; d < 128; ++d) kvec[d] = fp8_e4m3fn_to_f32(sb[(d >> 4) * 256 + (d & 15)]);
+            float tot = 0.0f;
+            for (int h = 0; h < 32; ++h) {
+                float dot = 0.0f;
+                for (int d = 0; d < 128; ++d) {
+                    dot += fp8_e4m3fn_to_f32(h_qfp8[(r * 32 + h) * 128 + d]) * kvec[d];
+                }
+                tot += h_wout[r * 32 + h] * std::max(0.0f, dot);
+            }
+            ref_live.push_back(tot * ksc);
+            got_live.push_back(g);
+        }
+    }
+    const auto st_idx = compare_f32(got_live, ref_live);
+    CHECK(tail_r0_finite == 136 && mask_bad == 0 && st_idx.nonfinite == 0 && st_idx.cos_sim > 0.9999 && st_idx.max_abs < 0.05f,
+          "MLA Audit CTA-max heterogeneous ctx_lens={200,32,144,64}: r0_tail=%d/136 mask_bad=%d cos=%.6f max_abs=%.5f",
+          tail_r0_finite, mask_bad, st_idx.cos_sim, st_idx.max_abs);
+
+    // --- Test 6c: TopK-512 Decode+Pack, TopK-512 Prefill, Candidate Blocks 2048, Dense TopK Pack ---
+    {
+        GpuBuf<int32_t> d_rag(B_IDX * 512), d_indptr(B_IDX + 1), d_lens(B_IDX);
+        GpuBuf<int32_t> d_t2r(B_IDX), d_cblks(B_IDX * 8), d_pf_out(B_IDX * 64);
+        GpuBuf<int32_t> d_rstarts(B_IDX), d_rends(B_IDX);
+        d_t2r.upload({0, 1, 2, 3});
+        d_rstarts.upload({0, 0, 0, 0});
+        d_rends.upload(h_ctx_lens);
+
+        sybila_mla_topk_512_decode_and_pack(
+            d_idx_logits.ptr, d_ctx_lens.ptr, nullptr, d_t2r.ptr, d_bt_idx.ptr,
+            d_rag.ptr, d_indptr.ptr, d_lens.ptr, MAX_CTX_IDX, 8, IDX_BS, B_IDX, 1, stream);
+        sybila_mla_topk_512_prefill(
+            d_idx_logits.ptr, d_rstarts.ptr, d_rends.ptr, d_pf_out.ptr, B_IDX, MAX_CTX_IDX, 64, stream);
+        sybila_mla_candidate_blocks_2048(
+            d_idx_logits.ptr, d_ctx_lens.ptr, d_cblks.ptr, B_IDX, MAX_CTX_IDX, 1, 8, 8, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        const auto h_lens = d_lens.download();
+        const auto h_ind  = d_indptr.download();
+        CHECK(h_lens == h_ctx_lens && h_ind[4] == 440,
+              "MLA topk_512_decode_and_pack lens/indptr: ind[4]=%d (expected 440)", h_ind[4]);
+
+        // Also test dense_topk_pack
+        sybila_mla_dense_topk_pack(
+            d_rag.ptr, d_indptr.ptr, d_lens.ptr, d_iq_pos.ptr, nullptr,
+            d_t2r.ptr, d_bt_idx.ptr, 8, IDX_BS, 1, B_IDX, 512, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        const auto h_dlens = d_lens.download();
+        CHECK(h_dlens == h_ctx_lens, "MLA dense_topk_pack exact lens match");
+    }
+
+    // --- Test 6d: Audit num_splits==1 LDS WAR __syncthreads() Fix vs splits=4 (2-kernel & coop)! ---
+    {
+        constexpr int NUM_Q    = 2;
+        constexpr int MAIN_LEN = 96; // 6 tiles (3 BK32 loop iters!)
+        constexpr int EXT_LEN  = 64; // 4 tiles (2 BK32 loop iters!)
+        constexpr int M_BLKS   = 4;
+        constexpr int E_BLKS   = 4;
+        constexpr int M_BS     = 32;
+        constexpr int E_BS     = 64;
+        constexpr int M_STR    = M_BS * 584;
+        constexpr int E_STR    = E_BS * 584;
+
+        // Populate main (BS=32) & extra (BS=64) KV caches via sybila_mla_qrope_swa_insert!
+        std::vector<uint16_t> h_q(NUM_Q * 8 * 512);
+        std::vector<uint16_t> h_kv_m(MAIN_LEN * 512), h_kv_e(EXT_LEN * 512);
+        std::vector<float>    h_sink(8);
+        std::vector<int64_t>  h_qpos = {150, 151};
+        std::vector<int64_t>  h_mpos(MAIN_LEN), h_mslots(MAIN_LEN);
+        std::vector<int64_t>  h_epos(EXT_LEN),  h_eslots(EXT_LEN);
+        for (auto& v : h_q)    v = f32_to_bf16_rne(rng.uniform(-0.6f, 0.6f));
+        for (auto& v : h_kv_m) v = f32_to_bf16_rne(rng.uniform(-0.6f, 0.6f));
+        for (auto& v : h_kv_e) v = f32_to_bf16_rne(rng.uniform(-0.6f, 0.6f));
+        for (auto& v : h_sink) v = rng.uniform(-1.0f, 1.0f);
+        for (int i = 0; i < MAIN_LEN; ++i) { h_mpos[i] = i; h_mslots[i] = i; }
+        for (int i = 0; i < EXT_LEN; ++i)  { h_epos[i] = i + 100; h_eslots[i] = i; }
+
+        GpuBuf<uint16_t> d_q(h_q.size()), d_kv_m(h_kv_m.size()), d_kv_e(h_kv_e.size());
+        GpuBuf<uint8_t>  d_mcache(M_BLKS * M_STR), d_ecache(E_BLKS * E_STR);
+        GpuBuf<int64_t>  d_qpos(NUM_Q), d_mpos(MAIN_LEN), d_mslots(MAIN_LEN), d_epos(EXT_LEN), d_eslots(EXT_LEN);
+        GpuBuf<int32_t>  d_mind(NUM_Q * MAIN_LEN), d_mindptr(NUM_Q + 1);
+        GpuBuf<int32_t>  d_eind(NUM_Q * EXT_LEN),  d_eindptr(NUM_Q + 1);
+        GpuBuf<float>    d_sink(8);
+        GpuBuf<float>    d_pm(NUM_Q * 8 * 4), d_pl(NUM_Q * 8 * 4), d_pacc(NUM_Q * 8 * 4 * 512);
+        GpuBuf<uint32_t> d_done(NUM_Q);
+        GpuBuf<uint16_t> d_o_sp1(NUM_Q * 8 * 512), d_o_sp1_b(NUM_Q * 8 * 512);
+        GpuBuf<uint16_t> d_o_sp4_2k(NUM_Q * 8 * 512), d_o_sp4_coop(NUM_Q * 8 * 512);
+
+        d_q.upload(h_q); d_kv_m.upload(h_kv_m); d_kv_e.upload(h_kv_e);
+        d_qpos.upload(h_qpos); d_mpos.upload(h_mpos); d_mslots.upload(h_mslots);
+        d_epos.upload(h_epos); d_eslots.upload(h_eslots); d_sink.upload(h_sink);
+        d_mcache.zero(); d_ecache.zero(); d_done.zero();
+
+        sybila_mla_qrope_swa_insert(nullptr, d_kv_m.ptr, d_mcache.ptr, d_mslots.ptr, d_mpos.ptr, d_cs.ptr,
+                                    MAIN_LEN, M_BS, M_STR, 64, stream);
+        sybila_mla_qrope_swa_insert(nullptr, d_kv_e.ptr, d_ecache.ptr, d_eslots.ptr, d_epos.ptr, d_cs.ptr,
+                                    EXT_LEN, E_BS, E_STR, 64, stream);
+        // Also apply Q-RoPE in-place on d_q
+        sybila_mla_qrope_swa_insert(d_q.ptr, nullptr, nullptr, nullptr, d_qpos.ptr, d_cs.ptr,
+                                    NUM_Q, M_BS, M_STR, 64, stream);
+
+        std::vector<int32_t> mind(NUM_Q * MAIN_LEN), eind(NUM_Q * EXT_LEN);
+        for (int q = 0; q < NUM_Q; ++q) {
+            for (int i = 0; i < MAIN_LEN; ++i) mind[q * MAIN_LEN + i] = i;
+            for (int i = 0; i < EXT_LEN; ++i)  eind[q * EXT_LEN + i]  = i;
+        }
+        d_mind.upload(mind); d_mindptr.upload({0, MAIN_LEN, 2 * MAIN_LEN});
+        d_eind.upload(eind); d_eindptr.upload({0, EXT_LEN, 2 * EXT_LEN});
+
+        const float scale = 1.0f / std::sqrt(512.0f);
+        auto launch_sp = [&](int sp, uint32_t* dc, uint16_t* dst) {
+            sybila_mla_sparse_attn_decode(
+                d_q.ptr, d_mcache.ptr, d_mind.ptr, d_mindptr.ptr,
+                d_ecache.ptr, d_eind.ptr, d_eindptr.ptr,
+                d_sink.ptr, d_qpos.ptr, d_cs.ptr,
+                d_pm.ptr, d_pl.ptr, d_pacc.ptr, dc, dst,
+                8 * 512, 512, M_STR, E_STR, 8 * 512, 512, 64,
+                NUM_Q, M_BLKS * M_BS, E_BLKS * E_BS, M_BS, E_BS,
+                scale, sp, /*has_extra=*/1, /*has_sink=*/1, /*fuse_inv_rope=*/1, stream);
+        };
+
+        launch_sp(1, nullptr, d_o_sp1.ptr);
+        launch_sp(4, nullptr, d_o_sp4_2k.ptr);
+        launch_sp(4, d_done.ptr, d_o_sp4_coop.ptr);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        // Stress determinism of SP1 (20 back-to-back launches) to catch any LDS WAR race!
+        const auto sp1_ref_u16 = d_o_sp1.download();
+        int sp1_nondet = 0;
+        for (int iter = 0; iter < 20; ++iter) {
+            launch_sp(1, nullptr, d_o_sp1_b.ptr);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            const auto cur = d_o_sp1_b.download();
+            for (size_t i = 0; i < cur.size(); ++i) {
+                if (cur[i] != sp1_ref_u16[i]) ++sp1_nondet;
+            }
+        }
+
+        const auto o1 = bf16_vec_to_f32(sp1_ref_u16);
+        const auto o4_2k = bf16_vec_to_f32(d_o_sp4_2k.download());
+        const auto o4_cp = bf16_vec_to_f32(d_o_sp4_coop.download());
+        const auto s_1_2k = compare_f32(o1, o4_2k);
+        const auto s_1_cp = compare_f32(o1, o4_cp);
+        const auto s_2k_cp = compare_f32(o4_2k, o4_cp);
+
+        // Verify done_cnt self-reset back to 0!
+        const auto h_dc = d_done.download();
+        CHECK(sp1_nondet == 0, "MLA Audit SP1 LDS-WAR determinism (20 iters): diffs=%d", sp1_nondet);
+        CHECK(s_1_2k.nonfinite == 0 && s_1_2k.cos_sim > 0.9999 && s_1_2k.max_abs < 0.02f,
+              "MLA SparseAttn SP1 vs SP4 2-kernel: cos=%.6f max_abs=%.5f", s_1_2k.cos_sim, s_1_2k.max_abs);
+        CHECK(s_1_cp.nonfinite == 0 && s_1_cp.cos_sim > 0.9999 && s_1_cp.max_abs < 0.02f,
+              "MLA SparseAttn SP1 vs SP4 coop-tail: cos=%.6f max_abs=%.5f", s_1_cp.cos_sim, s_1_cp.max_abs);
+        CHECK(s_2k_cp.max_abs == 0.0f && h_dc[0] == 0u && h_dc[1] == 0u,
+              "MLA SparseAttn SP4 2k vs coop bit-exact + done_cnt self-reset: diff=%.6f dc={%u,%u}",
+              s_2k_cp.max_abs, h_dc[0], h_dc[1]);
+    }
+}
+
+// ============================================================================
+// SUITE 7: DeepSeek-V4.1 Engram (engram.hip)
+// ============================================================================
+void test_engram(hipStream_t stream) {
+    std::printf("[Suite 7] engram.hip (TP8 Gate Local Partials + Finish w/ token_mask)\n");
+    Rng rng(7007);
+
+    constexpr int T    = 4;
+    constexpr int DIM  = 5120;
+    constexpr int W    = 640;
+    constexpr int SEND = 656;
+    constexpr float EPS = 1e-6f;
+
+    std::vector<uint16_t> h_res(T * 4 * DIM), h_qw(4 * DIM), h_kw(4 * DIM);
+    std::vector<uint16_t> h_kv_all(8 * T * 3200);
+    std::vector<uint8_t>  h_mask = {1, 0, 1, 1};
+    for (auto& v : h_res)    v = f32_to_bf16_rne(rng.uniform(-0.8f, 0.8f));
+    for (auto& v : h_qw)     v = f32_to_bf16_rne(rng.uniform(0.5f, 1.5f));
+    for (auto& v : h_kw)     v = f32_to_bf16_rne(rng.uniform(0.5f, 1.5f));
+    for (auto& v : h_kv_all) v = f32_to_bf16_rne(rng.uniform(-0.6f, 0.6f));
+
+    GpuBuf<uint16_t> d_res(h_res.size()), d_qw(h_qw.size()), d_kw(h_kw.size());
+    GpuBuf<uint16_t> d_kv_all(h_kv_all.size()), d_gathered(8 * T * SEND);
+    GpuBuf<uint8_t>  d_mask(T);
+    d_res.upload(h_res); d_qw.upload(h_qw); d_kw.upload(h_kw);
+    d_kv_all.upload(h_kv_all); d_mask.upload(h_mask);
+
+    for (int rank = 0; rank < 8; ++rank) {
+        sybila_engram_gate_local(
+            d_res.ptr,
+            d_kv_all.ptr + static_cast<size_t>(rank) * T * 3200,
+            d_qw.ptr, d_kw.ptr,
+            d_gathered.ptr + static_cast<size_t>(rank) * T * SEND,
+            T, rank, stream);
+    }
+    sybila_engram_gate_finish(d_res.ptr, d_gathered.ptr, d_mask.ptr, T, EPS, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    const auto gpu_res = d_res.download();
+    std::vector<float> cpu_res(h_res.size());
+    for (int t = 0; t < T; ++t) {
+        for (int hc = 0; hc < 4; ++hc) {
+            float h_sq = 0.0f, k_sq = 0.0f, dot = 0.0f;
+            for (int r = 0; r < 8; ++r) {
+                for (int d = 0; d < W; ++d) {
+                    const int gd = r * W + d;
+                    const float hv = bf16_to_f32(h_res[(t * 4 + hc) * DIM + gd]);
+                    const float kv = bf16_to_f32(h_kv_all[(r * T + t) * 3200 + hc * W + d]);
+                    const float qv = bf16_to_f32(h_qw[hc * DIM + gd]);
+                    const float kw = bf16_to_f32(h_kw[hc * DIM + gd]);
+                    h_sq += hv * hv;
+                    k_sq += kv * kv;
+                    dot  += hv * qv * kw * kv;
+                }
+            }
+            const float h_rms  = 1.0f / std::sqrt(h_sq / DIM + EPS);
+            const float k_rms  = 1.0f / std::sqrt(k_sq / DIM + EPS);
+            const float d_norm = dot * h_rms * k_rms / std::sqrt(static_cast<float>(DIM));
+            const float mag    = std::sqrt(std::max(std::fabs(d_norm), 1e-6f));
+            const float gin    = (d_norm < 0.0f) ? -mag : mag;
+            const float gate   = (h_mask[t] == 0) ? 0.0f : sigmoid_f32(gin);
+
+            for (int r = 0; r < 8; ++r) {
+                for (int d = 0; d < W; ++d) {
+                    const int gd = r * W + d;
+                    const float hv = bf16_to_f32(h_res[(t * 4 + hc) * DIM + gd]);
+                    const float vv = bf16_to_f32(h_kv_all[(r * T + t) * 3200 + 4 * W + d]);
+                    cpu_res[(t * 4 + hc) * DIM + gd] = bf16_to_f32(f32_to_bf16_rne(hv + gate * vv));
+                }
+            }
+        }
+    }
+
+    // Masked token t=1 MUST be bit-exact unchanged!
+    int mask_diffs = 0;
+    for (int i = 1 * 4 * DIM; i < 2 * 4 * DIM; ++i) {
+        if (gpu_res[i] != h_res[i]) ++mask_diffs;
+    }
+    const auto st_eng = compare_f32(bf16_vec_to_f32(gpu_res), cpu_res);
+    CHECK(mask_diffs == 0 && st_eng.nonfinite == 0 && st_eng.cos_sim > 0.99999 && st_eng.max_abs < 0.02f,
+          "Engram TP8 local+finish: mask_diffs=%d cos=%.6f max_abs=%.5f",
+          mask_diffs, st_eng.cos_sim, st_eng.max_abs);
+}
+
+// ============================================================================
+// SUITE 8: Hybrid PP x TP Stage-Split Invariants & PP=2 vs PP=1 Bit-Exact Handoff
+// ============================================================================
+void test_pp_stage_split(hipStream_t stream) {
+    std::printf("[Suite 8] PP x TP (Stage Partition Invariants + Bit-Exact PP=2 vs PP=1 Handoff)\n");
+    Rng rng(8008);
+
+    // 8a. Verify layer_range_for_stage & global_rank bijectivity for all valid PP x TP <= 8
+    {
+        bool part_ok = true;
+        for (int pp : {1, 2, 4, 8}) {
+            int cursor = 0;
+            int min_cnt = 1000, max_cnt = 0;
+            for (int s = 0; s < pp; ++s) {
+                const auto r = sybila::layer_range_for_stage(40, pp, s);
+                if (r.start != cursor || r.count() <= 0) part_ok = false;
+                for (int l = r.start; l < r.end; ++l) {
+                    if (!r.contains(l)) part_ok = false;
+                }
+                if (r.contains(r.start - 1) || r.contains(r.end)) part_ok = false;
+                min_cnt = std::min(min_cnt, r.count());
+                max_cnt = std::max(max_cnt, r.count());
+                cursor = r.end;
+            }
+            if (cursor != 40 || (max_cnt - min_cnt) > 1) part_ok = false;
+        }
+        bool bij_ok = true;
+        for (int pp : {1, 2, 4, 8}) {
+            for (int tp : {1, 2, 4, 8}) {
+                if (pp * tp > 8) continue;
+                for (int r = 0; r < pp * tp; ++r) {
+                    const int s  = sybila::stage_of_rank(r, tp);
+                    const int tr = sybila::tp_rank_of(r, tp);
+                    if (s < 0 || s >= pp || tr < 0 || tr >= tp) bij_ok = false;
+                    if (sybila::global_rank_of(s, tr, tp) != r) bij_ok = false;
+                }
+            }
+        }
+        sybila::ModelManifest m_nc{}, m_q4{}, m_ds{};
+        m_nc.family = sybila::ModelFamily::kNemoChonk; m_nc.hidden_size = 3072;
+        m_q4.family = sybila::ModelFamily::kQwen4;     m_q4.hidden_size = 2048;
+        m_ds.family = sybila::ModelFamily::kDsv41;     m_ds.hidden_size = 5120;
+        const bool dim_ok = (m_nc.pp_activation_dim() == 9216) &&
+                            (m_q4.pp_activation_dim() == 8192) &&
+                            (m_ds.pp_activation_dim() == 20480);
+        CHECK(part_ok && bij_ok && dim_ok,
+              "PP x TP partition/bijectivity/act_dim: part=%d bij=%d dim=%d",
+              part_ok ? 1 : 0, bij_ok ? 1 : 0, dim_ok ? 1 : 0);
+    }
+
+    constexpr int T = 4;
+
+    // 8b. NemoChonk WideRes 3-stream (9216 BF16): PP=1 fused vs PP=2 split + UVA P2P handoff
+    {
+        constexpr int H = 3072;
+        constexpr int W = 3 * H; // 9216
+        std::vector<uint16_t> h_streams(T * W), h_upd(T * H);
+        std::vector<uint16_t> h_wl(3), h_rl(3), h_rd1(3), h_rd2(3), h_nw1(H), h_nw2(H);
+        for (auto& v : h_streams) v = f32_to_bf16_rne(rng.uniform(-0.8f, 0.8f));
+        for (auto& v : h_upd)     v = f32_to_bf16_rne(rng.uniform(-0.5f, 0.5f));
+        for (auto& v : h_wl)      v = f32_to_bf16_rne(rng.uniform(-1.0f, 1.0f));
+        for (auto& v : h_rl)      v = f32_to_bf16_rne(rng.uniform(-1.0f, 1.0f));
+        for (auto& v : h_rd1)     v = f32_to_bf16_rne(rng.uniform(-1.0f, 1.0f));
+        for (auto& v : h_rd2)     v = f32_to_bf16_rne(rng.uniform(-1.0f, 1.0f));
+        for (auto& v : h_nw1)     v = f32_to_bf16_rne(rng.uniform(0.5f, 1.5f));
+        for (auto& v : h_nw2)     v = f32_to_bf16_rne(rng.uniform(0.5f, 1.5f));
+
+        GpuBuf<uint16_t> d_s0(h_streams.size()), d_u0(h_upd.size());
+        GpuBuf<uint16_t> d_wl(3), d_rl(3), d_rd1(3), d_rd2(3), d_nw1(H), d_nw2(H);
+        GpuBuf<uint16_t> d_s_ref(T * W), d_o1_ref(T * H), d_o2_ref(T * H);
+        GpuBuf<uint16_t> d_pp_out(T * W), d_pp_in(T * W), d_o1_pp(T * H), d_o2_pp(T * H);
+        d_s0.upload(h_streams); d_u0.upload(h_upd);
+        d_wl.upload(h_wl); d_rl.upload(h_rl); d_rd1.upload(h_rd1); d_rd2.upload(h_rd2);
+        d_nw1.upload(h_nw1); d_nw2.upload(h_nw2);
+
+        // PP=1 monolithic fused write + next dual-read RMSNorm
+        sybila_xgmi_ar_wide_write_read_norm(
+            nullptr, d_u0.ptr, 0, nullptr, 0, nullptr, nullptr, nullptr,
+            d_s0.ptr, d_wl.ptr, d_rl.ptr, d_s_ref.ptr,
+            d_rd1.ptr, d_nw1.ptr, d_o1_ref.ptr,
+            d_rd2.ptr, d_nw2.ptr, d_o2_ref.ptr,
+            T, H, 0, 0.1f, 1e-5f, nullptr, stream);
+
+        // PP=2 Stage 0 tail (write -> pp_out, next reads nullptr) -> handoff -> Stage 1 entry dual-read
+        sybila_xgmi_ar_wide_write_read_norm(
+            nullptr, d_u0.ptr, 0, nullptr, 0, nullptr, nullptr, nullptr,
+            d_s0.ptr, d_wl.ptr, d_rl.ptr, d_pp_out.ptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            T, H, 0, 0.1f, 1e-5f, nullptr, stream);
+        sybila_uva_p2p_copy_bf16(d_pp_out.ptr, d_pp_in.ptr, static_cast<int64_t>(T) * W, stream);
+        sybila_wide_dual_read_rmsnorm(
+            d_pp_in.ptr, d_rd1.ptr, d_nw1.ptr, d_o1_pp.ptr,
+            d_rd2.ptr, d_nw2.ptr, d_o2_pp.ptr, T, H, 1e-5f, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        const auto s_ref  = d_s_ref.download();  const auto s_pp  = d_pp_in.download();
+        const auto o1_ref = d_o1_ref.download(); const auto o1_pp = d_o1_pp.download();
+        const auto o2_ref = d_o2_ref.download(); const auto o2_pp = d_o2_pp.download();
+        int diff_s = 0, diff_o1 = 0, diff_o2 = 0;
+        for (size_t i = 0; i < s_ref.size(); ++i)  if (s_ref[i]  != s_pp[i])  ++diff_s;
+        for (size_t i = 0; i < o1_ref.size(); ++i) if (o1_ref[i] != o1_pp[i]) ++diff_o1;
+        for (size_t i = 0; i < o2_ref.size(); ++i) if (o2_ref[i] != o2_pp[i]) ++diff_o2;
+        CHECK(diff_s == 0 && diff_o1 == 0 && diff_o2 == 0,
+              "NemoChonk WideRes (9216) PP=2 vs PP=1 bit-exact: diff_s=%d diff_o1=%d diff_o2=%d",
+              diff_s, diff_o1, diff_o2);
+    }
+
+    // 8c. Qwen4 HC4 (8192 BF16): PP=1 fused vs PP=2 split + UVA P2P handoff + Gemma RMSNorm
+    {
+        constexpr int H = 2048;
+        constexpr int W = 4 * H; // 8192
+        std::vector<uint16_t> h_in(T * W), h_sh(T * H), h_nw(W);
+        std::vector<float>    h_moe(T * H), h_inj(T * 4);
+        for (auto& v : h_in)  v = f32_to_bf16_rne(rng.uniform(-0.8f, 0.8f));
+        for (auto& v : h_sh)  v = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+        for (auto& v : h_nw)  v = f32_to_bf16_rne(rng.uniform(-0.2f, 0.4f));
+        for (auto& v : h_moe) v = rng.uniform(-0.5f, 0.5f);
+        for (auto& v : h_inj) v = rng.uniform(-0.5f, 1.5f);
+
+        GpuBuf<uint16_t> d_in(T * W), d_sh(T * H), d_nw(W);
+        GpuBuf<float>    d_moe(T * H), d_inj(T * 4);
+        GpuBuf<uint16_t> d_h_ref(T * W), d_hn_ref(T * W);
+        GpuBuf<uint16_t> d_pp_out(T * W), d_pp_in(T * W), d_hn_pp(T * W);
+        d_in.upload(h_in); d_sh.upload(h_sh); d_nw.upload(h_nw);
+        d_moe.upload(h_moe); d_inj.upload(h_inj);
+
+        // PP=1 monolithic fused HC combine + next Gemma RMSNorm
+        sybila_xgmi_ar_hc_combine_norm(
+            nullptr, d_moe.ptr, 1, d_sh.ptr, nullptr,
+            d_in.ptr, d_inj.ptr, d_h_ref.ptr, d_nw.ptr, d_hn_ref.ptr,
+            T, H, 1e-6f, nullptr, stream);
+
+        // PP=2 Stage 0 tail (next_norm=nullptr, dst=pp_out) -> handoff -> Stage 1 entry Gemma RMSNorm
+        sybila_xgmi_ar_hc_combine_norm(
+            nullptr, d_moe.ptr, 1, d_sh.ptr, nullptr,
+            d_in.ptr, d_inj.ptr, d_pp_out.ptr, nullptr, nullptr,
+            T, H, 1e-6f, nullptr, stream);
+        sybila_uva_p2p_copy_bf16(d_pp_out.ptr, d_pp_in.ptr, static_cast<int64_t>(T) * W, stream);
+        sybila_gemma_rmsnorm_bf16(d_pp_in.ptr, d_nw.ptr, d_hn_pp.ptr, T, W, H, 1e-6f, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        const auto h_ref  = d_h_ref.download();  const auto h_pp  = d_pp_in.download();
+        const auto hn_ref = d_hn_ref.download(); const auto hn_pp = d_hn_pp.download();
+        int diff_h = 0, diff_hn = 0;
+        for (size_t i = 0; i < h_ref.size(); ++i)  if (h_ref[i]  != h_pp[i])  ++diff_h;
+        for (size_t i = 0; i < hn_ref.size(); ++i) if (hn_ref[i] != hn_pp[i]) ++diff_hn;
+        CHECK(diff_h == 0 && diff_hn == 0,
+              "Qwen4 HC4 (8192) PP=2 vs PP=1 bit-exact: diff_h=%d diff_hn=%d", diff_h, diff_hn);
+    }
+
+    // 8d. DSV4.1 mHC4 (20480 BF16 + ffn_pre FP32): PP=1 fused vs PP=2 split + UVA P2P handoff
+    {
+        constexpr int H = 5120;
+        constexpr int W = 4 * H; // 20480
+        std::vector<uint16_t> h_res(T * W), h_sh(T * H), h_nw(H);
+        std::vector<float>    h_moe(T * H), h_fn(24ULL * W), h_base(24), h_scale = {0.2f, 0.2f, 0.2f};
+        for (auto& v : h_res)  v = f32_to_bf16_rne(rng.uniform(-0.8f, 0.8f));
+        for (auto& v : h_sh)   v = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+        for (auto& v : h_nw)   v = f32_to_bf16_rne(rng.uniform(0.5f, 1.5f));
+        for (auto& v : h_moe)  v = rng.uniform(-0.5f, 0.5f);
+        for (auto& v : h_fn)   v = rng.uniform(-0.02f, 0.02f);
+        for (auto& v : h_base) v = rng.uniform(-0.3f, 0.3f);
+
+        std::vector<float> h_eye(T * 16, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            h_eye[t * 16 + 0] = 1.0f; h_eye[t * 16 + 5] = 1.0f;
+            h_eye[t * 16 + 10] = 1.0f; h_eye[t * 16 + 15] = 1.0f;
+        }
+
+        GpuBuf<uint16_t> d_res(T * W), d_sh(T * H), d_nw(H), d_zero_x(T * H);
+        GpuBuf<float>    d_moe(T * H), d_fn(h_fn.size()), d_base(24), d_scale(3);
+        GpuBuf<float>    d_partial(16 * T * 25), d_pre(T * 4), d_post(T * 4), d_comb(T * 16);
+        GpuBuf<float>    d_pp_pre(T * 4), d_zero4(T * 4), d_eye16(T * 16);
+        GpuBuf<uint32_t> d_done(16);
+        GpuBuf<uint16_t> d_res_ref(T * W), d_xn_ref(T * H);
+        GpuBuf<uint16_t> d_pp_out(T * W), d_pp_in(T * W), d_res_pp(T * W), d_xn_pp(T * H);
+
+        d_res.upload(h_res); d_sh.upload(h_sh); d_nw.upload(h_nw); d_zero_x.zero();
+        d_moe.upload(h_moe); d_fn.upload(h_fn); d_base.upload(h_base); d_scale.upload(h_scale);
+        d_zero4.zero(); d_eye16.upload(h_eye); d_done.zero(); d_pp_pre.zero();
+
+        sybila_mhc_prenorm_sinkhorn(
+            d_res.ptr, d_fn.ptr, d_scale.ptr, d_base.ptr, d_partial.ptr, d_done.ptr,
+            d_pre.ptr, d_post.ptr, d_comb.ptr, T, W, 4, 1e-6f, 1e-6f, 1e-6f, 2.0f, 4, stream);
+
+        // PP=1 monolithic fused mHC combine + next attn_norm
+        sybila_xgmi_ar_mhc_combine_norm(
+            nullptr, d_moe.ptr, 1, d_sh.ptr,
+            d_res.ptr, d_post.ptr, d_comb.ptr, d_pre.ptr, d_nw.ptr,
+            d_res_ref.ptr, d_xn_ref.ptr, nullptr, 0,
+            T, H, 1e-6f, nullptr, stream);
+
+        // PP=2 Stage 0 tail (next_norm=nullptr, dst=pp_out) + ffn_pre handoff -> Stage 1 entry collapse+norm
+        sybila_xgmi_ar_mhc_combine_norm(
+            nullptr, d_moe.ptr, 1, d_sh.ptr,
+            d_res.ptr, d_post.ptr, d_comb.ptr, nullptr, nullptr,
+            d_pp_out.ptr, nullptr, nullptr, 0,
+            T, H, 1e-6f, nullptr, stream);
+        sybila_uva_p2p_copy_bf16(d_pre.ptr, d_pp_pre.ptr, static_cast<int64_t>(T) * 8LL, stream);
+        sybila_uva_p2p_copy_bf16(d_pp_out.ptr, d_pp_in.ptr, static_cast<int64_t>(T) * W, stream);
+        sybila_xgmi_ar_mhc_combine_norm(
+            nullptr, d_zero_x.ptr, 0, nullptr,
+            d_pp_in.ptr, d_zero4.ptr, d_eye16.ptr, d_pp_pre.ptr, d_nw.ptr,
+            d_res_pp.ptr, d_xn_pp.ptr, nullptr, 0,
+            T, H, 1e-6f, nullptr, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        const auto r_ref = d_res_ref.download(); const auto r_pp = d_res_pp.download();
+        const auto x_ref = d_xn_ref.download();  const auto x_pp = d_xn_pp.download();
+        int diff_r = 0, diff_x = 0;
+        for (size_t i = 0; i < r_ref.size(); ++i) if (r_ref[i] != r_pp[i]) ++diff_r;
+        for (size_t i = 0; i < x_ref.size(); ++i) if (x_ref[i] != x_pp[i]) ++diff_x;
+        CHECK(diff_r == 0 && diff_x == 0,
+              "DSV4.1 mHC4 (20480 + ffn_pre) PP=2 vs PP=1 bit-exact: diff_r=%d diff_x=%d",
+              diff_r, diff_x);
+    }
+}
+
+// ============================================================================
+// SUITE 9: Defensive GPU Kernel Security & Bounds Hardening Regression Suite
+// ============================================================================
+void test_security_hardening_arch(hipStream_t stream) {
+    std::printf("[Suite 9] Security Hardening (QSA hang fix, DSA WAR fix, MLA NaN/splits, GDN/GDP/Engram)\n");
+    Rng rng(9009);
+
+    // 9A. P0 qsa.hip: qsa_reduce_merge_topk512 multi-tile cur_cnt~256 barrier stress (zero hang + exact!)
+    {
+        constexpr int T_TILE = 2, G_CHUNK = 512, N_TILES = 12;
+        constexpr int TOTAL_G = G_CHUNK * N_TILES; // 6144 groups -> 11 merge tiles crossing 256 repeatedly!
+        std::vector<int64_t> h_pos = {TOTAL_G * 4 + 1, TOTAL_G * 4 + 2};
+        GpuBuf<int64_t> d_pos(T_TILE); d_pos.upload(h_pos);
+        GpuBuf<float>   d_scores(size_t(N_TILES) * T_TILE * 4 * G_CHUNK);
+        GpuBuf<float>   d_rv(T_TILE * 512);
+        GpuBuf<int32_t> d_ri(T_TILE * 512), d_out(T_TILE * 2051);
+        std::vector<float> h_sc_all(size_t(N_TILES) * T_TILE * 4 * G_CHUNK);
+        std::vector<std::vector<std::pair<float, int32_t>>> cpu_sc(T_TILE);
+        for (int tl = 0; tl < N_TILES; ++tl) {
+            float* tile_sc = h_sc_all.data() + size_t(tl) * T_TILE * 4 * G_CHUNK;
+            for (int t = 0; t < T_TILE; ++t) {
+                for (int g = 0; g < G_CHUNK; ++g) {
+                    // Gently rising scores so each tile pushes ~240..270 candidates across the 256 threshold!
+                    float base = float(tl) * 0.1f + rng.uniform(0.0f, 1.0f);
+                    float s0 = base, s1 = base * 0.5f, s2 = base * 0.25f, s3 = base * 0.125f;
+                    tile_sc[(t * 4 + 0) * G_CHUNK + g] = s0;
+                    tile_sc[(t * 4 + 1) * G_CHUNK + g] = s1;
+                    tile_sc[(t * 4 + 2) * G_CHUNK + g] = s2;
+                    tile_sc[(t * 4 + 3) * G_CHUNK + g] = s3;
+                    float tot = (s0 + s1 + s2 + s3) * 0.08838834764831845f;
+                    cpu_sc[t].push_back({tot, tl * G_CHUNK + g});
+                }
+            }
+        }
+        d_scores.upload(h_sc_all);
+        for (int tl = 0; tl < N_TILES; ++tl) {
+            sybila_qsa_reduce_merge_topk512(
+                d_scores.ptr + size_t(tl) * T_TILE * 4 * G_CHUNK, d_pos.ptr, T_TILE, tl * G_CHUNK, G_CHUNK,
+                (tl == 0) ? 1 : 0, (tl == N_TILES - 1) ? 1 : 0,
+                d_rv.ptr, d_ri.ptr, d_out.ptr, stream);
+        }
+        // Also verify negative bt_stride & nullptr split_* do not fault!
+        sybila_qsa_paged_gqa_gated(nullptr, nullptr, nullptr, nullptr, nullptr, -1,
+                                   nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                                   nullptr, 1, 8, 2, 8, 0, stream);
+        HIP_CHECK(hipGetLastError());
+        HIP_CHECK(hipStreamSynchronize(stream));
+        auto g_out = d_out.download();
+        int exact_matches = 0;
+        for (int t = 0; t < T_TILE; ++t) {
+            std::sort(cpu_sc[t].begin(), cpu_sc[t].end(), [](auto& a, auto& b) {
+                return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+            });
+            for (int i = 0; i < 512; ++i) {
+                if (g_out[t * 2051 + i * 4] == cpu_sc[t][i].second * 4) ++exact_matches;
+            }
+        }
+        CHECK(exact_matches >= 1020,
+              "SEC 9A: qsa_reduce_merge_topk512 12-tile barrier stress (0 hang, exact=%d/1024)", exact_matches);
+    }
+
+    // 9B. P0 dsa.hip: multi-request decode (C=4 distinct reqs, BF16 V8 path -> exercises union smem WAR fix!)
+    {
+        constexpr int C = 4, SEQ = 2176, BS = 64, NBLKS = SEQ / BS, IDX_STR = 132;
+        std::vector<uint16_t> h_q(C * 4 * 128), h_w(C * IDX_STR, f32_to_bf16_rne(0.0f)), h_k(C * NBLKS * BS * 128);
+        for (auto& v : h_q) v = f32_to_bf16_rne(rng.uniform(-0.6f, 0.6f));
+        for (int r = 0; r < C; ++r) {
+            for (int h = 0; h < 4; ++h) h_w[r * IDX_STR + 128 + h] = f32_to_bf16_rne(rng.uniform(0.2f, 1.0f));
+        }
+        for (auto& v : h_k) v = f32_to_bf16_rne(rng.uniform(-0.6f, 0.6f));
+        std::vector<int32_t> h_bt(C * NBLKS), h_req = {0, 1, 2, 3};
+        std::vector<int64_t> h_pos = {SEQ - 1, SEQ - 1, SEQ - 1, SEQ - 1};
+        for (int r = 0; r < C; ++r) for (int b = 0; b < NBLKS; ++b) h_bt[r * NBLKS + b] = r * NBLKS + b;
+
+        GpuBuf<uint16_t> d_q(h_q.size()), d_w(h_w.size()), d_k(h_k.size());
+        GpuBuf<int32_t>  d_bt(h_bt.size()), d_req(C), d_topk(C * 2048);
+        GpuBuf<int64_t>  d_pos(C);
+        GpuBuf<uint8_t>  d_scr(32ULL * 1024 * 1024);
+        d_q.upload(h_q); d_w.upload(h_w); d_k.upload(h_k);
+        d_bt.upload(h_bt); d_req.upload(h_req); d_pos.upload(h_pos); d_scr.zero();
+
+        sybila_dsa_indexer_select_topk(
+            d_q.ptr, d_w.ptr, IDX_STR, d_pos.ptr, d_req.ptr,
+            d_bt.ptr, NBLKS, d_k.ptr, d_topk.ptr, d_scr.ptr,
+            C, /*idx_fp8=*/0, stream);
+        HIP_CHECK(hipGetLastError());
+        HIP_CHECK(hipStreamSynchronize(stream));
+        auto g_tk = d_topk.download();
+        int min_ov = 2048;
+        for (int r = 0; r < C; ++r) {
+            std::vector<std::pair<float, int32_t>> sc(SEQ);
+            for (int t = 0; t < SEQ; ++t) {
+                float tot = 0.0f;
+                const uint16_t* kr = h_k.data() + (size_t(r * NBLKS * BS) + t) * 128;
+                for (int h = 0; h < 4; ++h) {
+                    float dot = 0.0f;
+                    const uint16_t* qr = h_q.data() + (size_t(r) * 4 + h) * 128;
+                    for (int d = 0; d < 128; ++d) dot += bf16_to_f32(qr[d]) * bf16_to_f32(kr[d]);
+                    tot += bf16_to_f32(h_w[r * IDX_STR + 128 + h]) * std::max(0.0f, dot);
+                }
+                sc[t] = {tot, t};
+            }
+            std::sort(sc.begin(), sc.end(), [](auto& a, auto& b) {
+                return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+            });
+            std::unordered_set<int32_t> ref;
+            for (int i = 0; i < 2048; ++i) ref.insert(sc[i].second);
+            int ov = 0;
+            for (int i = 0; i < 2048; ++i) if (ref.count(g_tk[r * 2048 + i])) ++ov;
+            if (ov < min_ov) min_ov = ov;
+        }
+        CHECK(min_ov >= 2044,
+              "SEC 9B: dsa V8 multi-request BF16 decode WAR barrier fix: min_overlap=%d/2048", min_ov);
+    }
+
+    // 9C. P1 mla.hip: NaN logits TopK-512 general path (no LDS garbage page fault!) + num_splits=5 + pos=-1
+    {
+        constexpr int R = 1, N = 20000, BS = 32, BT_STR = 700;
+        std::vector<float> h_log(N, -5.0f);
+        for (int i = 0; i < 480; ++i) h_log[i] = 10.0f + float(i) * 0.001f;
+        // Inject 64 NaNs — previously mapped ABOVE +Inf & left uninitialized LDS causing bt_row page fault!
+        for (int i = 500; i < 564; ++i) h_log[i] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<int32_t> h_bt(BT_STR);
+        for (int b = 0; b < BT_STR; ++b) h_bt[b] = b;
+
+        GpuBuf<float>   d_log(N); d_log.upload(h_log);
+        GpuBuf<int32_t> d_sl(1), d_t2r(1), d_bt(BT_STR), d_rag(512), d_ind(2), d_len(1);
+        d_sl.upload({N}); d_t2r.upload({0}); d_bt.upload(h_bt);
+        sybila_mla_topk_512_decode_and_pack(
+            d_log.ptr, d_sl.ptr, nullptr, d_t2r.ptr, d_bt.ptr,
+            d_rag.ptr, d_ind.ptr, d_len.ptr, N, BT_STR, BS, R, 1, stream);
+
+        // Also test req_slot = -1 -> must write -1 cleanly without faulting!
+        d_t2r.upload({-1});
+        sybila_mla_topk_512_decode_and_pack(
+            d_log.ptr, d_sl.ptr, nullptr, d_t2r.ptr, d_bt.ptr,
+            d_rag.ptr, d_ind.ptr, d_len.ptr, N, BT_STR, BS, R, 1, stream);
+
+        // Also test num_splits=5 (allocating only 5 splits — previously dispatched 8 splits OOB!) & pos=-1!
+        constexpr int SP5 = 5, M_STR = 32 * 584;
+        GpuBuf<uint16_t> d_q(8 * 512), d_out(8 * 512);
+        GpuBuf<uint8_t>  d_mc(2 * M_STR);
+        GpuBuf<int32_t>  d_mi(32), d_mip(2);
+        GpuBuf<int64_t>  d_pos(1);
+        GpuBuf<float>    d_cs(64), d_pm(8 * SP5), d_pl(8 * SP5), d_pa(8 * SP5 * 512);
+        d_q.zero(); d_mc.zero(); d_cs.zero(); d_pos.upload({-1LL});
+        std::vector<int32_t> h_mi(32); for (int i = 0; i < 32; ++i) h_mi[i] = i;
+        d_mi.upload(h_mi); d_mip.upload({0, 32});
+        sybila_mla_sparse_attn_decode(
+            d_q.ptr, d_mc.ptr, d_mi.ptr, d_mip.ptr, nullptr, nullptr, nullptr,
+            nullptr, d_pos.ptr, d_cs.ptr, d_pm.ptr, d_pl.ptr, d_pa.ptr, nullptr, d_out.ptr,
+            8 * 512, 512, M_STR, 0, 8 * 512, 512, 64, 1, 64, 0, 32, 0, 0.044f, SP5, 0, 0, 1, stream);
+        HIP_CHECK(hipGetLastError());
+        HIP_CHECK(hipStreamSynchronize(stream));
+        auto g_rag = d_rag.download();
+        bool neg_ok = true;
+        for (int i = 0; i < 512; ++i) if (g_rag[i] != -1) neg_ok = false;
+        CHECK(neg_ok, "SEC 9C: mla NaN TopK-512 + req=-1 + num_splits=5 + pos=-1 (0 page fault)");
+    }
+
+    // 9D. P1/P2 gdp.hip & gdn.hip: heads_local=28 (>24!) + committed_slot==nullptr + req_slot==-1 + state_pool_slots==1
+    {
+        constexpr int T = 2, HL = 28, K = HL * 64, H = 128;
+        std::vector<uint16_t> h_co(T * K), h_qz(T * K), h_nw(K), h_op(H * K);
+        for (auto& v : h_co) v = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+        for (auto& v : h_qz) v = f32_to_bf16_rne(rng.uniform(-0.4f, 0.4f));
+        for (auto& v : h_nw) v = f32_to_bf16_rne(rng.uniform(0.5f, 1.5f));
+        for (auto& v : h_op) v = f32_to_bf16_rne(rng.uniform(-0.2f, 0.2f));
+        GpuBuf<uint16_t> d_co(h_co.size()), d_qz(h_qz.size()), d_nw(K), d_op(h_op.size()), d_out(T * H);
+        d_co.upload(h_co); d_qz.upload(h_qz); d_nw.upload(h_nw); d_op.upload(h_op); d_out.zero();
+        sybila_gdp_gated_rmsnorm_oproj_fused(
+            d_co.ptr, d_qz.ptr, K, 0, d_nw.ptr, d_op.ptr, d_out.ptr, T, HL, H, 1e-6f, stream);
+        // Guard checks: nullptr committed_slot with prefill_mode=0 must early-return cleanly!
+        GpuBuf<int32_t> d_bad_req(1); d_bad_req.upload({-1});
+        sybila_gdp_fused_conv_householder(nullptr, 1, nullptr, nullptr, nullptr, d_bad_req.ptr, nullptr,
+                                          1, 1, 3, 1, nullptr, nullptr, nullptr, 0, nullptr, stream);
+        sybila_gdn_fused_conv_delta(nullptr, 1, nullptr, nullptr, nullptr, d_bad_req.ptr, nullptr,
+                                    1, 1, 4, 2, 1, nullptr, nullptr, nullptr, 0, nullptr, stream);
+        HIP_CHECK(hipGetLastError());
+        HIP_CHECK(hipStreamSynchronize(stream));
+        auto g_out = bf16_vec_to_f32(d_out.download());
+        float abs_sum = 0.0f; int nonfin = 0;
+        for (float x : g_out) { if (!std::isfinite(x)) ++nonfin; else abs_sum += std::fabs(x); }
+        CHECK(nonfin == 0 && abs_sum > 1e-2f,
+              "SEC 9D: gdp heads_local=28 (>24) chunked fallback + gdn/gdp NULL/neg guards");
+    }
+
+    // 9E. P3 engram.hip: token_mask==0 with Inf/NaN in gathered must NOT corrupt residual_4h!
+    {
+        constexpr int T = 1, DIM = 5120, SEND_STRIDE = 656;
+        std::vector<uint16_t> h_res(4 * DIM), h_gath(8 * T * SEND_STRIDE, 0x7F80u); // +Inf everywhere in gathered!
+        for (auto& v : h_res) v = f32_to_bf16_rne(rng.uniform(-1.0f, 1.0f));
+        GpuBuf<uint16_t> d_res(h_res.size()), d_gath(h_gath.size());
+        GpuBuf<uint8_t>  d_mask(1);
+        d_res.upload(h_res); d_gath.upload(h_gath); d_mask.upload({0u});
+        sybila_engram_gate_finish(d_res.ptr, d_gath.ptr, d_mask.ptr, T, 1e-6f, stream);
+        HIP_CHECK(hipGetLastError());
+        HIP_CHECK(hipStreamSynchronize(stream));
+        CHECK(d_res.download() == h_res,
+              "SEC 9E: engram token_mask==0 early-return immune to 0*Inf=NaN corruption");
+    }
+}
+
+} // namespace
+
+int main() {
+    int dev_count = 0;
+    HIP_CHECK(hipGetDeviceCount(&dev_count));
+    hipDeviceProp_t prop{};
+    HIP_CHECK(hipGetDeviceProperties(&prop, 0));
+    std::printf("=== sybila_core Arch Kernel GPU Suite ===\n");
+    std::printf("Visible devices: %d | Dev 0: %s (%s)\n", dev_count, prop.name, prop.gcnArchName);
+
+    hipStream_t stream = nullptr;
+    HIP_CHECK(hipStreamCreate(&stream));
+
+    test_gdp(stream);
+    test_dsa(stream);
+    test_gdn(stream);
+    test_qsa(stream);
+    test_ple(stream);
+    test_mla(stream);
+    test_engram(stream);
+    test_pp_stage_split(stream);
+    test_security_hardening_arch(stream);
+
+    HIP_CHECK(hipStreamDestroy(stream));
+
+    std::printf("=== RESULT: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}

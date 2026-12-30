@@ -1,0 +1,28 @@
+{
+  "host": "0.0.0.0",
+  "port": 8000,
+  "api_key_file": "/etc/sybila/api_key",
+  "socket_dir": "/tmp/sybila",
+  "http_workers": 64,
+  "health_interval_ms": 2000,
+  "connect_timeout_ms": 3000,
+  "spawn": true,
+  "workers": [
+    {
+      "name": "qwen4-live",
+      "unix_socket": "/tmp/sybila/qwen4.sock",
+      "preset": "qwen4-live",
+      "served_model_name": "Qwen4-35B-A3B-FP8-Abliterated",
+      "gpus": "0,1",
+      "log_file": "/tmp/sybila_worker_qwen4.log"
+    },
+    {
+      "name": "nemochonk-live",
+      "unix_socket": "/tmp/sybila/nemochonk.sock",
+      "preset": "nemochonk-live",
+      "served_model_name": "NemoChonk-Nano-95B-A7B-Uncensored",
+      "gpus": "2,3,4,5",
+      "log_file": "/tmp/sybila_worker_nemochonk.log"
+    }
+  ]
+}

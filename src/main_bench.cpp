@@ -1,0 +1,546 @@
+#include "sybila/chat_tools.hpp"
+#include "sybila/config.hpp"
+#include "sybila/engine.hpp"
+#include "sybila/presets.hpp"
+#include "sybila/server.hpp"
+#include "sybila/tokenizer.hpp"
+#include "sybila/vision.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <hip/hip_runtime.h>
+
+namespace {
+
+using sybila::server::parse_csv_ints;
+using sybila::server::select_safe_default_devices;
+
+struct CliOpts {
+    std::string preset_name;
+    std::string profile_file;
+    std::string model_dir;
+    std::string opt_dir;
+    int tp_size              = 2;
+    int pp_size              = 1;
+    std::vector<int> devices;
+    int spec_k               = -1; // -1 = model default
+    int batch_size           = 1;
+    int max_tokens           = 128;
+    int max_seq_len          = 8192;
+    int kv_pool_tokens       = 0;
+    int max_batch_cap        = 16;
+    int prefill_chunk_size   = 4096;
+    int prefix_cache_slots   = 64;
+    uint64_t cpu_offload_bytes = 0;
+    int burst_steps          = 16;
+    bool burst_explicit      = false;
+    bool enable_hipgraph     = true;
+    bool enable_dual_stream  = false; // zero-jitter MI250 HIPGraph default
+    bool enable_track_a_cumask = false;
+    int  track_a_main_cus    = 96;
+    bool load_spec           = true;
+    bool load_ple            = true;
+    bool ple_on_host         = true;
+    bool load_engram         = true;
+    bool enable_hsaco        = true;
+    bool kv_quant            = true;
+    bool idx_fp8             = true;
+    bool enable_short_bypass = true;
+    bool use_mxfp8_decode    = true;
+    bool profile_stages      = false;
+    bool verbose             = false;
+    bool stop_on_eos         = true;
+    bool run_sweep           = false;
+    bool chat_wrap           = false;
+    std::string reasoning_effort;
+    std::string prompt_text = "def fibonacci(n: int) -> int:\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n";
+    std::vector<int32_t> prompt_ids;
+    std::string image_path;
+    std::string dump_layers_dir;
+    std::string verify_oracle_dir;
+};
+
+void print_usage(const char* prog) {
+    std::fprintf(stderr,
+        "Usage: %s [--preset <name> | --model <dir>] [options]\n"
+        "  --preset <name>           One-command preset (run --list-presets to inspect)\n"
+        "  --profile-file <path>     Load custom JSON inference profile\n"
+        "  --list-presets            List all built-in + profiles/*.json presets and exit\n"
+        "  --model <dir>             Checkpoint directory (auto-detects NemoChonk/Qwen4/DSV4.1; alias --model-dir)\n"
+        "  --opt-dir <dir>           Optional HSACO/prepack dir (DSV4.1)\n"
+        "  --tp <1|2|4|8>            Tensor-parallel degree (default: 2)\n"
+        "  --pp <1|2|4|8>            Pipeline-parallel stages (default: 1; hybrid PP x TP <= 8)\n"
+        "  --devices <csv>           GPU device IDs (safe default: 6 for TP1, 2..5 for TP2/4; never 0,1,7)\n"
+        "  --spec-k <0..10>          Speculative draft depth (alias: --mtp-k; -1=auto)\n"
+        "  --batch <B>               Batch size (default: 1)\n"
+        "  --max-batch <N>           Engine max batch capacity (default: 16)\n"
+        "  --max-tokens <N>          Max new tokens to generate (default: 128)\n"
+        "  --max-seq-len <N>         Max context length (default: 8192)\n"
+        "  --kv-pool-tokens <N>      Explicit KV pool tokens (default: 0 = auto)\n"
+        "  --prefill-chunk <N>       Chunked prefill chunk size (default: 4096)\n"
+        "  --prefix-cache-slots <N>  Radix prefix cache slots (default: 64, 0 = disable)\n"
+        "  --cpu-offload-gib <G>     Optional /dev/shm ARC offload GiB (default: 0)\n"
+        "  --burst <N>               HIPGraph multi-step burst length (default: 16)\n"
+        "  --hipgraph / --no-hipgraph Enable or disable HIPGraph capture\n"
+        "  --dual-stream             Enable dual-stream overlap (default: off)\n"
+        "  --no-dual-stream          Disable dual-stream overlap\n"
+        "  --track-a-cumask          Enable Track-A-v2 CU-masked decode streams\n"
+        "  --track-a-main-cus <N>    Track-A main decode stream CU count (default: 96)\n"
+        "  --no-spec                 Skip loading MTP/DSpark weights (alias: --no-mtp)\n"
+        "  --kv-bf16 / --kv-quant    Use BF16 or FP8/NVFP4 KV cache\n"
+        "  --idx-bf16                Use BF16 indexer cache instead of FP8\n"
+        "  --no-short-bypass         Disable short-context dense bypass (aliases: --no-dsa-bypass, --no-qsa-bypass)\n"
+        "  --no-mxfp8-decode         Disable MXFP8 decode GEMM & draft-only lm_head\n"
+        "  --no-ple / --no-ple-host  Disable or GPU-place Qwen4 PLE table\n"
+        "  --no-engram / --no-hsaco  Disable DSV4.1 Engram / HSACO fast path\n"
+        "  --no-stop-eos             Ignore EOS stop tokens (alias: --no-eos)\n"
+        "  --profile                 Enable per-stage GPU timing breakdown\n"
+        "  --verbose                 Verbose diagnostics\n"
+        "  --prompt <text>           Text prompt (auto-tokenized)\n"
+        "  --prompt-ids <csv>        Exact comma-separated token IDs\n"
+        "  --chat                    Wrap --prompt in family chat template\n"
+        "  --reasoning-effort <lvl>  Reasoning effort for --chat\n"
+        "  --image <path|data-uri>   Optional multimodal image input\n"
+        "  --dump-layers <dir>       Dump intermediate layer tensors to <dir>\n"
+        "  --verify-oracle <dir>     Verify bit-exact greedy parity against <dir>/full_model_bin/\n"
+        "  --sweep                   Zero-reload benchmark sweep (K x B=1,2,4,8)\n",
+        prog);
+}
+
+bool read_bin_i32(const std::string& path, std::vector<int32_t>& out) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) return false;
+    const std::streamsize sz = ifs.tellg();
+    if (sz <= 0 || (sz % 4) != 0) return false;
+    out.resize(static_cast<size_t>(sz / 4));
+    ifs.seekg(0, std::ios::beg);
+    return static_cast<bool>(ifs.read(reinterpret_cast<char*>(out.data()), sz));
+}
+
+void apply_preset_to_bench_opts(const sybila::PresetConfig& p, CliOpts& o) {
+    if (p.model_dir)             o.model_dir             = *p.model_dir;
+    if (p.opt_dir)               o.opt_dir               = *p.opt_dir;
+    if (p.tp_size)               o.tp_size               = *p.tp_size;
+    if (p.pp_size)               o.pp_size               = *p.pp_size;
+    if (p.devices)               o.devices               = *p.devices;
+    if (p.spec_k)                o.spec_k                = *p.spec_k;
+    if (p.max_batch_size)        o.max_batch_cap         = std::max(1, *p.max_batch_size);
+    if (p.max_seq_len)           o.max_seq_len           = std::max(64, *p.max_seq_len);
+    if (p.kv_pool_tokens)        o.kv_pool_tokens        = std::max(0, *p.kv_pool_tokens);
+    if (p.prefill_chunk_size)    o.prefill_chunk_size    = std::max(64, *p.prefill_chunk_size);
+    if (p.prefix_cache_slots)    o.prefix_cache_slots    = std::max(0, *p.prefix_cache_slots);
+    if (p.cpu_offload_gib)       o.cpu_offload_bytes     = static_cast<uint64_t>(std::max(0.0, *p.cpu_offload_gib) * 1024.0 * 1024.0 * 1024.0);
+    if (p.burst_steps)           o.burst_steps           = std::max(1, *p.burst_steps);
+    if (p.enable_hipgraph)       o.enable_hipgraph       = *p.enable_hipgraph;
+    if (p.enable_dual_stream)    o.enable_dual_stream    = *p.enable_dual_stream;
+    if (p.enable_track_a_cumask) o.enable_track_a_cumask = *p.enable_track_a_cumask;
+    if (p.track_a_main_cus)      o.track_a_main_cus      = *p.track_a_main_cus;
+    if (p.load_spec)             o.load_spec             = *p.load_spec;
+    if (p.load_ple)              o.load_ple              = *p.load_ple;
+    if (p.ple_on_host)           o.ple_on_host           = *p.ple_on_host;
+    if (p.load_engram)           o.load_engram           = *p.load_engram;
+    if (p.enable_hsaco)          o.enable_hsaco          = *p.enable_hsaco;
+    if (p.kv_quant)              o.kv_quant              = *p.kv_quant;
+    if (p.idx_fp8)               o.idx_fp8               = *p.idx_fp8;
+    if (p.enable_short_bypass)   o.enable_short_bypass   = *p.enable_short_bypass;
+    if (p.use_mxfp8_decode)      o.use_mxfp8_decode      = *p.use_mxfp8_decode;
+    if (p.verbose)               o.verbose               = *p.verbose;
+}
+
+bool parse_args(int argc, char** argv, CliOpts& o, int visible_dev_count) {
+    // Pass 1: --help, --list-presets, --preset, --profile-file, --model
+    std::string preset_name, profile_file, cli_model_dir;
+    for (int i = 1; i < argc; ++i) {
+        std::string a(argv[i]);
+        auto peek = [&](const char* flag) -> const char* {
+            if (i + 1 >= argc) { std::fprintf(stderr, "Missing value for %s\n", flag); return nullptr; }
+            return argv[++i];
+        };
+        if (a == "-h" || a == "--help") { print_usage(argv[0]); std::exit(0); }
+        if (a == "--list-presets") {
+            auto dirs = sybila::default_profile_search_dirs(argv[0]);
+            std::printf("%s", sybila::format_presets_table(sybila::list_all_presets(dirs)).c_str());
+            std::exit(0);
+        }
+        if (a == "--preset") { auto* v = peek("--preset"); if (!v) return false; preset_name = v; }
+        else if (a == "--profile-file") { auto* v = peek("--profile-file"); if (!v) return false; profile_file = v; }
+        else if (a == "--model" || a == "--model-dir") { auto* v = peek(a.c_str()); if (!v) return false; cli_model_dir = v; }
+    }
+
+    // Layer 2: Resolve & apply preset / profile-file (strictly before explicit CLI overrides!)
+    const auto dirs = sybila::default_profile_search_dirs(argv[0]);
+    sybila::PresetConfig active_preset;
+    bool has_preset = false;
+    std::string perr;
+    if (!preset_name.empty()) {
+        if (!sybila::resolve_preset(preset_name, active_preset, &perr, dirs)) {
+            std::fprintf(stderr, "[sybila_bench] ERROR: %s\n", perr.c_str());
+            return false;
+        }
+        has_preset = true;
+    }
+    if (!profile_file.empty()) {
+        sybila::PresetConfig fp;
+        if (!sybila::load_preset_file(profile_file, fp, &perr, dirs)) {
+            std::fprintf(stderr, "[sybila_bench] ERROR: %s\n", perr.c_str());
+            return false;
+        }
+        if (has_preset) sybila::merge_preset_overlay(active_preset, fp);
+        else active_preset = std::move(fp);
+        has_preset = true;
+    }
+    if (has_preset) {
+        const std::string probe_model = !cli_model_dir.empty()
+            ? cli_model_dir
+            : (active_preset.model_dir ? *active_preset.model_dir : std::string{});
+        if (active_preset.is_adaptive_mode && !probe_model.empty()) {
+            sybila::ModelManifest tmp_m;
+            if (sybila::ModelManifest::detect_and_load(probe_model, tmp_m, nullptr)) {
+                sybila::adapt_preset_for_family(active_preset, tmp_m.family, visible_dev_count);
+            }
+        }
+        apply_preset_to_bench_opts(active_preset, o);
+        o.preset_name  = !preset_name.empty() ? preset_name : active_preset.name;
+        o.profile_file = profile_file;
+    }
+
+    // Layer 3: Replay ALL explicit CLI flags ON TOP of preset!
+    bool cli_devices_explicit = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string a(argv[i]);
+        auto need = [&](const char* flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %s\n", flag);
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (a == "--preset" || a == "--profile-file") { if (!need(a.c_str())) return false; }
+        else if (a == "--model" || a == "--model-dir") { auto* v = need(a.c_str()); if (!v) return false; o.model_dir = v; }
+        else if (a == "--opt-dir") { auto* v = need("--opt-dir"); if (!v) return false; o.opt_dir = v; }
+        else if (a == "--tp") { auto* v = need("--tp"); if (!v) return false; o.tp_size = std::atoi(v); }
+        else if (a == "--pp") { auto* v = need("--pp"); if (!v) return false; o.pp_size = std::atoi(v); }
+        else if (a == "--devices") { auto* v = need("--devices"); if (!v) return false; o.devices = parse_csv_ints(v); cli_devices_explicit = true; }
+        else if (a == "--spec-k" || a == "--mtp-k") { auto* v = need(a.c_str()); if (!v) return false; o.spec_k = std::atoi(v); }
+        else if (a == "--batch") { auto* v = need("--batch"); if (!v) return false; o.batch_size = std::max(1, std::atoi(v)); }
+        else if (a == "--max-batch" || a == "--max-batch-size") { auto* v = need(a.c_str()); if (!v) return false; o.max_batch_cap = std::max(1, std::atoi(v)); }
+        else if (a == "--max-tokens") { auto* v = need("--max-tokens"); if (!v) return false; o.max_tokens = std::max(1, std::atoi(v)); }
+        else if (a == "--max-seq-len") { auto* v = need("--max-seq-len"); if (!v) return false; o.max_seq_len = std::max(64, std::atoi(v)); }
+        else if (a == "--kv-pool-tokens") { auto* v = need("--kv-pool-tokens"); if (!v) return false; o.kv_pool_tokens = std::max(0, std::atoi(v)); }
+        else if (a == "--prefill-chunk" || a == "--prefill-chunk-size") { auto* v = need(a.c_str()); if (!v) return false; o.prefill_chunk_size = std::max(64, std::atoi(v)); }
+        else if (a == "--prefix-cache-slots") { auto* v = need("--prefix-cache-slots"); if (!v) return false; o.prefix_cache_slots = std::max(0, std::atoi(v)); }
+        else if (a == "--cpu-offload-gib") { auto* v = need("--cpu-offload-gib"); if (!v) return false; double g = std::max(0.0, std::atof(v)); o.cpu_offload_bytes = static_cast<uint64_t>(g * 1024.0 * 1024.0 * 1024.0); }
+        else if (a == "--burst") { auto* v = need("--burst"); if (!v) return false; o.burst_steps = std::max(1, std::atoi(v)); o.burst_explicit = true; }
+        else if (a == "--hipgraph") { o.enable_hipgraph = true; }
+        else if (a == "--no-hipgraph") { o.enable_hipgraph = false; }
+        else if (a == "--dual-stream") { o.enable_dual_stream = true; }
+        else if (a == "--no-dual-stream") { o.enable_dual_stream = false; }
+        else if (a == "--track-a-cumask") { o.enable_track_a_cumask = true; }
+        else if (a == "--track-a-main-cus") { auto* v = need("--track-a-main-cus"); if (!v) return false; o.track_a_main_cus = std::atoi(v); }
+        else if (a == "--no-spec" || a == "--no-mtp") { o.load_spec = false; o.spec_k = 0; }
+        else if (a == "--kv-bf16") { o.kv_quant = false; }
+        else if (a == "--kv-quant" || a == "--kv-nvfp4" || a == "--kv-fp8") { o.kv_quant = true; }
+        else if (a == "--idx-bf16") { o.idx_fp8 = false; }
+        else if (a == "--no-short-bypass" || a == "--no-dsa-bypass" || a == "--no-qsa-bypass") { o.enable_short_bypass = false; }
+        else if (a == "--no-mxfp8-decode") { o.use_mxfp8_decode = false; }
+        else if (a == "--no-ple") { o.load_ple = false; }
+        else if (a == "--no-ple-host") { o.ple_on_host = false; }
+        else if (a == "--ple-host") { o.ple_on_host = true; }
+        else if (a == "--no-engram") { o.load_engram = false; }
+        else if (a == "--no-hsaco") { o.enable_hsaco = false; }
+        else if (a == "--no-stop-eos" || a == "--no-eos") { o.stop_on_eos = false; }
+        else if (a == "--profile") { o.profile_stages = true; }
+        else if (a == "--verbose") { o.verbose = true; }
+        else if (a == "--chat") { o.chat_wrap = true; }
+        else if (a == "--reasoning-effort") { auto* v = need("--reasoning-effort"); if (!v) return false; o.reasoning_effort = v; }
+        else if (a == "--prompt") { auto* v = need("--prompt"); if (!v) return false; o.prompt_text = v; }
+        else if (a == "--prompt-ids") {
+            auto* v = need("--prompt-ids"); if (!v) return false;
+            auto ints = parse_csv_ints(v);
+            o.prompt_ids.assign(ints.begin(), ints.end());
+        }
+        else if (a == "--image") { auto* v = need("--image"); if (!v) return false; o.image_path = v; }
+        else if (a == "--dump-layers") { auto* v = need("--dump-layers"); if (!v) return false; o.dump_layers_dir = v; }
+        else if (a == "--verify-oracle") { auto* v = need("--verify-oracle"); if (!v) return false; o.verify_oracle_dir = v; }
+        else if (a == "--sweep" || a == "--sweep-all") { o.run_sweep = true; }
+        else {
+            std::fprintf(stderr, "Unknown option: %s\n", a.c_str());
+            return false;
+        }
+    }
+    if (o.model_dir.empty()) {
+        std::fprintf(stderr, "ERROR: --model <dir> (or a rack --preset <name>) is required\n");
+        return false;
+    }
+    if (o.tp_size != 1 && o.tp_size != 2 && o.tp_size != 4 && o.tp_size != 8) {
+        std::fprintf(stderr, "ERROR: Invalid --tp (must be 1, 2, 4, or 8)\n");
+        return false;
+    }
+    if (o.pp_size != 1 && o.pp_size != 2 && o.pp_size != 4 && o.pp_size != 8) {
+        std::fprintf(stderr, "ERROR: Invalid --pp (must be 1, 2, 4, or 8)\n");
+        return false;
+    }
+    const int total_ranks = o.pp_size * o.tp_size;
+    if (total_ranks > sybila::kMaxTp) {
+        std::fprintf(stderr, "ERROR: pp_size * tp_size exceeds max 8 GPUs\n");
+        return false;
+    }
+    if (!cli_devices_explicit && !o.devices.empty() && visible_dev_count > 0 && visible_dev_count >= total_ranks) {
+        bool out_of_range = false;
+        for (int d : o.devices) {
+            if (d < 0 || d >= visible_dev_count) { out_of_range = true; break; }
+        }
+        if (out_of_range) {
+            o.devices.resize(static_cast<size_t>(total_ranks));
+            for (int r = 0; r < total_ranks; ++r) o.devices[static_cast<size_t>(r)] = r;
+        }
+    }
+    if ((!o.enable_hipgraph || o.profile_stages) && !o.burst_explicit) o.burst_steps = 1;
+    if (!o.load_spec) o.spec_k = 0;
+    return true;
+}
+
+void print_result(const char* label, const sybila::GenerateResult& res,
+                  const sybila::ITokenizer* tok, bool show_text, bool show_profile) {
+    std::printf("[%s] B=%zu ttft=%.2fms decode=%.2fms step=%.2fms "
+                "agg=%.1f tok/s user=%.1f tok/s accept=%.2f steps=%d toks=%d pc_hit=%d arc_hit=%d\n",
+                label, res.output_tokens.size(), res.ttft_ms, res.decode_ms, res.step_ms,
+                res.decode_tok_s, res.per_user_tok_s, res.mean_accept,
+                res.total_steps, res.total_tokens, res.prefix_cache_hit_tokens, res.cpu_arc_hit_tokens);
+    if (show_profile) {
+        if (res.profile.steps > 0) {
+            const double s = static_cast<double>(res.profile.steps);
+            std::printf("  [profile/step] total=%.2fms embed=%.2f rec=%.2f attn=%.2f "
+                        "dense=%.2f moe=%.2f comm_res=%.2f lm=%.2f spec=%.2f (n=%d)\n",
+                        res.profile.total_ms / s, res.profile.embed_ms / s,
+                        res.profile.recurrent_ms / s, res.profile.attn_ms / s,
+                        res.profile.dense_ffn_ms / s, res.profile.moe_ms / s,
+                        res.profile.comm_res_ms / s, res.profile.lm_head_ms / s,
+                        res.profile.spec_ms / s, res.profile.steps);
+        } else {
+            std::printf("  [profile/step] step=%.2fms ttft=%.2fms decode=%.2fms steps=%d "
+                        "(per-stage arch timers: 0 samples recorded)\n",
+                        res.step_ms, res.ttft_ms, res.decode_ms, res.total_steps);
+        }
+    }
+    if (show_text && !res.output_tokens.empty()) {
+        const auto& t0 = res.output_tokens[0];
+        std::printf("  tokens[0] (%zu):", t0.size());
+        for (size_t i = 0; i < std::min<size_t>(t0.size(), 16); ++i) {
+            std::printf(" %d", t0[i]);
+        }
+        std::printf("\n");
+        if (tok && tok->is_loaded()) {
+            const std::string txt = tok->decode(t0, false);
+            std::printf("  text[0]: %s\n", txt.c_str());
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    int dev_cnt = 0;
+    (void)hipGetDeviceCount(&dev_cnt);
+
+    CliOpts opt;
+    if (!parse_args(argc, argv, opt, dev_cnt)) return 1;
+
+    sybila::ModelManifest manifest;
+    std::string err;
+    if (!sybila::ModelManifest::detect_and_load(opt.model_dir, manifest, &err)) {
+        std::fprintf(stderr, "[sybila_bench] ERROR: ModelManifest failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "[sybila_bench] preset=%s family=%s tokenizer=%s vocab=%d hidden=%d layers=%d PP=%d TP=%d\n",
+                 opt.preset_name.empty() ? "custom" : opt.preset_name.c_str(),
+                 sybila::model_family_name(manifest.family),
+                 sybila::tokenizer_kind_name(manifest.tokenizer_kind),
+                 manifest.vocab_size, manifest.hidden_size, manifest.num_layers,
+                 opt.pp_size, opt.tp_size);
+
+    auto tok = sybila::ITokenizer::load_from_dir(opt.model_dir, &err);
+    if (!tok || !tok->is_loaded()) {
+        std::fprintf(stderr, "[sybila_bench] WARNING: Tokenizer load failed (%s)\n", err.c_str());
+    }
+
+    sybila::EngineConfig cfg;
+    cfg.model_dir = opt.model_dir;
+    cfg.opt_dir   = opt.opt_dir;
+    cfg.tp_size   = opt.tp_size;
+    cfg.pp_size   = opt.pp_size;
+    const int total_ranks = cfg.total_ranks();
+    if (!select_safe_default_devices(total_ranks, dev_cnt, opt.devices, cfg.device_ids, &err)) {
+        std::fprintf(stderr, "[sybila_bench] ERROR: %s\n", err.c_str());
+        return 1;
+    }
+    cfg.max_batch_size        = std::max(opt.max_batch_cap, opt.batch_size);
+    cfg.max_seq_len           = opt.max_seq_len;
+    cfg.kv_pool_tokens        = opt.kv_pool_tokens;
+    cfg.prefill_chunk_size    = opt.prefill_chunk_size;
+    cfg.max_batched_tokens    = std::max(opt.prefill_chunk_size, cfg.max_batch_size * (sybila::kMaxSpecK + 1));
+    cfg.prefix_cache_slots    = opt.prefix_cache_slots;
+    cfg.cpu_offload_bytes     = opt.cpu_offload_bytes;
+    cfg.spec_k                = opt.spec_k;
+    cfg.load_spec             = opt.load_spec;
+    cfg.load_ple              = opt.load_ple;
+    cfg.ple_on_host           = opt.ple_on_host;
+    cfg.load_engram           = opt.load_engram;
+    cfg.load_vision           = false;
+    cfg.kv_quant              = opt.kv_quant;
+    cfg.idx_fp8               = opt.idx_fp8;
+    cfg.use_mxfp8_decode      = opt.use_mxfp8_decode;
+    cfg.enable_short_bypass   = opt.enable_short_bypass;
+    cfg.enable_hipgraph       = opt.enable_hipgraph && !opt.profile_stages;
+    cfg.enable_dual_stream    = opt.enable_dual_stream;
+    cfg.enable_track_a_cumask = opt.enable_track_a_cumask;
+    cfg.track_a_main_cus      = opt.track_a_main_cus;
+    cfg.enable_hsaco          = opt.enable_hsaco;
+    cfg.profile_stages        = opt.profile_stages;
+    cfg.burst_steps           = opt.burst_steps;
+
+    sybila::VisionFrontend vision;
+    if (!opt.image_path.empty()) {
+        if (!vision.init(manifest, cfg.device_ids[0], 0)) {
+            std::fprintf(stderr, "[sybila_bench] ERROR: VisionFrontend::init failed\n");
+            return 1;
+        }
+    }
+
+    sybila::SybilaEngine engine;
+    if (!engine.init(cfg)) {
+        std::fprintf(stderr, "[sybila_bench] ERROR: SybilaEngine::init failed!\n");
+        vision.shutdown();
+        return 1;
+    }
+
+    if (!opt.dump_layers_dir.empty()) {
+        engine.gpu_ctx().dump_cfg.enabled  = true;
+        engine.gpu_ctx().dump_cfg.dump_dir = opt.dump_layers_dir;
+        engine.gpu_ctx().dump_cfg.step_idx = 0;
+    }
+
+    if (!opt.verify_oracle_dir.empty()) {
+        std::vector<int32_t> o_prompt, o_gen;
+        const std::string fdir = opt.verify_oracle_dir + "/full_model_bin";
+        if (!read_bin_i32(fdir + "/prompt_ids.bin", o_prompt) ||
+            !read_bin_i32(fdir + "/gen_tokens.bin", o_gen)) {
+            std::fprintf(stderr, "[sybila_bench] ERROR: Failed reading oracle bins from %s\n", fdir.c_str());
+            engine.shutdown();
+            vision.shutdown();
+            return 1;
+        }
+        engine.clear_prefix_cache();
+        auto res = engine.generate_one(o_prompt, static_cast<int>(o_gen.size()), /*stop_on_eos=*/false);
+        print_result("oracle_verify", res, tok.get(), true, opt.profile_stages);
+        int matches = 0;
+        const auto& got = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
+        for (size_t i = 0; i < o_gen.size() && i < got.size(); ++i) {
+            if (got[i] == o_gen[i]) ++matches;
+            else std::printf("  [MISMATCH] step %zu: got=%d expected=%d\n", i, got[i], o_gen[i]);
+        }
+        std::printf("=== ORACLE PARITY: %d / %zu EXACT TOKENS ===\n", matches, o_gen.size());
+        engine.shutdown();
+        vision.shutdown();
+        return (matches == static_cast<int>(o_gen.size())) ? 0 : 2;
+    }
+
+    std::vector<int32_t> prompt = opt.prompt_ids;
+    sybila::MultimodalInput mm;
+    if (prompt.empty()) {
+        if (tok && tok->is_loaded() && (opt.chat_wrap || !opt.image_path.empty())) {
+            auto codec = sybila::proto::IChatToolCodec::create(manifest.family);
+            std::string msgs_json;
+            if (!opt.image_path.empty()) {
+                msgs_json = "[{\"role\":\"user\",\"content\":["
+                            "{\"type\":\"image_url\",\"image_url\":{\"url\":" +
+                            sybila::proto::json_quote(opt.image_path) + "}},"
+                            "{\"type\":\"text\",\"text\":" +
+                            sybila::proto::json_quote(opt.prompt_text) + "}]}]";
+            } else {
+                msgs_json = "[{\"role\":\"user\",\"content\":" +
+                            sybila::proto::json_quote(opt.prompt_text) + "}]";
+            }
+            sybila::json::JsonValue msgs;
+            if (!sybila::json::parse(msgs_json.data(), msgs_json.size(), msgs, &err)) {
+                std::fprintf(stderr, "[sybila_bench] ERROR: chat JSON build failed: %s\n", err.c_str());
+                engine.shutdown();
+                vision.shutdown();
+                return 1;
+            }
+
+            sybila::proto::ChatRenderOptions ropts;
+            ropts.reasoning_effort = opt.reasoning_effort;
+            auto rendered = codec->render_conversation(msgs, *tok, ropts);
+            if (!rendered.ok) {
+                std::fprintf(stderr, "[sybila_bench] ERROR: chat render failed: %s\n", rendered.error.c_str());
+                engine.shutdown();
+                vision.shutdown();
+                return 1;
+            }
+            if (!rendered.image_urls.empty()) {
+                if (!vision.prepare_multimodal_prompt(
+                        rendered.unexpanded_tokens, rendered.image_urls,
+                        prompt, mm, &err, /*allow_local_files=*/true)) {
+                    std::fprintf(stderr, "[sybila_bench] ERROR: multimodal prep failed: %s\n", err.c_str());
+                    engine.shutdown();
+                    vision.shutdown();
+                    return 1;
+                }
+            } else {
+                prompt = std::move(rendered.unexpanded_tokens);
+            }
+        } else if (tok && tok->is_loaded()) {
+            const bool add_bos = (manifest.family != sybila::ModelFamily::kQwen4);
+            prompt = tok->encode(opt.prompt_text, add_bos, /*add_eos=*/false);
+        } else {
+            prompt = {1, 2884, 17973, 83009, 4444, 1058, 2105, 1041, 5130, 2105};
+        }
+    }
+
+    if (opt.run_sweep) {
+        const int def_k = (manifest.family == sybila::ModelFamily::kDsv41) ? 4 :
+                          (manifest.family == sybila::ModelFamily::kQwen4) ? 2 : 3;
+        std::vector<int> ks = opt.load_spec ? std::vector<int>{0, def_k} : std::vector<int>{0};
+        std::vector<int> bs = {1, 2, 4, 8};
+        for (int k : ks) {
+            engine.set_spec_k(k);
+            for (int b : bs) {
+                if (b > cfg.max_batch_size) continue;
+                std::vector<std::vector<int32_t>> batch(static_cast<size_t>(b), prompt);
+                engine.clear_prefix_cache();
+                (void)engine.generate_batch(batch, std::min(opt.max_tokens, 32), opt.stop_on_eos);
+                engine.clear_prefix_cache();
+                auto res = engine.generate_batch(batch, opt.max_tokens, opt.stop_on_eos);
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "sweep_K%d_B%d", k, b);
+                print_result(lbl, res, tok.get(), (b == 1), opt.profile_stages);
+            }
+        }
+        engine.shutdown();
+        vision.shutdown();
+        return 0;
+    }
+
+    if (!mm.empty()) {
+        auto res = engine.generate_one(prompt, opt.max_tokens, opt.stop_on_eos, nullptr, &mm);
+        print_result("run_mm", res, tok.get(), true, opt.profile_stages);
+    } else {
+        std::vector<std::vector<int32_t>> batch(static_cast<size_t>(opt.batch_size), prompt);
+        auto res = engine.generate_batch(batch, opt.max_tokens, opt.stop_on_eos);
+        print_result("run", res, tok.get(), true, opt.profile_stages);
+    }
+
+    engine.shutdown();
+    vision.shutdown();
+    return 0;
+}

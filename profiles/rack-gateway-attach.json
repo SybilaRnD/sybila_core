@@ -1,0 +1,24 @@
+{
+  "host": "0.0.0.0",
+  "port": 8080,
+  "api_key_file": "/etc/sybila/api_key",
+  "http_workers": 64,
+  "health_interval_ms": 2000,
+  "connect_timeout_ms": 3000,
+  "spawn": false,
+  "workers": [
+    {
+      "name": "qwen4-live",
+      "host": "127.0.0.1",
+      "port": 8000,
+      "api_key_file": "/etc/sybila/api_key",
+      "models": ["Qwen4-35B-A3B-FP8-Abliterated"]
+    },
+    {
+      "name": "nemochonk-live",
+      "host": "127.0.0.1",
+      "port": 8001,
+      "models": ["NemoChonk-Nano-95B-A7B-Uncensored"]
+    }
+  ]
+}
