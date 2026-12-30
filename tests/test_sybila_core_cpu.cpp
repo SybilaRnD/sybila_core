@@ -4,6 +4,7 @@
 #include "sybila/runtime.hpp"
 #include "sybila/types.hpp"
 #include "runtime/mini_json.hpp"
+#include "kernels/api/arch_detect.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -492,6 +493,26 @@ void test_kv_and_offload_security_hardening() {
     arc.shutdown();
 }
 
+void test_multirack_arch_detection_and_backend_parsing() {
+    using namespace sybila::kernels;
+    CHECK(arch_from_gcn_name("gfx90a") == ArchId::kGfx90a, "gcn gfx90a -> kGfx90a");
+    CHECK(arch_from_gcn_name("gfx90a:sramecc+:xnack-") == ArchId::kGfx90a, "gcn gfx90a with features -> kGfx90a");
+    CHECK(arch_from_gcn_name("gfx942:sramecc+:xnack-") == ArchId::kGfx942, "gcn gfx942 -> kGfx942");
+    CHECK(arch_from_gcn_name("gfx950") == ArchId::kGfx950, "gcn gfx950 -> kGfx950");
+    CHECK(arch_from_gcn_name("gfx1100") == ArchId::kRdna, "gcn gfx1100 -> kRdna");
+    CHECK(arch_from_gcn_name("gfx1201") == ArchId::kRdna, "gcn gfx1201 -> kRdna");
+    CHECK(arch_from_gcn_name("gfx999_future") == ArchId::kGeneric, "unknown gcn -> kGeneric");
+
+    BackendMode bm = BackendMode::kAuto;
+    CHECK(parse_backend_mode("auto", bm) && bm == BackendMode::kAuto, "parse auto");
+    CHECK(parse_backend_mode("generic", bm) && bm == BackendMode::kGeneric, "parse generic");
+    CHECK(parse_backend_mode("MI250X", bm) && bm == BackendMode::kGfx90a, "parse mi250x alias");
+    CHECK(parse_backend_mode("mi300x", bm) && bm == BackendMode::kGfx942, "parse mi300x alias");
+    CHECK(parse_backend_mode("mi350x", bm) && bm == BackendMode::kGfx950, "parse mi350x alias");
+    CHECK(parse_backend_mode("rdna3", bm) && bm == BackendMode::kRdna, "parse rdna3 alias");
+    CHECK(!parse_backend_mode("cuda_sm90", bm), "reject unknown backend");
+}
+
 } // namespace
 
 int main() {
@@ -503,6 +524,7 @@ int main() {
     test_sparse_horizon_and_tight_kv_helpers();
     test_hybrid_pp_tp_partitioning_and_kv_scaling();
     test_kv_and_offload_security_hardening();
+    test_multirack_arch_detection_and_backend_parsing();
 
     std::printf("test_sybila_core_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

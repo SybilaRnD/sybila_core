@@ -1252,6 +1252,53 @@ void test_security_hardening(std::mt19937& rng) {
     std::printf("[7] security_hardening (common): checked\n");
 }
 
+void test_multirack_backend_dispatch(std::mt19937& rng) {
+    const std::string saved_backend = sybila_kernel_active_backend();
+    const std::string detected      = sybila_kernel_detected_arch();
+    CHECK(!saved_backend.empty() && !detected.empty(), "backend introspection non-empty");
+    CHECK(sybila_kernel_set_backend("invalid_backend_xyz") != 0, "reject invalid kernel backend");
+
+    // Live in-process A/B: switch generic <-> detected arch and verify RMSNorm + GEMM match!
+    constexpr int T = 4, H = 256, N = 128;
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<uint16_t> hX(T * H), hW(H), hB(N * H);
+    for (auto& v : hX) v = f32_to_bf16(dist(rng));
+    for (auto& v : hW) v = f32_to_bf16(0.5f + 0.5f * dist(rng));
+    for (auto& v : hB) v = f32_to_bf16(0.25f * dist(rng));
+
+    DevBuf<uint16_t> dX, dW, dB, dOutGen, dOutArch;
+    DevBuf<float> dGemmGen, dGemmArch;
+    dX.upload(hX); dW.upload(hW); dB.upload(hB);
+    dOutGen.alloc(T * H); dOutArch.alloc(T * H);
+    dGemmGen.alloc(T * N); dGemmArch.alloc(T * N);
+
+    CHECK(sybila_kernel_set_backend("generic") == 0, "switch backend -> generic");
+    CHECK(std::string(sybila_kernel_active_backend()) == "generic", "active_backend == generic");
+    sybila_rmsnorm_bf16(dX.ptr, dW.ptr, dOutGen.ptr, T, H, 1e-5f, nullptr);
+    sybila_gemm_bf16_small_m(dX.ptr, dB.ptr, dGemmGen.ptr, T, N, H, 1, 0, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    CHECK(sybila_kernel_set_backend("auto") == 0, "switch backend -> auto");
+    sybila_rmsnorm_bf16(dX.ptr, dW.ptr, dOutArch.ptr, T, H, 1e-5f, nullptr);
+    sybila_gemm_bf16_small_m(dX.ptr, dB.ptr, dGemmArch.ptr, T, N, H, 1, 0, nullptr);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    auto gRms = dOutGen.download(), aRms = dOutArch.download();
+    auto gGemm = dGemmGen.download(), aGemm = dGemmArch.download();
+    float max_rms_diff = 0.0f, max_gemm_diff = 0.0f;
+    for (size_t i = 0; i < gRms.size(); ++i)
+        max_rms_diff = std::max(max_rms_diff, std::fabs(bf16_to_f32(gRms[i]) - bf16_to_f32(aRms[i])));
+    for (size_t i = 0; i < gGemm.size(); ++i)
+        max_gemm_diff = std::max(max_gemm_diff, std::fabs(gGemm[i] - aGemm[i]));
+    CHECK(max_rms_diff <= 1e-2f, "live A/B generic vs auto RMSNorm match");
+    CHECK(max_gemm_diff <= 1e-3f, "live A/B generic vs auto BF16 GEMM match");
+
+    // Restore original backend so SYBILA_KERNEL_BACKEND env governs the rest of the run
+    CHECK(sybila_kernel_set_backend(saved_backend.c_str()) == 0, "restore saved kernel backend");
+    std::printf("[8] multirack_backend_dispatch (active=%s, arch=%s, rms_diff=%.6f, gemm_diff=%.6f): checked\n",
+                sybila_kernel_active_backend(), detected.c_str(), max_rms_diff, max_gemm_diff);
+}
+
 } // namespace
 
 int main() {
@@ -1259,7 +1306,8 @@ int main() {
 
     hipDeviceProp_t prop{};
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
-    std::printf("Running test_common_kernels_gpu on %s (%s)\n", prop.name, prop.gcnArchName);
+    std::printf("Running test_common_kernels_gpu on %s (%s) [backend=%s, detected=%s]\n",
+                prop.name, prop.gcnArchName, sybila_kernel_active_backend(), sybila_kernel_detected_arch());
 
     std::mt19937 rng(20261230);
     test_gemm_bf16(rng);
@@ -1269,6 +1317,7 @@ int main() {
     test_sampling_mtp(rng);
     test_xgmi_p2p(rng);
     test_security_hardening(rng);
+    test_multirack_backend_dispatch(rng);
 
     std::printf("\n=== test_common_kernels_gpu SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

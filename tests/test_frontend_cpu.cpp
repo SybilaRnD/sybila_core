@@ -1123,6 +1123,17 @@ int main() {
             server::ServerOpts opts;
             bool lp = false, hp = false;
             CHECK(!server::parse_server_args(static_cast<int>(argv.size()), argv.data(), opts, lp, hp, &perr, 8, {}, false));
+
+            // 10e-2: kernel_backend preset + CLI override precedence
+            PresetConfig pk;
+            CHECK(parse_preset_json(R"({"kernel_backend":"gfx90a","model_dir":"/tmp/m"})", pk, &perr));
+            CHECK(pk.kernel_backend.has_value() && *pk.kernel_backend == "gfx90a");
+            std::vector<std::string> kb_args = {"sybila_server", "--preset", "qwen4-live", "--kernel-backend", "generic"};
+            std::vector<char*> kb_argv;
+            for (auto& a : kb_args) kb_argv.push_back(a.data());
+            server::ServerOpts kb_opts;
+            CHECK(server::parse_server_args(static_cast<int>(kb_argv.size()), kb_argv.data(), kb_opts, lp, hp, &perr, 8, {}, false));
+            CHECK(kb_opts.kernel_backend == "generic");
         }
 
         // 10f. Mistral rejects Think chunk in user message; DSV4.1 blocks special-token injection in user message
