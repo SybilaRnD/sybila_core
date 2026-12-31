@@ -851,6 +851,9 @@ mxfp8_nt1_576x5120_w4_g5_m16_fswiglu_v21_kp:
     v_add_f32_e32 v16, v16, v19
     v_add_f32_e32 v8, v8, v12
     v_add_f32_e32 v16, v16, v20
+    v_min_f32_e32 v8, 0x41200000, v8
+    v_min_f32_e32 v16, 0x41200000, v16
+    v_max_f32_e32 v16, 0xc1200000, v16
     v_mul_f32_e32 v20, s47, v8
     v_exp_f32_e32 v20, v20
     v_add_f32_e32 v20, 1.0, v20
@@ -893,6 +896,9 @@ mxfp8_nt1_576x5120_w4_g5_m16_fswiglu_v21_kp:
     v_add_f32_e32 v16, v16, v19
     v_add_f32_e32 v8, v8, v12
     v_add_f32_e32 v16, v16, v20
+    v_min_f32_e32 v8, 0x41200000, v8
+    v_min_f32_e32 v16, 0x41200000, v16
+    v_max_f32_e32 v16, 0xc1200000, v16
     v_mul_f32_e32 v20, s47, v8
     v_exp_f32_e32 v20, v20
     v_add_f32_e32 v20, 1.0, v20
@@ -935,6 +941,9 @@ mxfp8_nt1_576x5120_w4_g5_m16_fswiglu_v21_kp:
     v_add_f32_e32 v16, v16, v19
     v_add_f32_e32 v8, v8, v12
     v_add_f32_e32 v16, v16, v20
+    v_min_f32_e32 v8, 0x41200000, v8
+    v_min_f32_e32 v16, 0x41200000, v16
+    v_max_f32_e32 v16, 0xc1200000, v16
     v_mul_f32_e32 v20, s47, v8
     v_exp_f32_e32 v20, v20
     v_add_f32_e32 v20, 1.0, v20
@@ -977,6 +986,9 @@ mxfp8_nt1_576x5120_w4_g5_m16_fswiglu_v21_kp:
     v_add_f32_e32 v16, v16, v19
     v_add_f32_e32 v8, v8, v12
     v_add_f32_e32 v16, v16, v20
+    v_min_f32_e32 v8, 0x41200000, v8
+    v_min_f32_e32 v16, 0x41200000, v16
+    v_max_f32_e32 v16, 0xc1200000, v16
     v_mul_f32_e32 v20, s47, v8
     v_exp_f32_e32 v20, v20
     v_add_f32_e32 v20, 1.0, v20

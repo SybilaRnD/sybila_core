@@ -874,6 +874,68 @@ void test_qsa(hipStream_t stream) {
     CHECK(valid17 >= 2048, "QSA paged_select_decode valid indices: %d/2051", valid17);
     CHECK(diff_delta > 0, "QSA Audit Q6 rope_delta_dev plumbed into indexer Q-RoPE: diff=%d", diff_delta);
 
+    // Per-token rope_delta_dev[tok] verification (2-token batch with distinct deltas {17, 0}):
+    // Token 0 MUST match single-token delta=17 bit-for-bit, Token 1 MUST match single-token delta=0 bit-for-bit!
+    {
+        GpuBuf<int64_t>  d_pos2(2), d_delta2(2), d_slots2(2);
+        GpuBuf<int32_t>  d_treq2(2);
+        GpuBuf<uint16_t> d_qkv2(2 * QKV_ROWS), d_qsa_qk2(2 * 640);
+        GpuBuf<uint16_t> d_q_bat(2 * QH * 256), d_g_bat(2 * QH * 256);
+        GpuBuf<uint16_t> d_q_ref17(QH * 256), d_q_ref0(QH * 256), d_g_tmp(QH * 256);
+        GpuBuf<int32_t>  d_topk_bat(2 * 2051);
+        const int64_t qpos = h_pos[static_cast<size_t>(qtok)];
+        d_pos2.upload({qpos, qpos});
+        d_delta2.upload({17LL, 0LL});
+        d_slots2.upload({-1LL, -1LL}); // skip KV write; verify Q-RoPE directly!
+        d_treq2.upload({0, 0});
+        std::vector<uint16_t> h_qkv2(2 * QKV_ROWS);
+        std::memcpy(h_qkv2.data(), h_qkv.data() + static_cast<size_t>(qtok) * QKV_ROWS, QKV_ROWS * 2);
+        std::memcpy(h_qkv2.data() + QKV_ROWS, h_qkv.data() + static_cast<size_t>(qtok) * QKV_ROWS, QKV_ROWS * 2);
+        d_qkv2.upload(h_qkv2);
+        std::vector<uint16_t> h_qk2(2 * 640);
+        std::memcpy(h_qk2.data(), h_qsa_qk.data() + static_cast<size_t>(qtok) * 640, 640 * 2);
+        std::memcpy(h_qk2.data() + 640, h_qsa_qk.data() + static_cast<size_t>(qtok) * 640, 640 * 2);
+        d_qsa_qk2.upload(h_qk2);
+
+        sybila_qsa_qkv_norm_rope_kv_insert(
+            d_qkv2.ptr, QKV_ROWS, d_qn.ptr, d_kn.ptr, d_cos_sin.ptr,
+            d_pos2.ptr, nullptr, d_delta2.ptr, d_slots2.ptr,
+            d_k_bf16.ptr, d_v_bf16.ptr, d_q_bat.ptr, d_g_bat.ptr,
+            2, QH, KVH, 0, stream);
+        sybila_qsa_qkv_norm_rope_kv_insert(
+            d_qkv2.ptr, QKV_ROWS, d_qn.ptr, d_kn.ptr, d_cos_sin.ptr,
+            d_pos2.ptr, nullptr, d_delta.ptr, d_slots2.ptr,
+            d_k_bf16.ptr, d_v_bf16.ptr, d_q_ref17.ptr, d_g_tmp.ptr,
+            1, QH, KVH, 0, stream);
+        sybila_qsa_qkv_norm_rope_kv_insert(
+            d_qkv2.ptr, QKV_ROWS, d_qn.ptr, d_kn.ptr, d_cos_sin.ptr,
+            d_pos2.ptr, nullptr, nullptr, d_slots2.ptr,
+            d_k_bf16.ptr, d_v_bf16.ptr, d_q_ref0.ptr, d_g_tmp.ptr,
+            1, QH, KVH, 0, stream);
+        sybila_qsa_paged_select_decode(
+            d_qsa_qk2.ptr, d_idx_qn.ptr, d_cos_sin.ptr,
+            d_pos2.ptr, nullptr, d_delta2.ptr,
+            d_treq2.ptr, d_bt.ptr, NUM_BLKS,
+            d_k_comp.ptr, d_topk_bat.ptr, d_qsa_scratch.ptr, 2, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        const auto qb   = d_q_bat.download();
+        const auto qr17 = d_q_ref17.download();
+        const auto qr0  = d_q_ref0.download();
+        const auto tkb  = d_topk_bat.download();
+        int m_q0 = 0, m_q1 = 0, m_t0 = 0, m_t1 = 0;
+        for (size_t i = 0; i < static_cast<size_t>(QH * 256); ++i) {
+            if (qb[i] != qr17[i]) ++m_q0;
+            if (qb[static_cast<size_t>(QH * 256) + i] != qr0[i]) ++m_q1;
+        }
+        for (int i = 0; i < 2051; ++i) {
+            if (tkb[static_cast<size_t>(i)] != topk17[static_cast<size_t>(i)]) ++m_t0;
+            if (tkb[static_cast<size_t>(2051 + i)] != topk0[static_cast<size_t>(i)]) ++m_t1;
+        }
+        CHECK(m_q0 == 0 && m_q1 == 0 && m_t0 == 0 && m_t1 == 0,
+              "QSA per-token rope_delta_dev[tok] ({17,0}): q0=%d q1=%d topk0=%d topk1=%d", m_q0, m_q1, m_t0, m_t1);
+    }
+
     // Check QSA GQA decode (splits=1 & splits=4) vs prefill for BOTH BF16 and NVFP4!
     constexpr int SPLITS = 4;
     GpuBuf<float>    d_sm(SPLITS * QH), d_sl(SPLITS * QH), d_so(SPLITS * QH * 256);
@@ -2503,6 +2565,166 @@ void test_dsv41_gfx90a_hsaco_ops(hipStream_t stream) {
                     if (h_mid[(size_t(g) * TG + t) * DG + d] != h_src[(size_t(t) * GG + g) * DG + d]) ++mid_err;
         CHECK(mid_err == 0 && h_out == h_src,
               "10H: sybila_transpose_groups_bf16 [T,G,D]<->[G,T,D] bit-exact (mid_err=%d)", mid_err);
+    }
+
+    // 10I. sybila_overlay_visual_embeds_bf16 (vec8 H=5120 + scalar H=13, mixed text -1 & image >=0)
+    {
+        for (int H : {5120, 13}) {
+            constexpr int T = 5, NVIS = 3;
+            std::vector<uint16_t> h_hid(size_t(T) * H), h_vis(size_t(NVIS) * H);
+            for (size_t i = 0; i < h_hid.size(); ++i) h_hid[i] = static_cast<uint16_t>(0x3F80u + (i & 31u));
+            for (size_t i = 0; i < h_vis.size(); ++i) h_vis[i] = static_cast<uint16_t>(0x4100u + (i & 63u));
+            const std::vector<int32_t> h_vmap = {-1, 2, -1, 0, 1};
+            std::vector<uint16_t> h_ref = h_hid;
+            for (int t = 0; t < T; ++t) {
+                if (h_vmap[t] >= 0) {
+                    std::memcpy(h_ref.data() + size_t(t) * H,
+                                h_vis.data() + size_t(h_vmap[t]) * H,
+                                size_t(H) * sizeof(uint16_t));
+                }
+            }
+            GpuBuf<uint16_t> d_hid(h_hid.size()), d_vis(h_vis.size());
+            GpuBuf<int32_t>  d_vmap(T);
+            d_hid.upload(h_hid); d_vis.upload(h_vis); d_vmap.upload(h_vmap);
+            sybila_overlay_visual_embeds_bf16(d_vis.ptr, d_vmap.ptr, d_hid.ptr, T, H, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            const auto g_hid = d_hid.download();
+            CHECK(g_hid == h_ref, "10I: sybila_overlay_visual_embeds_bf16 H=%d bit-exact", H);
+        }
+    }
+
+    // 10J. sybila_dsv41_router_topk_vl (text vs VL bias selection + HSACO tile plan!)
+    {
+        constexpr int T = 4, E = 384, TOPK = 6, SP = 2;
+        std::vector<float> h_part(size_t(SP) * T * E, 0.0f);
+        for (int s = 0; s < SP; ++s)
+            for (int t = 0; t < T; ++t)
+                for (int e = 0; e < E; ++e)
+                    h_part[(size_t(s) * T + t) * E + e] = rng.uniform(-0.2f, 0.2f);
+        std::vector<float> h_bt(E, 0.0f), h_bvl(E, 0.0f);
+        // Strongly bias text tokens toward experts 10..15 and VL tokens toward experts 200..205!
+        for (int k = 0; k < TOPK; ++k) {
+            h_bt[10 + k]   = 12.0f - float(k) * 0.1f;
+            h_bvl[200 + k] = 12.0f - float(k) * 0.1f;
+        }
+        const std::vector<int32_t> h_vmap = {-1, 0, 5, -1}; // t=0,3 text; t=1,2 image
+
+        GpuBuf<float>   d_part(h_part.size()), d_bt(E), d_bvl(E), d_tw(T * TOPK);
+        GpuBuf<int32_t> d_vmap(T), d_tid(T * TOPK), d_eid(64), d_goff(64), d_gcnt(64), d_ord(T * TOPK);
+        GpuBuf<int32_t> d_ec(E), d_eo(E + 1);
+        d_part.upload(h_part); d_bt.upload(h_bt); d_bvl.upload(h_bvl); d_vmap.upload(h_vmap);
+        sybila_dsv41_router_topk_vl(
+            d_part.ptr, d_bt.ptr, d_bvl.ptr, d_vmap.ptr,
+            d_tid.ptr, d_tw.ptr, d_eid.ptr, d_goff.ptr, d_gcnt.ptr, d_ord.ptr, d_ec.ptr, d_eo.ptr,
+            T, E, TOPK, SP, 8, 64, 1.5f, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        const auto g_tid = d_tid.download();
+        const auto g_tw  = d_tw.download();
+        const auto g_eo  = d_eo.download();
+        bool ok = (g_eo[E] == T * TOPK);
+        for (int t = 0; t < T; ++t) {
+            const int base_e = (h_vmap[t] >= 0) ? 200 : 10;
+            float wsum = 0.0f;
+            for (int k = 0; k < TOPK; ++k) {
+                if (g_tid[t * TOPK + k] != base_e + k) ok = false;
+                wsum += g_tw[t * TOPK + k];
+            }
+            if (std::fabs(wsum - 1.5f) > 1e-4f) ok = false;
+        }
+        CHECK(ok, "10J: sybila_dsv41_router_topk_vl text(10..15) vs VL(200..205) bias & tile plan");
+    }
+
+    // 10K. Two-level L20 -> L24 candidate block pre-filtering (ctx=24576 > 16384!)
+    {
+        constexpr int R = 2, CTX = 24576, BS = 8, TOPK_B = 2048;
+        std::vector<float> h_l20(size_t(R) * CTX, -10.0f);
+        std::vector<float> h_l24(size_t(R) * CTX, 5.0f);
+        // Mark 100 distinct blocks per row high on L20 (plus newest block 3071 auto-pinned)
+        for (int r = 0; r < R; ++r) {
+            for (int b = 0; b < 3000; ++b) {
+                h_l20[size_t(r) * CTX + b * BS] = (b < 2047) ? (10.0f + float(b) * 0.001f) : -50.0f;
+            }
+            // Block 2500 has high L24 logit but LOW L20 logit -> MUST be masked to -inf!
+            for (int j = 0; j < BS; ++j) h_l24[size_t(r) * CTX + 2500 * BS + j] = 999.0f;
+        }
+        GpuBuf<float>   d_l20(h_l20.size()), d_l24(h_l24.size());
+        GpuBuf<int32_t> d_sl(R), d_cands(R * TOPK_B);
+        d_l20.upload(h_l20); d_l24.upload(h_l24); d_sl.upload({CTX, CTX});
+        sybila_mla_candidate_blocks_2048(d_l20.ptr, d_sl.ptr, d_cands.ptr, R, CTX, 1, BS, TOPK_B, stream);
+        sybila_mla_mask_logits_candidates(d_l24.ptr, d_sl.ptr, d_cands.ptr, R, CTX, BS, TOPK_B, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        const auto g_l24 = d_l24.download();
+        bool ok = true;
+        for (int r = 0; r < R; ++r) {
+            // Candidate block 0 & newest block 3071 MUST survive with 5.0f!
+            if (g_l24[size_t(r) * CTX + 0] != 5.0f) ok = false;
+            if (g_l24[size_t(r) * CTX + (CTX - 1)] != 5.0f) ok = false;
+            // Non-candidate block 2500 MUST be masked to -INFINITY!
+            for (int j = 0; j < BS; ++j) {
+                const float v = g_l24[size_t(r) * CTX + 2500 * BS + j];
+                if (!(std::isinf(v) && v < 0.0f)) ok = false;
+            }
+        }
+        CHECK(ok, "10K: sybila_mla_candidate_blocks_2048 + mla_mask_logits_candidates (ctx=24576 > 16384)");
+    }
+
+    // 10L. LIVE .hsaco Shared-Expert SwiGLU clamp (swiglu_limit=10.0 on m8 & m16 fswiglu_v22_kp!)
+    if (std::strcmp(sybila_kernel_active_backend(), "gfx90a") == 0) {
+        const std::string hsaco_dir = "./hsaco/gfx90a";
+        for (const char* stem : {"mxfp8_nt1_576x5120_w4_g5_m8_fswiglu_v22_kp",
+                                 "mxfp8_nt1_576x5120_w4_g5_m16_fswiglu_v22_kp"}) {
+            hipModule_t mod = nullptr;
+            if (hipModuleLoad(&mod, (hsaco_dir + "/" + stem + ".hsaco").c_str()) == hipSuccess && mod) {
+                hipFunction_t fn = nullptr;
+                HIP_CHECK(hipModuleGetFunction(&fn, mod, stem));
+                constexpr int M = 2, N = 576, HALF = 288, K = 5120;
+                std::vector<uint16_t> h_x(M * K, f32_to_bf16_rne(0.0f));
+                for (int m = 0; m < M; ++m)
+                    for (int k = 0; k < 32; ++k) h_x[m * K + k] = f32_to_bf16_rne(1.0f);
+                // E4M3FN: 0x38 = +1.0f, 0xB8 = -1.0f; UE8M0: 127 = 2^0 = 1.0f
+                std::vector<uint8_t> h_w(size_t(N) * K, 0u), h_s(size_t(N) * (K / 32), 127u);
+                // col 0: gate=+32 -> clamp(10), up=+32 -> clamp(+10) => silu(10)*10 ≈ +99.9955
+                for (int k = 0; k < 32; ++k) {
+                    h_w[0 * K + k]        = 0x38u;
+                    h_w[(HALF + 0) * K + k] = 0x38u;
+                    // col 1: gate=+32 -> clamp(10), up=-32 -> clamp(-10) => silu(10)*(-10) ≈ -99.9955
+                    h_w[1 * K + k]        = 0x38u;
+                    h_w[(HALF + 1) * K + k] = 0xB8u;
+                }
+                // col 2: unclamped region: gate=+1.0, up=+2.0 => silu(1)*2 ≈ +1.4621
+                h_w[2 * K + 0]          = 0x38u;
+                h_w[(HALF + 2) * K + 0] = 0x38u;
+                h_w[(HALF + 2) * K + 1] = 0x38u;
+
+                GpuBuf<uint16_t> d_x(h_x.size()), d_out(M * HALF);
+                GpuBuf<uint8_t>  d_w(h_w.size()), d_s(h_s.size()), d_wp(h_w.size()), d_sp(h_s.size());
+                GpuBuf<float>    d_part(5 * 16 * N);
+                GpuBuf<uint32_t> d_done(64);
+                d_x.upload(h_x); d_w.upload(h_w); d_s.upload(h_s); d_done.zero();
+                sybila_prepack_mxfp8_nt1(d_w.ptr, d_s.ptr, d_wp.ptr, d_sp.ptr, N, K, stream);
+
+                struct __attribute__((packed)) {
+                    uint64_t x, w_p, s_p, out_ptr;
+                    int32_t M, pad;
+                    uint64_t partial_ptr, done_cnt_ptr;
+                } fa{uint64_t(d_x.ptr), uint64_t(d_wp.ptr), uint64_t(d_sp.ptr),
+                     uint64_t(d_out.ptr), M, 0, uint64_t(d_part.ptr), uint64_t(d_done.ptr)};
+                size_t szf = sizeof(fa);
+                void* cf[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &fa, HIP_LAUNCH_PARAM_BUFFER_SIZE, &szf, HIP_LAUNCH_PARAM_END};
+                HIP_CHECK(hipModuleLaunchKernel(fn, 36, 5, 1, 256, 1, 1, 0, stream, nullptr, cf));
+                HIP_CHECK(hipStreamSynchronize(stream));
+                const auto g_out = d_out.download();
+                const float v0 = bf16_to_f32(g_out[0]);
+                const float v1 = bf16_to_f32(g_out[1]);
+                const float v2 = bf16_to_f32(g_out[2]);
+                const bool ok = (std::fabs(v0 - 100.0f) < 1.0f) &&
+                                (std::fabs(v1 + 100.0f) < 1.0f) &&
+                                (std::fabs(v2 - 1.462f) < 0.05f);
+                CHECK(ok, "10L: LIVE .hsaco %s swiglu_limit=10 clamp: v0=%.3f v1=%.3f v2=%.3f",
+                      stem, v0, v1, v2);
+                (void)hipModuleUnload(mod);
+            }
+        }
     }
 }
 

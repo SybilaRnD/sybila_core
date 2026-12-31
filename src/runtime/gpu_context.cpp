@@ -287,14 +287,23 @@ int RocBlasHandle::init(hipStream_t stream) {
         destroy();
         return -1;
     }
+    bound_stream = stream;
     return 0;
+}
+
+void RocBlasHandle::set_stream(hipStream_t stream) {
+    if (!handle || !g_rocblas_api.set_stream || stream == bound_stream) return;
+    if (g_rocblas_api.set_stream(handle, stream) == 0) {
+        bound_stream = stream;
+    }
 }
 
 void RocBlasHandle::destroy() {
     if (handle && g_rocblas_api.destroy_handle) {
         (void)g_rocblas_api.destroy_handle(handle);
     }
-    handle = nullptr;
+    handle       = nullptr;
+    bound_stream = nullptr;
 }
 
 void RocBlasHandle::gemm_bf16_nt(const void* A, const void* B, void* C,
@@ -785,8 +794,9 @@ bool GpuContext::init(const EngineConfig& config,
         const size_t off_step_treq    = plan(static_cast<size_t>(max_toks) * sizeof(int32_t));
         const size_t off_step_rslots  = plan(static_cast<size_t>(max_reqs) * sizeof(int32_t));
         const size_t off_step_qsl     = plan(static_cast<size_t>(max_reqs + 1) * sizeof(int32_t));
-        const size_t off_mrope_3d     = plan(static_cast<size_t>(max_toks) * 3ULL * sizeof(int64_t));
-        const size_t off_rope_delta   = plan(sizeof(int64_t));
+        const size_t off_mrope_3d       = plan(static_cast<size_t>(max_toks) * 3ULL * sizeof(int64_t));
+        const size_t off_rope_delta     = plan(static_cast<size_t>(max_toks) * sizeof(int64_t));
+        const size_t off_mtp_rope_delta = plan(static_cast<size_t>(max_reqs) * sizeof(int64_t));
 
         const size_t off_vis_embeds   = plan(static_cast<size_t>(max_toks + 1) * static_cast<size_t>(hidden_size) * sizeof(uint16_t));
         const size_t off_vis_map      = plan(static_cast<size_t>(max_toks) * sizeof(int32_t));
@@ -850,6 +860,7 @@ bool GpuContext::init(const EngineConfig& config,
         ar.step_q_start_loc    = static_cast<int32_t*>(ptr_at(off_step_qsl));
         ar.step_mrope_pos_3d   = static_cast<int64_t*>(ptr_at(off_mrope_3d));
         ar.step_rope_delta_dev = static_cast<int64_t*>(ptr_at(off_rope_delta));
+        ar.mtp_rope_delta_dev  = static_cast<int64_t*>(ptr_at(off_mtp_rope_delta));
 
         ar.vis_embeds          = ptr_at(off_vis_embeds);
         ar.vis_map             = static_cast<int32_t*>(ptr_at(off_vis_map));

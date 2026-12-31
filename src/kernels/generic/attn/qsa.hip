@@ -57,7 +57,7 @@ __device__ __forceinline__ void load_rope64_cs(
         pos_i = mrope_pos_3d[int64_t(tok) * 3 + mrope_dim_selector(ri)];
     } else {
         pos_i = positions[tok];
-        if (rope_delta_dev != nullptr) pos_i += *rope_delta_dev;
+        if (rope_delta_dev != nullptr) pos_i += rope_delta_dev[tok];
     }
     if (pos_i < 0) pos_i = 0;
     c_out = cos_sin[pos_i * 64 + ri];
@@ -85,7 +85,7 @@ __device__ __forceinline__ void load_qsa_k_group_rope64_cs(
         }
     } else {
         pos_i = p0;
-        if (rope_delta_dev != nullptr) pos_i += *rope_delta_dev;
+        if (rope_delta_dev != nullptr) pos_i += rope_delta_dev[tok];
     }
     if (pos_i < 0) pos_i = 0;
     c_out = cos_sin[pos_i * 64 + ri];

@@ -3821,4 +3821,71 @@ void sybila_mla_gather_batch_bt(
             block_table, req_slots, out_batch_bt, bt_stride, cols);
 }
 
+namespace sybila_cdna_cand_mask {
+
+__global__ __launch_bounds__(256)
+void mla_mask_logits_candidates_kernel(
+    float*         __restrict__ logits,
+    const int32_t* __restrict__ seq_lens,
+    const int32_t* __restrict__ cand_blocks,
+    int64_t stride0, int32_t block_size, int32_t topk_blocks
+) {
+    // 16 KiB LDS bitset covers up to 131,072 blocks (1,048,576 tokens @ block_size=8) with 0 global scratch!
+    constexpr int kMaxBitWords = 4096;
+    constexpr int kMaxBitBlocks = kMaxBitWords * 32;
+    __shared__ uint32_t s_bits[kMaxBitWords];
+
+    const int row_idx  = int(blockIdx.x);
+    const int tid      = int(threadIdx.x);
+    int live_end       = seq_lens[row_idx];
+    if (live_end < 0) live_end = 0;
+    if (live_end > static_cast<int>(stride0)) live_end = static_cast<int>(stride0);
+    if (live_end <= 0) return;
+    const int live_blocks = (live_end + block_size - 1) / block_size;
+    const int num_words   = (live_blocks <= kMaxBitBlocks) ? ((live_blocks + 31) >> 5) : kMaxBitWords;
+
+    for (int w = tid; w < num_words; w += 256) {
+        s_bits[w] = 0u;
+    }
+    __syncthreads();
+
+    const int32_t* cand_row = cand_blocks + int64_t(row_idx) * topk_blocks;
+    for (int i = tid; i < topk_blocks; i += 256) {
+        const int32_t b = cand_row[i];
+        if (b >= 0 && b < live_blocks && b < kMaxBitBlocks) {
+            atomicOr(&s_bits[b >> 5], 1u << (b & 31));
+        }
+    }
+    __syncthreads();
+
+    float* row = logits + int64_t(row_idx) * stride0;
+    const bool bs8 = (block_size == 8);
+    for (int pos = tid; pos < live_end; pos += 256) {
+        const int b = bs8 ? (pos >> 3) : (pos / block_size);
+        if (b < kMaxBitBlocks) {
+            if (((s_bits[b >> 5] >> (b & 31)) & 1u) == 0u) {
+                row[pos] = -INFINITY;
+            }
+        }
+    }
+}
+
+} // namespace sybila_cdna_cand_mask
+
+void sybila_mla_mask_logits_candidates(
+    float*         logits,
+    const int32_t* seq_lens,
+    const int32_t* cand_blocks,
+    int64_t        num_rows,
+    int64_t        stride0,
+    int32_t        block_size,
+    int32_t        topk_blocks,
+    hipStream_t    stream
+) {
+    if (num_rows <= 0 || topk_blocks <= 0 || block_size <= 0 || !logits || !seq_lens || !cand_blocks) return;
+    sybila_cdna_cand_mask::mla_mask_logits_candidates_kernel
+        <<<dim3(static_cast<unsigned>(num_rows)), dim3(256u), 0, stream>>>(
+            logits, seq_lens, cand_blocks, stride0, block_size, topk_blocks);
+}
+
 } // namespace sybila::kernels::cdna

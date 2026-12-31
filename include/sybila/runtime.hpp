@@ -29,10 +29,12 @@ namespace sybila {
 // ============================================================================
 
 struct RocBlasHandle {
-    void* lib    = nullptr;
-    void* handle = nullptr;
+    void*       lib          = nullptr;
+    void*       handle       = nullptr;
+    hipStream_t bound_stream = nullptr;
 
     int  init(hipStream_t stream);
+    void set_stream(hipStream_t stream);
     void destroy();
 
     // Row-major C[M, N] = alpha * A[M, K] @ B[N, K]^T + beta * C[M, N] (FP32 accumulate)
@@ -164,7 +166,8 @@ struct CommonScratchArena {
     int32_t* step_req_slots      = nullptr; // [max_reqs]
     int32_t* step_q_start_loc    = nullptr; // [max_reqs + 1]
     int64_t* step_mrope_pos_3d   = nullptr; // [max_toks * 3] (Qwen4 3D M-RoPE)
-    int64_t* step_rope_delta_dev = nullptr; // [1] GPU scalar (Qwen4 decode M-RoPE + QSA)
+    int64_t* step_rope_delta_dev = nullptr; // [max_toks] per-token M-RoPE/QSA delta (target + MTP extend)
+    int64_t* mtp_rope_delta_dev  = nullptr; // [max_reqs] per-request M-RoPE/QSA delta (MTP draft steps)
 
     // Multimodal vision override & chunked prefill handoff
     void*    vis_embeds      = nullptr; // [max_toks + 1, hidden_size] BF16

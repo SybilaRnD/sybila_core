@@ -312,8 +312,11 @@ int main() {
             CHECK(r.sys_anchor_len > 0);
             int im_end_count = 0;
             for (int32_t id : r.unexpanded_tokens) if (id == qtok.im_end_id()) ++im_end_count;
-            // Exactly 2 <|im_end|> tokens (end of system, end of user) — NEVER 3 from user injection!
-            CHECK_EQ(im_end_count, 2);
+            // Exactly 3 <|im_end|> tokens (effort system turn, user system turn, user turn) — NEVER 4 from injection!
+            CHECK_EQ(im_end_count, 3);
+            CHECK_EQ(r.effective_effort, std::string("high"));
+            CHECK(r.effective_thinking);
+            CHECK(r.starts_in_thinking);
         }
 
         // CRITICAL AUDIT FIX: Token-ID-aware <think>/<\/think> splitter!
@@ -630,12 +633,35 @@ int main() {
         CHECK_EQ(q_pos3d.size(), q_exp.size() * 3);
         CHECK(q_delta <= 0); // 2D grid compresses linear position delta
 
-        // DSV4.1 resized grid + token types + expansion
+        // DSV4.1 resized grid (official mod-14 plan_image_grid + 1024-token budget!) + token types + expansion
         VisionImageGrid dg;
         CHECK(compute_dsv41_resized_grid(640, 480, kDsv41VisMaxImageTokens, kDsv41VisMinPixels, dg, &qerr));
-        CHECK_EQ(dg.grid_h, dg.merged_h * 3);
-        CHECK_EQ(dg.grid_w, dg.merged_w * 3);
-        CHECK(dg.merged_tokens() <= kDsv41VisMaxImageTokens);
+        CHECK_EQ(dg.grid_h, 35);
+        CHECK_EQ(dg.grid_w, 46);
+        CHECK_EQ(dg.merged_h, 12);
+        CHECK_EQ(dg.merged_w, 16);
+        CHECK_EQ(dg.dsv41_seq_tokens(), 206);
+        CHECK(dg.dsv41_seq_tokens() <= kDsv41VisMaxImageTokens);
+        // Official 2000x2000 downscale -> 93x93 patches -> 31x31 merged -> 994 tokens <= 1024!
+        VisionImageGrid dg2;
+        CHECK(compute_dsv41_resized_grid(2000, 2000, kDsv41VisMaxImageTokens, kDsv41VisMinPixels, dg2, &qerr));
+        CHECK_EQ(dg2.grid_h, 93);
+        CHECK_EQ(dg2.grid_w, 93);
+        CHECK_EQ(dg2.merged_h, 31);
+        CHECK_EQ(dg2.merged_w, 31);
+        CHECK_EQ(dg2.dsv41_seq_tokens(), 994);
+        CHECK(dg2.dsv41_seq_tokens() <= kDsv41VisMaxImageTokens);
+        // Extreme aspect ratios must strictly obey total token budget <= 1024!
+        VisionImageGrid dg_tall, dg_wide;
+        CHECK(compute_dsv41_resized_grid(10, 16000, kDsv41VisMaxImageTokens, kDsv41VisMinPixels, dg_tall, &qerr));
+        CHECK(dg_tall.dsv41_seq_tokens() <= kDsv41VisMaxImageTokens);
+        CHECK(compute_dsv41_resized_grid(16000, 10, kDsv41VisMaxImageTokens, kDsv41VisMinPixels, dg_wide, &qerr));
+        CHECK(dg_wide.dsv41_seq_tokens() <= kDsv41VisMaxImageTokens);
+        // Official DSV4.1 token type enum order: Start=0, Image=1, Newline=2, End=3
+        CHECK_EQ(kDsv41TokTypeImageStart,   0);
+        CHECK_EQ(kDsv41TokTypeImage,        1);
+        CHECK_EQ(kDsv41TokTypeImageNewline, 2);
+        CHECK_EQ(kDsv41TokTypeImageEnd,     3);
         auto dtypes = build_dsv41_image_token_types(dg.merged_h, dg.merged_w);
         CHECK_EQ(static_cast<int>(dtypes.size()), dg.dsv41_seq_tokens());
         CHECK_EQ(dtypes.front(), kDsv41TokTypeImageStart);
@@ -1258,6 +1284,798 @@ int main() {
                 for (int32_t id : r.unexpanded_tokens) if (id == asst_id) ++asst_cnt;
                 // Only 1 real <｜Assistant｜> generation prompt — NEVER 2 from user injection!
                 CHECK_EQ(asst_cnt, 1);
+            }
+        }
+    }
+
+    // ========================================================================
+    // TEST 11: Official DeepSeek-V4.1-Flash Parity (5/5 Golden Cases + DSML push_token!)
+    // Runs 100% standalone with an in-memory DSV4.1 byte-level HfBpeTokenizer (no weights needed!)
+    // ========================================================================
+    std::printf("[TEST 11] Official DeepSeek-V4.1 Parity (5/5 golden vectors, push_token DSML, namespaces, developer, tasks) ...\n");
+    {
+        // Build minimal self-contained DSV4.1 GPT-2 ByteLevel tokenizer.json in memory
+        auto build_synth_dsv41_tok_json = []() -> std::string {
+            auto cp_to_utf8 = [](uint32_t cp) -> std::string {
+                std::string s;
+                if (cp < 0x80u) s.push_back(static_cast<char>(cp));
+                else if (cp < 0x800u) {
+                    s.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                    s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                } else {
+                    s.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                    s.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                    s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                }
+                return s;
+            };
+            std::array<uint32_t, 256> b2u{};
+            bool direct[256] = {};
+            for (int b = 33; b <= 126; ++b) { b2u[b] = static_cast<uint32_t>(b); direct[b] = true; }
+            for (int b = 161; b <= 172; ++b) { b2u[b] = static_cast<uint32_t>(b); direct[b] = true; }
+            for (int b = 174; b <= 255; ++b) { b2u[b] = static_cast<uint32_t>(b); direct[b] = true; }
+            uint32_t n = 0;
+            for (int b = 0; b < 256; ++b) {
+                if (!direct[b]) b2u[b] = 256u + (n++);
+            }
+            std::string j = "{\"model\":{\"vocab\":{";
+            for (int b = 0; b < 256; ++b) {
+                if (b > 0) j.push_back(',');
+                j += proto::json_quote(cp_to_utf8(b2u[b])) + ":" + std::to_string(b + 3);
+            }
+            j += "},\"merges\":[]},\"added_tokens\":[";
+            struct SpDef { int id; const char* content; bool special; };
+            static constexpr SpDef kSp[] = {
+                {0,      "<｜begin▁of▁sentence｜>", true},
+                {1,      "<｜end▁of▁sentence｜>",   true},
+                {2,      "<｜▁pad▁｜>",             true},
+                {128798, "<think>",                  true},
+                {128799, "</think>",                 true},
+                {128800, "<｜System｜>",             true},
+                {128801, "<｜User｜>",               true},
+                {128802, "<｜Assistant｜>",          true},
+                {128803, "<｜latest_reminder｜>",    true},
+                {128804, "<｜action｜>",             true},
+                {128805, "<｜query｜>",              true},
+                {128806, "<｜authority｜>",          true},
+                {128807, "<｜domain｜>",             true},
+                {128808, "<｜title｜>",              true},
+                {128809, "<｜read_url｜>",           true},
+                {128810, "<｜ref｜>",                true},
+                {128811, "<｜/ref｜>",               true},
+                {128812, "<｜box｜>",                true},
+                {128813, "<｜/box｜>",               true},
+                {128814, "<｜point｜>",              true},
+                {128815, "<｜/point｜>",             true},
+                {128816, "<｜polygon｜>",            true},
+                {128817, "<｜/polygon｜>",           true},
+                {128825, "｜DSML｜",                 true},
+                {129264, "<｜deepseek_image｜>",     true},
+            };
+            for (size_t i = 0; i < sizeof(kSp) / sizeof(kSp[0]); ++i) {
+                if (i > 0) j.push_back(',');
+                j += "{\"id\":" + std::to_string(kSp[i].id) +
+                     ",\"content\":" + proto::json_quote(kSp[i].content) +
+                     ",\"special\":" + (kSp[i].special ? "true" : "false") + "}";
+            }
+            j += "]}";
+            return j;
+        };
+
+        HfBpeTokenizer stok;
+        CHECK(stok.load_from_memory(build_synth_dsv41_tok_json()));
+        CHECK_EQ(stok.special_token_id("｜DSML｜"), 128825);
+        CHECK(stok.is_special_token(128825));
+
+        auto dc = proto::IChatToolCodec::create(ModelFamily::kDsv41);
+        auto render_to_str = [&](const std::string& json_str, proto::ChatRenderOptions opts,
+                                 proto::RenderedChat& out_rc) -> std::string {
+            json::JsonValue root;
+            CHECK(json::parse(json_str.data(), json_str.size(), root));
+            const json::JsonValue* msgs = root.is_array() ? &root : root.get("messages");
+            CHECK(msgs != nullptr && msgs->is_array());
+            if (root.is_object()) {
+                if (const auto* t = root.get("tools"); t && t->is_array()) opts.tools = t;
+                if (const auto* tm = root.get("thinking_mode"); tm && tm->is_string()) {
+                    opts.has_enable_thinking = true;
+                    opts.enable_thinking = (tm->sval == "thinking");
+                }
+                if (const auto* re = root.get("reasoning_effort"); re && re->is_string()) {
+                    opts.reasoning_effort = re->sval;
+                }
+            }
+            out_rc = dc->render_conversation(*msgs, stok, opts);
+            CHECK(out_rc.ok);
+            return stok.decode(out_rc.unexpanded_tokens, /*skip_special_tokens=*/false);
+        };
+
+        // Golden Case 1: thinking + top-level tools + tool call round-trip + final assistant (no trailing header!)
+        {
+            const std::string in1 = R"({
+                "thinking_mode": "thinking",
+                "tools": [
+                    {"type":"function","function":{"name":"get_weather","description":"Get the weather for a specific location","parameters":{"type":"object","properties":{"location":{"type":"string","description":"The city name"},"unit":{"type":"string","enum":["celsius","fahrenheit"],"description":"Temperature unit"}},"required":["location"]}}},
+                    {"type":"function","function":{"name":"search","description":"Search the web for information","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"num_results":{"type":"integer","description":"Number of results to return"}},"required":["query"]}}}
+                ],
+                "messages": [
+                    {"role":"system","content":"You are a helpful assistant."},
+                    {"role":"user","content":"What's the weather like in Beijing?"},
+                    {"role":"assistant","reasoning_content":"The user wants the weather in Beijing. I should call get_weather.","content":"","tool_calls":[{"type":"function","function":{"name":"get_weather","arguments":"{\"location\": \"Beijing\", \"unit\": \"celsius\"}"}}]},
+                    {"role":"tool","tool_call_id":"call_0","content":"{\"temperature\": 22, \"condition\": \"sunny\", \"humidity\": 45}"},
+                    {"role":"assistant","reasoning_content":"Got the weather data. Let me format a nice response.","content":"The weather in Beijing is currently sunny with a temperature of 22°C and 45% humidity."}
+                ]
+            })";
+            const std::string exp1 =
+                "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+                "You are a helpful assistant.\n\n## Tools\n\n"
+                "You have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n"
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"$TOOL_NAME\">\n"
+                "<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n"
+                "...\n"
+                "</｜DSML｜ invoke>\n"
+                "<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n"
+                "...\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls>\n\n"
+                "String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+                "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
+                "Otherwise, output directly after </think> with tool calls or final response.\n\n"
+                "### Available Tool Schemas\n\n"
+                "{\"name\": \"get_weather\", \"description\": \"Get the weather for a specific location\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"The city name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"description\": \"Temperature unit\"}}, \"required\": [\"location\"]}}\n"
+                "{\"name\": \"search\", \"description\": \"Search the web for information\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"Search query\"}, \"num_results\": {\"type\": \"integer\", \"description\": \"Number of results to return\"}}, \"required\": [\"query\"]}}\n\n"
+                "You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
+                "<｜User｜>What's the weather like in Beijing?<｜Assistant｜><think>"
+                "The user wants the weather in Beijing. I should call get_weather.</think>\n\n"
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"get_weather\">\n"
+                "<｜DSML｜ parameter name=\"location\" string=\"true\">Beijing</｜DSML｜ parameter>\n"
+                "<｜DSML｜ parameter name=\"unit\" string=\"true\">celsius</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls><｜end▁of▁sentence｜>"
+                "<｜User｜><tool_result>{\"temperature\": 22, \"condition\": \"sunny\", \"humidity\": 45}</tool_result>"
+                "<｜Assistant｜><think>Got the weather data. Let me format a nice response.</think>"
+                "The weather in Beijing is currently sunny with a temperature of 22°C and 45% humidity.<｜end▁of▁sentence｜>";
+            proto::RenderedChat rc1;
+            const std::string got1 = render_to_str(in1, {}, rc1);
+            CHECK_EQ(got1, exp1);
+        }
+
+        // Golden Case 2: chat mode multi-turn (exact output, no trailing <｜Assistant｜>!)
+        {
+            const std::string in2 = R"([
+                {"role":"system","content":"You are a helpful assistant."},
+                {"role":"user","content":"Hello"},
+                {"role":"assistant","reasoning_content":"The user said hello, I should greet back.","content":"Hi there! How can I help you?"},
+                {"role":"user","content":"What is the capital of France?"},
+                {"role":"assistant","reasoning_content":"The user asks about the capital of France. It is Paris.","content":"The capital of France is Paris."}
+            ])";
+            const std::string exp2 =
+                "<｜begin▁of▁sentence｜><｜System｜>You are a helpful assistant."
+                "<｜User｜>Hello<｜Assistant｜></think>Hi there! How can I help you?<｜end▁of▁sentence｜>"
+                "<｜User｜>What is the capital of France?<｜Assistant｜></think>The capital of France is Paris.<｜end▁of▁sentence｜>";
+            proto::ChatRenderOptions o2;
+            o2.has_enable_thinking = true; o2.enable_thinking = false;
+            proto::RenderedChat rc2;
+            CHECK_EQ(render_to_str(in2, o2, rc2), exp2);
+        }
+
+        // Golden Case 3: mid-conversation system with per-message tools + latest_reminder + CJK tool call!
+        {
+            const std::string in3 = R"([
+                {"role":"system","content":"该助手为DeepSeek，由深度求索公司创造。"},
+                {"role":"latest_reminder","content":"2026-02-21,星期六,广州,App,中文"},
+                {"role":"system","content":"CITATION FORMAT: 【{cursor_id}†L{start_line_id}(-L{end_line_id})?】","tools":[
+                    {"type":"function","function":{"name":"search","description":"Web search. Split multiple queries with '||'.","parameters":{"type":"object","properties":{"queries":{"type":"string","description":"query1||query2"}},"required":["queries"],"additionalProperties":false}}},
+                    {"type":"function","function":{"name":"open","description":"Batch open IDs (format 【{id}†...】) or URLs.","parameters":{"type":"object","properties":{"open_list":{"type":"array","items":{"type":"object","properties":{"id":{"description":"ID or URL","anyOf":[{"type":"integer"},{"type":"string"}],"default":-1},"loc":{"type":"integer","description":"Start line","default":-1},"num_lines":{"type":"integer","description":"","default":-1}},"additionalProperties":false},"description":""}},"required":["open_list"],"additionalProperties":false}}}
+                ]},
+                {"role":"user","content":"小柴胡冲剂和布洛芬能一起吃吗？"},
+                {"role":"assistant","content":"","reasoning_content":"用户想知道小柴胡冲剂和布洛芬能否一起服用。","tool_calls":[{"type":"function","function":{"name":"search","arguments":"{\"queries\": \"小柴胡冲剂 布洛芬 相互作用 一起吃\"}"}}]},
+                {"role":"tool","content":"[0]"},
+                {"role":"assistant","content":"请及时就医。","reasoning_content":"现在开始组织回答。","tool_calls":[]}
+            ])";
+            const std::string exp3 =
+                "<｜begin▁of▁sentence｜><｜System｜>该助手为DeepSeek，由深度求索公司创造。"
+                "<｜latest_reminder｜>2026-02-21,星期六,广州,App,中文"
+                "<｜System｜>CITATION FORMAT: 【{cursor_id}†L{start_line_id}(-L{end_line_id})?】\n\n## Tools\n\n"
+                "You have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n"
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"$TOOL_NAME\">\n"
+                "<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n"
+                "...\n"
+                "</｜DSML｜ invoke>\n"
+                "<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n"
+                "...\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls>\n\n"
+                "String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+                "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
+                "Otherwise, output directly after </think> with tool calls or final response.\n\n"
+                "### Available Tool Schemas\n\n"
+                "{\"name\": \"search\", \"description\": \"Web search. Split multiple queries with '||'.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"queries\": {\"type\": \"string\", \"description\": \"query1||query2\"}}, \"required\": [\"queries\"], \"additionalProperties\": false}}\n"
+                "{\"name\": \"open\", \"description\": \"Batch open IDs (format 【{id}†...】) or URLs.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"open_list\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"id\": {\"description\": \"ID or URL\", \"anyOf\": [{\"type\": \"integer\"}, {\"type\": \"string\"}], \"default\": -1}, \"loc\": {\"type\": \"integer\", \"description\": \"Start line\", \"default\": -1}, \"num_lines\": {\"type\": \"integer\", \"description\": \"\", \"default\": -1}}, \"additionalProperties\": false}, \"description\": \"\"}}, \"required\": [\"open_list\"], \"additionalProperties\": false}}\n\n"
+                "You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
+                "<｜User｜>小柴胡冲剂和布洛芬能一起吃吗？<｜Assistant｜></think>\n\n"
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"search\">\n"
+                "<｜DSML｜ parameter name=\"queries\" string=\"true\">小柴胡冲剂 布洛芬 相互作用 一起吃</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls><｜end▁of▁sentence｜>"
+                "<｜User｜><tool_result>[0]</tool_result><｜Assistant｜></think>请及时就医。<｜end▁of▁sentence｜>";
+            proto::ChatRenderOptions o3;
+            o3.has_enable_thinking = true; o3.enable_thinking = false;
+            proto::RenderedChat rc3;
+            CHECK_EQ(render_to_str(in3, o3, rc3), exp3);
+        }
+
+        // Golden Case 4: quick-instruction task="action" -> <｜Assistant｜></think><｜action｜>Search<｜end▁of▁sentence｜>
+        {
+            const std::string in4 = R"([
+                {"role":"system","content":"该助手为DeepSeek-V3，由深度求索公司创造。\n今天是2025年10月17日，星期五。"},
+                {"role":"latest_reminder","content":"2024-11-15,上海市,App,中文"},
+                {"role":"user","content":"热海大滚锅是世界著名温泉吗"},
+                {"role":"assistant","content":"热海大滚锅在中国乃至全球的地热奇观中占有重要地位，但“世界著名”的称号更侧重于它作为独特的地质现象和旅游景点。","mask":1},
+                {"role":"user","content":"世界著名温泉有哪些","task":"action"},
+                {"role":"assistant","content":"Search"}
+            ])";
+            const std::string exp4 =
+                "<｜begin▁of▁sentence｜><｜System｜>该助手为DeepSeek-V3，由深度求索公司创造。\n"
+                "今天是2025年10月17日，星期五。<｜latest_reminder｜>2024-11-15,上海市,App,中文"
+                "<｜User｜>热海大滚锅是世界著名温泉吗<｜Assistant｜></think>"
+                "热海大滚锅在中国乃至全球的地热奇观中占有重要地位，但“世界著名”的称号更侧重于它作为独特的地质现象和旅游景点。<｜end▁of▁sentence｜>"
+                "<｜User｜>世界著名温泉有哪些<｜Assistant｜></think><｜action｜>Search<｜end▁of▁sentence｜>";
+            proto::ChatRenderOptions o4;
+            o4.has_enable_thinking = true; o4.enable_thinking = false;
+            proto::RenderedChat rc4;
+            CHECK_EQ(render_to_str(in4, o4, rc4), exp4);
+        }
+
+        // Golden Case 5: vision multi-image + reasoning_effort="max" (100) + generation prompt
+        {
+            const std::string in5 = R"({
+                "thinking_mode": "thinking",
+                "reasoning_effort": "max",
+                "messages": [
+                    {"role":"system","content":"You are a helpful vision assistant."},
+                    {"role":"user","content":[
+                        {"type":"text","text":"请按“第一张、第二张”的顺序回答：第一张图"},
+                        {"type":"image_url","image_url":{"url":"examples/images/carrots.jpeg"}},
+                        {"type":"text","text":"和第二张图"},
+                        {"type":"image_url","image_url":{"url":"examples/images/corn.jpeg"}},
+                        {"type":"text","text":"中分别是什么食材？它们通常食用的部位分别是什么？"}
+                    ]}
+                ]
+            })";
+            const std::string exp5 =
+                "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+                "You are a helpful vision assistant.<｜User｜>请按“第一张、第二张”的顺序回答：第一张图\n\n"
+                "<｜deepseek_image｜>\n\n和第二张图\n\n<｜deepseek_image｜>\n\n"
+                "中分别是什么食材？它们通常食用的部位分别是什么？<｜Assistant｜><think>";
+            proto::RenderedChat rc5;
+            CHECK_EQ(render_to_str(in5, {}, rc5), exp5);
+            CHECK_EQ(rc5.image_urls.size(), 2u);
+            CHECK_EQ(rc5.image_urls[0], std::string("examples/images/carrots.jpeg"));
+            CHECK_EQ(rc5.image_urls[1], std::string("examples/images/corn.jpeg"));
+        }
+
+        // P0 push_token DSML (token_id 128825 special=true!) + \n\n delimiter stripping + grounding tokens + long param + <think> in ToolArgs!
+        {
+            const std::string model_out =
+                "Thinking step.</think>\n\n"
+                "<｜DSML｜ calls>\n"
+                "<｜DSML｜ invoke name=\"fs::write_file\">\n"
+                "<｜DSML｜ parameter name=\"very_long_parameter_name_exceeding_thirty_two_bytes_for_streaming_test\" string=\"true\">hello <think>world</think></｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls>";
+            auto tok_ids = stok.encode(model_out, false, false, /*allow_special=*/true);
+            auto sp = dc->create_stream_parser(stok, {}, /*starts_in_thinking=*/true, 7);
+            std::string rc_out, content_out, args_out;
+            for (int32_t id : tok_ids) {
+                auto d = sp->push_token(id, stok);
+                rc_out += d.reasoning_delta;
+                content_out += d.content_delta;
+                for (const auto& td : d.tool_deltas) args_out += td.arguments_delta;
+            }
+            auto fd = sp->finish();
+            rc_out += fd.reasoning_delta;
+            content_out += fd.content_delta;
+            for (const auto& td : fd.tool_deltas) args_out += td.arguments_delta;
+
+            CHECK_EQ(rc_out, std::string("Thinking step."));
+            CHECK_EQ(content_out, std::string("")); // \n\n before <｜DSML｜ calls> MUST NOT leak into content!
+            CHECK(sp->has_tool_calls());
+            CHECK_EQ(sp->parsed_calls().size(), 1u);
+            if (!sp->parsed_calls().empty()) {
+                CHECK_EQ(sp->parsed_calls()[0].name, std::string("fs::write_file"));
+                json::JsonValue pa;
+                CHECK(json::parse(args_out.data(), args_out.size(), pa));
+                const auto* pv = pa.get("very_long_parameter_name_exceeding_thirty_two_bytes_for_streaming_test");
+                CHECK(pv != nullptr && pv->is_string() && pv->sval == "hello <think>world</think>");
+            }
+
+            // Grounding tokens (<｜ref｜>...) MUST survive push_token!
+            auto g_ids = stok.encode("Found <｜ref｜>cat<｜/ref｜>!", false, false, true);
+            auto sp_g = dc->create_stream_parser(stok, {}, false, 8);
+            std::string g_content;
+            for (int32_t id : g_ids) g_content += sp_g->push_token(id, stok).content_delta;
+            g_content += sp_g->finish().content_delta;
+            CHECK_EQ(g_content, std::string("Found <｜ref｜>cat<｜/ref｜>!"));
+        }
+
+        // role=developer preserved in thinking+drop_thinking as <｜System｜>, tool_choice=none, namespaces, minimal/medium effort, thinking_mode
+        {
+            const std::string dev_j = R"([
+                {"role":"developer","content":"Strict policy."},
+                {"role":"user","content":"Turn 1"},
+                {"role":"assistant","reasoning_content":"old","content":"ok"},
+                {"role":"user","content":"Turn 2"}
+            ])";
+            proto::RenderedChat rc_dev;
+            const std::string got_dev = render_to_str(dev_j, {}, rc_dev);
+            CHECK(got_dev.find("<｜System｜>Reasoning Effort: 75") != std::string::npos);
+            CHECK(got_dev.find("Strict policy.") != std::string::npos);
+            CHECK(got_dev.find("<｜User｜>Strict policy.") == std::string::npos);
+
+            // Server parse_chat_render_options: thinking_mode="chat" + effort="minimal"/"medium" + tool_choice="none"
+            json::JsonValue req_j;
+            const std::string req_s = R"({
+                "tools":[{"type":"function","namespace":{"name":"fs","description":"Filesystem tools"},"function":{"name":"read","description":"Read file","parameters":{"type":"object"}}}],
+                "tool_choice":"none",
+                "chat_template_kwargs":{"thinking_mode":"chat","reasoning_effort":"minimal"}
+            })";
+            CHECK(json::parse(req_s.data(), req_s.size(), req_j));
+            proto::ChatRenderOptions popts;
+            std::string perr;
+            CHECK(server::parse_chat_render_options(req_j, ModelFamily::kDsv41, popts, perr));
+            CHECK(popts.has_enable_thinking && !popts.enable_thinking);
+            CHECK_EQ(popts.reasoning_effort, std::string("minimal"));
+
+            json::JsonValue umsg;
+            const std::string ums = R"([{"role":"user","content":"Hi"}])";
+            CHECK(json::parse(ums.data(), ums.size(), umsg));
+            auto rc_none = dc->render_conversation(umsg, stok, popts);
+            CHECK(rc_none.ok);
+            const std::string s_none = stok.decode(rc_none.unexpanded_tokens, false);
+            CHECK(s_none.find("## Tools") == std::string::npos); // tool_choice="none" suppresses tools!
+
+            // With tool_choice omitted -> namespace qualifies tool name "fs::read" + prepends description!
+            popts.tool_choice = nullptr;
+            popts.enable_thinking = true;
+            auto rc_ns = dc->render_conversation(umsg, stok, popts);
+            CHECK(rc_ns.ok);
+            CHECK_EQ(rc_ns.effective_effort, std::string("50")); // minimal -> 50
+            const std::string s_ns = stok.decode(rc_ns.unexpanded_tokens, false);
+            CHECK(s_ns.find("\"name\": \"fs::read\"") != std::string::npos);
+            CHECK(s_ns.find("\"description\": \"Filesystem tools\\nRead file\"") != std::string::npos);
+        }
+    }
+
+    // ========================================================================
+    // TEST 12: Official Qwen4 Parity (Standalone In-Memory TiktokenTokenizer!)
+    // ========================================================================
+    std::printf("[TEST 12] Official Qwen4 Parity (default high, unconditional effort turn, push_token tool isolation, U+30FC, stop IDs) ...\n");
+    {
+        auto b64_enc = [](const std::string& in) -> std::string {
+            static constexpr char kT[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string out;
+            out.reserve(((in.size() + 2) / 3) * 4);
+            for (size_t i = 0; i < in.size(); i += 3) {
+                uint32_t v = static_cast<uint8_t>(in[i]) << 16;
+                if (i + 1 < in.size()) v |= static_cast<uint8_t>(in[i + 1]) << 8;
+                if (i + 2 < in.size()) v |= static_cast<uint8_t>(in[i + 2]);
+                out.push_back(kT[(v >> 18) & 63]);
+                out.push_back(kT[(v >> 12) & 63]);
+                out.push_back((i + 1 < in.size()) ? kT[(v >> 6) & 63] : '=');
+                out.push_back((i + 2 < in.size()) ? kT[v & 63] : '=');
+            }
+            return out;
+        };
+        std::string tk_lines;
+        for (int b = 0; b < 256; ++b) {
+            std::string s(1, static_cast<char>(b));
+            tk_lines += b64_enc(s) + " " + std::to_string(b) + "\n";
+        }
+        // Add a multi-byte Katakana word containing U+30FC ('ー') to verify \p{L} doesn't split on ー!
+        const std::string kata_word = "\xE3\x82\xB3\xE3\x83\xBC\xE3\x83\x92\xE3\x83\xBC"; // コーヒー
+        tk_lines += b64_enc(kata_word) + " 256\n";
+
+        const std::string qcfg = R"({
+            "eos_token": "<|im_end|>",
+            "pad_token": "<|endoftext|>",
+            "added_tokens_decoder": {
+                "248044": {"content": "<|endoftext|>", "special": true},
+                "248045": {"content": "<|im_start|>",  "special": true},
+                "248046": {"content": "<|im_end|>",    "special": true},
+                "248053": {"content": "<|vision_start|>", "special": true},
+                "248054": {"content": "<|vision_end|>",   "special": true},
+                "248056": {"content": "<|image_pad|>",    "special": true},
+                "248058": {"content": "<tool_call>",      "special": true},
+                "248059": {"content": "</tool_call>",     "special": true},
+                "248068": {"content": "<think>",          "special": true},
+                "248069": {"content": "</think>",         "special": true}
+            }
+        })";
+
+        TiktokenTokenizer qtok;
+        CHECK(qtok.load_from_memory(tk_lines, qcfg));
+        // stop_token_ids() MUST include BOTH <|im_end|> (248046) AND <|endoftext|> (248044)!
+        {
+            auto stops = qtok.stop_token_ids();
+            CHECK_EQ(stops.size(), 2u);
+            CHECK(std::find(stops.begin(), stops.end(), 248046) != stops.end());
+            CHECK(std::find(stops.begin(), stops.end(), 248044) != stops.end());
+        }
+        // U+30FC ('ー') stays in the same \p{L} pretoken -> encodes コーヒー to single token 256!
+        {
+            auto kids = qtok.encode(kata_word, false, false, false);
+            CHECK_EQ(kids.size(), 1u);
+            if (!kids.empty()) CHECK_EQ(kids[0], 256);
+        }
+        // No-config fallback still registers <think>/<tool_call>/<|image_pad|>
+        {
+            TiktokenTokenizer qfb;
+            CHECK(qfb.load_from_memory(tk_lines, ""));
+            CHECK_EQ(qfb.think_start_id(), 248068);
+            CHECK_EQ(qfb.think_end_id(), 248069);
+            CHECK_EQ(qfb.special_token_id("<tool_call>"), 248058);
+            CHECK_EQ(qfb.special_token_id("</tool_call>"), 248059);
+            CHECK_EQ(qfb.image_token_id(), 248056);
+        }
+
+        // Server default_thinking MUST be true for Qwen4!
+        {
+            json::JsonValue empty_req;
+            CHECK(json::parse("{}", 2, empty_req));
+            proto::ChatRenderOptions popts;
+            std::string perr;
+            CHECK(server::parse_chat_render_options(empty_req, ModelFamily::kQwen4, popts, perr));
+            CHECK(popts.default_thinking);
+        }
+
+        auto qc = proto::IChatToolCodec::create(ModelFamily::kQwen4);
+
+        // Unconditional "Reasoning effort is set to <eff>." turn + default "high" + # Tools attached to msgs[0]
+        {
+            const std::string mj = R"([
+                {"role":"system","content":"User sys."},
+                {"role":"user","content":"Hi"}
+            ])";
+            const std::string tj = R"([{"type":"function","function":{"name":"ping","description":"Ping","parameters":{"type":"object","properties":{"z":{"type":"integer"},"a":{"type":"string"}}}}}])";
+            json::JsonValue jmsgs, jtools;
+            CHECK(json::parse(mj.data(), mj.size(), jmsgs));
+            CHECK(json::parse(tj.data(), tj.size(), jtools));
+
+            proto::ChatRenderOptions o_def;
+            o_def.tools = &jtools;
+            auto r_def = qc->render_conversation(jmsgs, qtok, o_def);
+            CHECK(r_def.ok);
+            CHECK_EQ(r_def.effective_effort, std::string("high"));
+            CHECK(r_def.effective_thinking);
+            CHECK(r_def.starts_in_thinking);
+            const std::string s_def = qtok.decode(r_def.unexpanded_tokens, false);
+            CHECK(s_def.rfind("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n", 0) == 0);
+            CHECK(s_def.find("<|im_end|>\n<|im_start|>system\nUser sys.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>") != std::string::npos);
+            // Tool schema preserves key insertion order ("z" before "a")!
+            CHECK(s_def.find("\"z\": {\"type\": \"integer\"}, \"a\": {\"type\": \"string\"}") != std::string::npos);
+
+            // enable_thinking=false -> effort "off" + STILL emits "Reasoning effort is set to off." + <think></think>!
+            proto::ChatRenderOptions o_off;
+            o_off.has_enable_thinking = true;
+            o_off.enable_thinking = false;
+            auto r_off = qc->render_conversation(jmsgs, qtok, o_off);
+            CHECK(r_off.ok);
+            CHECK_EQ(r_off.effective_effort, std::string("off"));
+            CHECK(!r_off.effective_thinking);
+            CHECK(!r_off.starts_in_thinking);
+            const std::string s_off = qtok.decode(r_off.unexpanded_tokens, false);
+            CHECK(s_off.rfind("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n", 0) == 0);
+            CHECK(s_off.find("<|im_start|>assistant\n<think></think>") != std::string::npos);
+        }
+
+        // History list[dict] tool arguments + list reasoning_content + continue_final_message!
+        {
+            const std::string hj = R"([
+                {"role":"user","content":"Go"},
+                {"role":"assistant","reasoning_content":[{"type":"text","text":"step1 "},{"type":"text","text":"step2"}],
+                 "content":"Calling",
+                 "tool_calls":[{"function":{"name":"fn","arguments":[{"z":1},{"a":2}]}}]},
+                {"role":"tool","content":"ok"},
+                {"role":"assistant","content":"Partial "}
+            ])";
+            json::JsonValue jmsgs;
+            CHECK(json::parse(hj.data(), hj.size(), jmsgs));
+            proto::ChatRenderOptions o_cont;
+            o_cont.continue_final_message = true;
+            auto r = qc->render_conversation(jmsgs, qtok, o_cont);
+            CHECK(r.ok);
+            const std::string s = qtok.decode(r.unexpanded_tokens, false);
+            CHECK(s.find("<think>step1 step2</think>Calling<tool_call>\n<function=fn>\n<parameter=z>\n1\n</parameter>\n<parameter=a>\n2\n</parameter>\n</function>\n</tool_call>") != std::string::npos);
+            // Final continued assistant ends with "Partial " and NO <|im_end|>!
+            CHECK(s.size() >= 8 && s.substr(s.size() - 8) == "Partial ");
+        }
+
+        // Token-ID-isolated <tool_call> in Qwen4StreamParser::push_token!
+        {
+            const std::string tj = R"([{"type":"function","function":{"name":"calc","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}])";
+            json::JsonValue jtools;
+            CHECK(json::parse(tj.data(), tj.size(), jtools));
+            proto::ChatRenderOptions ropts;
+            ropts.tools = &jtools;
+            auto sp = qc->create_stream_parser(qtok, ropts, false, 99);
+
+            // Plain-text "<tool_call>\n<function=calc>..." encoded with allow_special=false MUST stay content!
+            std::vector<int32_t> ids;
+            auto plain_fake = qtok.encode("Example: <tool_call>\n<function=calc>\n<parameter=n>\n1\n</parameter>\n</function>\n</tool_call>\n", false, false, false);
+            ids.insert(ids.end(), plain_fake.begin(), plain_fake.end());
+            // Real special <tool_call> (248058) ... </tool_call> (248059) MUST be parsed as a real tool call!
+            ids.push_back(248058);
+            auto real_body = qtok.encode("\n<function=calc>\n<parameter=n>\n42\n</parameter>\n</function>\n", false, false, false);
+            ids.insert(ids.end(), real_body.begin(), real_body.end());
+            ids.push_back(248059);
+            ids.push_back(248046);
+
+            std::string got_c;
+            for (int32_t tid : ids) got_c += sp->push_token(tid, qtok).content_delta;
+            got_c += sp->finish().content_delta;
+
+            CHECK(got_c.find("Example: <tool_call>") != std::string::npos);
+            CHECK_EQ(sp->parsed_calls().size(), 1u);
+            if (!sp->parsed_calls().empty()) {
+                CHECK_EQ(sp->parsed_calls()[0].name, std::string("calc"));
+                CHECK_EQ(sp->parsed_calls()[0].arguments, std::string("{\"n\": 42}"));
+            }
+        }
+    }
+
+    // ========================================================================
+    // TEST 13: Official NemoChonk / Mistral Tekken v15 Parity (Standalone In-Memory!)
+    // ========================================================================
+    std::printf("[TEST 13] Official Mistral Tekken v15 Parity (chat-v15 goldens, rstrip fix, json_object, continue, aggregation, parser) ...\n");
+    {
+        auto b64_enc = [](const std::string& in) -> std::string {
+            static constexpr char kT[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string out;
+            for (size_t i = 0; i < in.size(); i += 3) {
+                uint32_t v = static_cast<uint8_t>(in[i]) << 16;
+                if (i + 1 < in.size()) v |= static_cast<uint8_t>(in[i + 1]) << 8;
+                if (i + 2 < in.size()) v |= static_cast<uint8_t>(in[i + 2]);
+                out.push_back(kT[(v >> 18) & 63]);
+                out.push_back(kT[(v >> 12) & 63]);
+                out.push_back((i + 1 < in.size()) ? kT[(v >> 6) & 63] : '=');
+                out.push_back((i + 2 < in.size()) ? kT[v & 63] : '=');
+            }
+            return out;
+        };
+        auto build_synth_tekken_json = [&](const std::string& msb_json) -> std::string {
+            std::string j = R"({"config":{"pattern":".","num_vocab_tokens":256,"default_vocab_size":1256,"default_num_special_tokens":1000,"version":"v15"},"vocab":[)";
+            for (int b = 0; b < 256; ++b) {
+                if (b > 0) j.push_back(',');
+                std::string s(1, static_cast<char>(b));
+                j += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_enc(s) + "\"}";
+            }
+            j += R"(],"special_tokens":[)"
+                 R"({"rank":0,"token_str":"<unk>","is_control":true},)"
+                 R"({"rank":1,"token_str":"<s>","is_control":true},)"
+                 R"({"rank":2,"token_str":"</s>","is_control":true},)"
+                 R"({"rank":3,"token_str":"[INST]","is_control":true},)"
+                 R"({"rank":4,"token_str":"[/INST]","is_control":true},)"
+                 R"({"rank":5,"token_str":"[AVAILABLE_TOOLS]","is_control":true},)"
+                 R"({"rank":6,"token_str":"[/AVAILABLE_TOOLS]","is_control":true},)"
+                 R"({"rank":7,"token_str":"[TOOL_RESULTS]","is_control":true},)"
+                 R"({"rank":8,"token_str":"[/TOOL_RESULTS]","is_control":true},)"
+                 R"({"rank":9,"token_str":"[TOOL_CALLS]","is_control":true},)"
+                 R"({"rank":10,"token_str":"[IMG]","is_control":true},)"
+                 R"({"rank":11,"token_str":"<pad>","is_control":true},)"
+                 R"({"rank":12,"token_str":"[IMG_BREAK]","is_control":true},)"
+                 R"({"rank":13,"token_str":"[IMG_END]","is_control":true},)"
+                 R"({"rank":17,"token_str":"[SYSTEM_PROMPT]","is_control":true},)"
+                 R"({"rank":18,"token_str":"[/SYSTEM_PROMPT]","is_control":true},)"
+                 R"({"rank":32,"token_str":"[ARGS]","is_control":true},)"
+                 R"({"rank":33,"token_str":"[CALL_ID]","is_control":true},)"
+                 R"({"rank":34,"token_str":"[THINK]","is_control":false},)"
+                 R"({"rank":35,"token_str":"[/THINK]","is_control":false},)"
+                 R"({"rank":36,"token_str":"[MODEL_SETTINGS]","is_control":true},)"
+                 R"({"rank":37,"token_str":"[/MODEL_SETTINGS]","is_control":true})"
+                 R"(],"model_settings_builder":)" + msb_json + "}";
+            return j;
+        };
+
+        auto mc = proto::IChatToolCodec::create(ModelFamily::kNemoChonk);
+
+        // 13a. Tekken loader handles "reasoning_effort": null AND "default": null without failing!
+        {
+            TekkenTokenizer t_null;
+            CHECK(t_null.load_from_memory(build_synth_tekken_json(R"({"reasoning_effort": null})")));
+            CHECK(t_null.model_settings_config().default_reasoning_effort.empty());
+            CHECK(t_null.model_settings_config().allowed_reasoning_efforts.empty());
+
+            TekkenTokenizer t_defnull;
+            CHECK(t_defnull.load_from_memory(build_synth_tekken_json(
+                R"({"reasoning_effort": {"default": null, "accepts_none": false, "values": ["none", "high"]}})")));
+            CHECK(t_defnull.model_settings_config().default_reasoning_effort.empty());
+            CHECK_EQ(t_defnull.model_settings_config().allowed_reasoning_efforts.size(), 2u);
+
+            // Official chat-v15-default-absent: emits {"reasoning_effort": "none"}!
+            const std::string conv = R"([
+                {"role":"system","content":"S"},
+                {"role":"user","content":"U1"},
+                {"role":"assistant","content":"A1","tool_calls":[
+                    {"id":"1","function":{"name":"F1","arguments":"{}"}},
+                    {"id":"2","function":{"name":"F2","arguments":"{}"}}
+                ]},
+                {"role":"tool","tool_call_id":"2","content":"R2"},
+                {"role":"tool","call_id":"1","content":"R1"},
+                {"role":"assistant","content":"A2"},
+                {"role":"user","content":"U2"}
+            ])";
+            json::JsonValue jmsgs;
+            CHECK(json::parse(conv.data(), conv.size(), jmsgs));
+            auto r_abs = mc->render_conversation(jmsgs, t_defnull, {});
+            CHECK(r_abs.ok);
+            const std::string exp_abs =
+                "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS]"
+                "[INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>"
+                "[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]";
+            CHECK_EQ(t_defnull.decode(r_abs.unexpanded_tokens, false), exp_abs);
+
+            // Official chat-v15-default-high: emits {"reasoning_effort": "high"}!
+            TekkenTokenizer t_high;
+            CHECK(t_high.load_from_memory(build_synth_tekken_json(
+                R"({"reasoning_effort": {"default": "high", "accepts_none": false, "values": ["none", "high"]}})")));
+            auto r_hi = mc->render_conversation(jmsgs, t_high, {});
+            CHECK(r_hi.ok);
+            const std::string exp_hi =
+                "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+                "[INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>"
+                "[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2</s>[INST]U2[/INST]";
+            CHECK_EQ(t_high.decode(r_hi.unexpanded_tokens, false), exp_hi);
+
+            // Official chat-v15-call-id-slash: call_id with "/" + reasoning_effort "none"
+            const std::string conv_sl = R"([
+                {"role":"user","content":"a"},
+                {"role":"assistant","content":"","tool_calls":[{"id":"foo/bar","function":{"name":"f","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"foo/bar","content":"b"}
+            ])";
+            json::JsonValue jsl;
+            CHECK(json::parse(conv_sl.data(), conv_sl.size(), jsl));
+            auto r_sl = mc->render_conversation(jsl, t_defnull, {});
+            CHECK(r_sl.ok);
+            CHECK_EQ(t_defnull.decode(r_sl.unexpanded_tokens, false),
+                     std::string("<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS][INST]a[/INST][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]b[/TOOL_RESULTS]"));
+        }
+
+        // 13b. Inverted rstrip_spaces fix, response_format json_object/validation, continue_final_message,
+        //      tool_choice=none, consecutive user/assistant aggregation, force_img_first on tool, open [THINK] starts_in_thinking!
+        {
+            TekkenTokenizer t_nc;
+            CHECK(t_nc.load_from_memory(build_synth_tekken_json(
+                R"({"reasoning_effort": {"default": "high", "accepts_none": true, "values": ["low", "high", "max"]}})")));
+
+            // Assistant trailing spaces: PRESERVED when prefix=false, STRIPPED when prefix=true!
+            {
+                const std::string s_hist = R"([
+                    {"role":"user","content":"hi"},
+                    {"role":"assistant","content":"ok   "},
+                    {"role":"user","content":"next"}
+                ])";
+                json::JsonValue jm;
+                CHECK(json::parse(s_hist.data(), s_hist.size(), jm));
+                proto::ChatRenderOptions o; o.reasoning_effort = "none";
+                auto r = mc->render_conversation(jm, t_nc, o);
+                CHECK(r.ok);
+                CHECK_EQ(t_nc.decode(r.unexpanded_tokens, false),
+                         std::string("<s>[INST]hi[/INST]ok   </s>[INST]next[/INST]"));
+            }
+            {
+                const std::string s_pref = R"([
+                    {"role":"user","content":"hi"},
+                    {"role":"assistant","content":"answer   "}
+                ])";
+                json::JsonValue jm;
+                CHECK(json::parse(s_pref.data(), s_pref.size(), jm));
+                proto::ChatRenderOptions o; o.reasoning_effort = "none"; o.continue_final_message = true;
+                auto r = mc->render_conversation(jm, t_nc, o);
+                CHECK(r.ok);
+                CHECK_EQ(t_nc.decode(r.unexpanded_tokens, false),
+                         std::string("<s>[INST]hi[/INST]answer")); // stripped + NO </s>!
+            }
+            // Open [THINK] prefix -> starts_in_thinking == true and parser resumes in Reasoning!
+            {
+                const std::string s_th = R"([
+                    {"role":"user","content":"solve"},
+                    {"role":"assistant","prefix":true,"content":[{"type":"thinking","thinking":"step 1","closed":false}]}
+                ])";
+                json::JsonValue jm;
+                CHECK(json::parse(s_th.data(), s_th.size(), jm));
+                proto::ChatRenderOptions o; o.reasoning_effort = "none";
+                auto r = mc->render_conversation(jm, t_nc, o);
+                CHECK(r.ok);
+                CHECK(r.starts_in_thinking);
+                CHECK_EQ(t_nc.decode(r.unexpanded_tokens, false),
+                         std::string("<s>[INST]solve[/INST][THINK]step 1"));
+                auto sp = mc->create_stream_parser(t_nc, o, r.starts_in_thinking, 1);
+                auto d1 = sp->push_text(" step 2[/THINK]Final");
+                auto d2 = sp->finish();
+                CHECK_EQ(d1.reasoning_delta + d2.reasoning_delta, std::string(" step 2"));
+                CHECK_EQ(d1.content_delta + d2.content_delta, std::string("Final"));
+            }
+            // response_format json_object + strict json_schema validation + tools missing parameters -> {} + tool_choice="none"
+            {
+                auto parse_sv = [](std::string_view sv, json::JsonValue& out) {
+                    return json::parse(sv.data(), sv.size(), out);
+                };
+                json::JsonValue jm, rf_obj, rf_bad, rf_noschema, jtools, tc_none;
+                CHECK(parse_sv(R"([{"role":"user","content":"hi"}])", jm));
+                CHECK(parse_sv(R"({"type":"json_object"})", rf_obj));
+                CHECK(parse_sv(R"({"type":"xml_invalid"})", rf_bad));
+                CHECK(parse_sv(R"({"type":"json_schema","json_schema":{"name":"x"}})", rf_noschema));
+                CHECK(parse_sv(R"([{"type":"function","function":{"name":"ping"}}])", jtools));
+                CHECK(parse_sv(R"("none")", tc_none));
+
+                proto::ChatRenderOptions o;
+                o.reasoning_effort = "none";
+                o.response_format = &rf_obj;
+                o.tools = &jtools;
+                auto r1 = mc->render_conversation(jm, t_nc, o);
+                CHECK(r1.ok);
+                const std::string s1 = t_nc.decode(r1.unexpanded_tokens, false);
+                CHECK(s1.find("\"parameters\": {}") != std::string::npos);
+                CHECK(s1.find("[MODEL_SETTINGS]{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}}[/MODEL_SETTINGS]") != std::string::npos);
+
+                // tool_choice="none" suppresses [AVAILABLE_TOOLS]!
+                o.tool_choice = &tc_none;
+                auto r_tcnone = mc->render_conversation(jm, t_nc, o);
+                CHECK(r_tcnone.ok);
+                CHECK(t_nc.decode(r_tcnone.unexpanded_tokens, false).find("[AVAILABLE_TOOLS]") == std::string::npos);
+
+                // Invalid response_format rejected!
+                o.response_format = &rf_bad;
+                CHECK(!mc->render_conversation(jm, t_nc, o).ok);
+                o.response_format = &rf_noschema;
+                CHECK(!mc->render_conversation(jm, t_nc, o).ok);
+            }
+            // Consecutive user & assistant aggregation + force_img_first on role="tool"!
+            {
+                const std::string s_agg = R"([
+                    {"role":"user","content":"U1"},
+                    {"role":"user","content":"U2"},
+                    {"role":"assistant","content":"A1"},
+                    {"role":"assistant","content":"A2","tool_calls":[{"id":"c1","function":{"name":"fn","arguments":"{}"}}]},
+                    {"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"caption"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}
+                ])";
+                json::JsonValue jm;
+                CHECK(json::parse(s_agg.data(), s_agg.size(), jm));
+                proto::ChatRenderOptions o; o.reasoning_effort = "none";
+                auto r = mc->render_conversation(jm, t_nc, o);
+                CHECK(r.ok);
+                CHECK_EQ(t_nc.decode(r.unexpanded_tokens, false),
+                         std::string("<s>[INST]U1\n\nU2[/INST]A1\n\nA2[TOOL_CALLS]fn[ARGS]{}</s>[TOOL_RESULTS][IMG]caption[/TOOL_RESULTS]"));
+            }
+            // MistralStreamParser: legacy JSON array, empty tool name rejection, [THINK] inside ToolArgs preserved!
+            {
+                proto::ChatRenderOptions o;
+                // Legacy JSON array
+                auto sp1 = mc->create_stream_parser(t_nc, o, false, 1);
+                (void)sp1->push_text("[TOOL_CALLS][{\"name\":\"alpha\",\"arguments\":{\"k\":1}},{\"name\":\"beta\",\"arguments\":{}}]");
+                (void)sp1->finish();
+                CHECK_EQ(sp1->parsed_calls().size(), 2u);
+                if (sp1->parsed_calls().size() == 2u) {
+                    CHECK_EQ(sp1->parsed_calls()[0].name, std::string("alpha"));
+                    CHECK_EQ(sp1->parsed_calls()[1].name, std::string("beta"));
+                }
+                // Empty tool name [TOOL_CALLS][ARGS]{} rejected cleanly
+                auto sp2 = mc->create_stream_parser(t_nc, o, false, 1);
+                (void)sp2->push_text("[TOOL_CALLS][ARGS]{}");
+                (void)sp2->finish();
+                CHECK(!sp2->has_tool_calls());
+                // Literal [THINK] inside ToolArgs MUST NOT be eaten!
+                auto sp3 = mc->create_stream_parser(t_nc, o, false, 1);
+                (void)sp3->push_text("[TOOL_CALLS]echo[ARGS]{\"msg\":\"hi [THINK]x[/THINK]\"}");
+                (void)sp3->finish();
+                CHECK_EQ(sp3->parsed_calls().size(), 1u);
+                if (!sp3->parsed_calls().empty()) {
+                    CHECK_EQ(sp3->parsed_calls()[0].arguments, std::string("{\"msg\":\"hi [THINK]x[/THINK]\"}"));
+                }
             }
         }
     }

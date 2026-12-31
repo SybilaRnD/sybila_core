@@ -113,7 +113,11 @@ void parse_nemochonk_params(const JsonValue& root, ModelManifest& out) {
     if (const auto* v = root.get("vocab_size"))              out.vocab_size = v->as_int(262144);
     if (const auto* v = root.get("dim"))                     out.hidden_size = v->as_int(3072);
     if (const auto* v = root.get("n_layers"))                out.num_layers = v->as_int(72);
-    if (const auto* v = root.get("max_position_embeddings")) out.max_position_embeddings = v->as_int(1048576);
+    if (const auto* v = root.get("max_position_embeddings")) {
+        out.max_position_embeddings = v->as_int(1048576);
+    } else if (const auto* v2 = root.get("max_seq_len")) {
+        out.max_position_embeddings = v2->as_int(1048576);
+    }
     if (const auto* v = root.get("norm_eps"))                out.rms_norm_eps = v->as_float(1.0e-5f);
     if (const auto* v = root.get("rope_theta"))              out.rope_theta = v->as_float(10000.0f);
     if (const auto* v = root.get("tied_embeddings"))         out.tied_embeddings = v->as_bool(false);
@@ -268,6 +272,7 @@ void parse_qwen4_config(const JsonValue& root, ModelManifest& out) {
     if (const auto* v = tc.get("indexer_head_dim"))              q4.qsa_idx_head_dim = v->as_int(128);
     if (const auto* v = tc.get("num_experts"))                   q4.num_experts = v->as_int(256);
     if (const auto* v = tc.get("num_experts_per_tok"))           q4.num_experts_per_tok = v->as_int(8);
+    if (const auto* v = tc.get("norm_topk_prob"))                q4.norm_topk_prob = v->as_bool(true);
     if (const auto* v = tc.get("moe_intermediate_size"))         q4.moe_inter_size = v->as_int(512);
     if (const auto* v = tc.get("shared_expert_intermediate_size")) q4.shared_inter_size = v->as_int(512);
     if (const auto* v = tc.get("ngram_size"))                    q4.ple_ngram_size = v->as_int(3);

@@ -919,50 +919,70 @@ bool compute_dsv41_resized_grid(
         if (err) *err = "Invalid DSV4.1 image dimensions";
         return false;
     }
-    const int64_t factor_i = static_cast<int64_t>(patch_size) * static_cast<int64_t>(downsample_ratio);
-    const int64_t capped_max_tok = std::clamp<int64_t>(max_image_tokens, 1, 65536);
-    const double factor = static_cast<double>(factor_i);
-    const double max_px = static_cast<double>(capped_max_tok) * factor * factor;
-    const double min_px = std::min(max_px, static_cast<double>(std::clamp<int64_t>(min_pixels, 0, kVisionMaxImagePixelsCap)));
+    const int64_t p         = static_cast<int64_t>(patch_size);
+    const int64_t ds        = static_cast<int64_t>(downsample_ratio);
+    const int64_t cell      = p * ds;
+    const int64_t max_n_tok = std::clamp<int64_t>(max_image_tokens, 4, 65536);
+    const double  min_px    = static_cast<double>(std::clamp<int64_t>(min_pixels, 0, kVisionMaxImagePixelsCap));
 
-    const double w = static_cast<double>(orig_w);
-    const double h = static_cast<double>(orig_h);
-    double h_bar = std::max(1.0, std::round(h / factor)) * factor;
-    double w_bar = std::max(1.0, std::round(w / factor)) * factor;
-    if (h_bar * w_bar > max_px) {
-        double beta = std::sqrt((h * w) / max_px);
-        h_bar = std::max(1.0, std::floor(h / beta / factor)) * factor;
-        w_bar = std::max(1.0, std::floor(w / beta / factor)) * factor;
-    } else if (h_bar * w_bar < min_px) {
-        double beta = std::sqrt(min_px / (h * w));
-        h_bar = std::max(1.0, std::ceil(h / factor * beta)) * factor;
-        w_bar = std::max(1.0, std::ceil(w / factor * beta)) * factor;
+    // Official plan_image_grid: upscale tiny images to min_pixels, then ceil to patch_size (mod 14).
+    int64_t w = orig_w;
+    int64_t h = orig_h;
+    if (min_px > 0.0 && static_cast<double>(w) * static_cast<double>(h) < min_px) {
+        const double ratio = std::sqrt(min_px / (static_cast<double>(w) * static_cast<double>(h)));
+        w = std::max<int64_t>(1, static_cast<int64_t>(static_cast<double>(w) * ratio));
+        h = std::max<int64_t>(1, static_cast<int64_t>(static_cast<double>(h) * ratio));
     }
-    const double gh_d = std::clamp(std::round(h_bar / factor), 1.0, static_cast<double>(capped_max_tok));
-    const double gw_d = std::clamp(std::round(w_bar / factor), 1.0, static_cast<double>(capped_max_tok));
-    int64_t gh = static_cast<int64_t>(gh_d);
-    int64_t gw = static_cast<int64_t>(gw_d);
-    if (gh * gw > capped_max_tok) {
-        // Direct O(1) scale-down before fine-tuning loop (prevents O(N) hang!)
-        const double s = std::sqrt(static_cast<double>(capped_max_tok) / static_cast<double>(gh * gw));
-        gh = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(static_cast<double>(gh) * s)));
-        gw = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(static_cast<double>(gw) * s)));
+
+    auto ceil_div = [](int64_t a, int64_t b) -> int64_t {
+        return (a + b - 1) / b;
+    };
+    int64_t best_w = ceil_div(w, p) * p;
+    int64_t best_h = ceil_div(h, p) * p;
+
+    auto calc_llm_grid = [&](int64_t bh, int64_t bw, int64_t& lh, int64_t& lw) {
+        lh = std::max<int64_t>(1, ceil_div(bh / p, ds));
+        lw = std::max<int64_t>(1, ceil_div(bw / p, ds));
+    };
+    auto calc_num_toks = [](int64_t lh, int64_t lw) -> int64_t {
+        return lh * (lw + 1) + 2;
+    };
+
+    int64_t n_llm_h = 0, n_llm_w = 0;
+    calc_llm_grid(best_h, best_w, n_llm_h, n_llm_w);
+
+    // Official safe_resize + solve_resize_ratio: enforce n_llm_h * (n_llm_w + 1) + 2 <= max_n_tok.
+    if (calc_num_toks(n_llm_h, n_llm_w) > max_n_tok) {
+        const double r       = static_cast<double>(h) / static_cast<double>(w);
+        const double max_w_f = std::sqrt(static_cast<double>(max_n_tok - 2) / r + 0.25) - 0.5;
+        const double max_h_f = max_w_f * r;
+        if (max_w_f < 1.0) {
+            best_h = std::max<int64_t>(1, (max_n_tok - 2) / 2) * cell;
+            best_w = cell;
+        } else if (max_h_f < 1.0) {
+            best_h = cell;
+            best_w = std::max<int64_t>(1, max_n_tok - 3) * cell;
+        } else {
+            const double beta = std::min(
+                std::floor(max_w_f) * static_cast<double>(cell) / static_cast<double>(w),
+                std::floor(max_h_f) * static_cast<double>(cell) / static_cast<double>(h));
+            best_h = std::max<int64_t>(1, static_cast<int64_t>(std::floor(static_cast<double>(h) * beta / static_cast<double>(p)))) * p;
+            best_w = std::max<int64_t>(1, static_cast<int64_t>(std::floor(static_cast<double>(w) * beta / static_cast<double>(p)))) * p;
+        }
+        calc_llm_grid(best_h, best_w, n_llm_h, n_llm_w);
     }
-    while (gh * gw > capped_max_tok && (gh > 1 || gw > 1)) {
-        if (gh >= gw && gh > 1) --gh;
-        else if (gw > 1) --gw;
-        else break;
-    }
-    if (gh * static_cast<int64_t>(downsample_ratio) > kVisionMaxImageDim ||
-        gw * static_cast<int64_t>(downsample_ratio) > kVisionMaxImageDim) {
+
+    const int64_t n_vit_h = best_h / p;
+    const int64_t n_vit_w = best_w / p;
+    if (n_vit_h <= 0 || n_vit_w <= 0 || n_vit_h > kVisionMaxImageDim || n_vit_w > kVisionMaxImageDim) {
         if (err) *err = "Resized DSV4.1 grid exceeds dimension limit";
         return false;
     }
     out_grid.grid_t   = 1;
-    out_grid.merged_h = static_cast<int>(gh);
-    out_grid.merged_w = static_cast<int>(gw);
-    out_grid.grid_h   = static_cast<int>(gh * static_cast<int64_t>(downsample_ratio));
-    out_grid.grid_w   = static_cast<int>(gw * static_cast<int64_t>(downsample_ratio));
+    out_grid.grid_h   = static_cast<int>(n_vit_h);
+    out_grid.grid_w   = static_cast<int>(n_vit_w);
+    out_grid.merged_h = static_cast<int>(n_llm_h);
+    out_grid.merged_w = static_cast<int>(n_llm_w);
     return true;
 }
 

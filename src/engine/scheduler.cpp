@@ -772,6 +772,8 @@ struct SybilaEngine::SchedulerImpl {
                                          3ULL * sizeof(int64_t), hipMemcpyHostToDevice, st);
                     (void)hipMemcpyAsync(ar.step_rope_delta_dev, &sl.rope_delta, sizeof(int64_t),
                                          hipMemcpyHostToDevice, st);
+                    (void)hipMemcpyAsync(ar.mtp_rope_delta_dev, &sl.rope_delta, sizeof(int64_t),
+                                         hipMemcpyHostToDevice, st);
                 }
 
                 for (int dk = 0; dk < K; ++dk) {
@@ -973,12 +975,13 @@ struct SybilaEngine::SchedulerImpl {
                 std::vector<int64_t> h_pos;
                 std::vector<int64_t> h_kv;
                 std::vector<int32_t> h_treq;
+                std::vector<int64_t> h_deltas;
+                std::vector<int64_t> h_mtp_deltas;
                 int     nb               = 0;
                 int     max_step_ctx     = 0;
                 int     sparse_mode      = 0;
                 bool    any_stoch_or_pen = false;
                 bool    any_mrope        = false;
-                int64_t delta0           = 0;
             };
             std::vector<MicroBatch> mbs(static_cast<size_t>(M));
             for (int m = 0; m < M; ++m) {
@@ -992,24 +995,26 @@ struct SybilaEngine::SchedulerImpl {
                 mb.h_pos.assign(static_cast<size_t>(mb.nb * qlen), 0);
                 mb.h_kv.assign(static_cast<size_t>(mb.nb * qlen), -1);
                 mb.h_treq.assign(static_cast<size_t>(mb.nb * qlen), 0);
+                mb.h_deltas.assign(static_cast<size_t>(mb.nb * qlen), 0);
+                mb.h_mtp_deltas.assign(static_cast<size_t>(mb.nb), 0);
                 int mb_max_c = 0;
                 for (int r = 0; r < mb.nb; ++r) {
                     const auto& sl = slots[static_cast<size_t>(mb.slot_ids[static_cast<size_t>(r)])];
                     mb.h_rslots[static_cast<size_t>(r)] = sl.slot_id;
                     if (!sl.sampling.is_pure_greedy()) mb.any_stoch_or_pen = true;
-                    if (sl.has_mrope) {
-                        mb.any_mrope = true;
-                        if (r == 0) mb.delta0 = sl.rope_delta;
-                    }
+                    const int64_t r_delta = sl.has_mrope ? sl.rope_delta : 0;
+                    if (sl.has_mrope) mb.any_mrope = true;
+                    mb.h_mtp_deltas[static_cast<size_t>(r)] = r_delta;
                     if (sl.cur_seq_len > mb_max_c) mb_max_c = sl.cur_seq_len;
                     mb.h_ids[static_cast<size_t>(r * qlen)] = sl.next_anchor;
                     for (int dk = 0; dk < eff_k; ++dk) {
                         mb.h_ids[static_cast<size_t>(r * qlen + 1 + dk)] = sl.pending_drafts[dk];
                     }
                     for (int j = 0; j < qlen; ++j) {
-                        mb.h_pos[static_cast<size_t>(r * qlen + j)]  = static_cast<int64_t>(sl.cur_seq_len + j);
-                        mb.h_kv[static_cast<size_t>(r * qlen + j)]   = phys_kv_slot(eng.kv_pool_, sl.slot_id, sl.cur_seq_len + j);
-                        mb.h_treq[static_cast<size_t>(r * qlen + j)] = sl.slot_id;
+                        mb.h_pos[static_cast<size_t>(r * qlen + j)]    = static_cast<int64_t>(sl.cur_seq_len + j);
+                        mb.h_kv[static_cast<size_t>(r * qlen + j)]     = phys_kv_slot(eng.kv_pool_, sl.slot_id, sl.cur_seq_len + j);
+                        mb.h_treq[static_cast<size_t>(r * qlen + j)]   = sl.slot_id;
+                        mb.h_deltas[static_cast<size_t>(r * qlen + j)] = r_delta;
                     }
                 }
                 mb.max_step_ctx = compute_max_step_ctx(mb_max_c, eff_k);
@@ -1034,8 +1039,10 @@ struct SybilaEngine::SchedulerImpl {
                 (void)hipMemcpyAsync(ar.step_tok_req_slot, mb.h_treq.data(),
                                      mb.h_treq.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
                 if (mb.any_mrope) {
-                    (void)hipMemcpyAsync(ar.step_rope_delta_dev, &mb.delta0, sizeof(int64_t),
-                                         hipMemcpyHostToDevice, st);
+                    (void)hipMemcpyAsync(ar.step_rope_delta_dev, mb.h_deltas.data(),
+                                         mb.h_deltas.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                    (void)hipMemcpyAsync(ar.mtp_rope_delta_dev, mb.h_mtp_deltas.data(),
+                                         mb.h_mtp_deltas.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
                 }
             };
 
@@ -1192,27 +1199,33 @@ struct SybilaEngine::SchedulerImpl {
         std::vector<int64_t> h_pos(static_cast<size_t>(B * qlen), 0);
         std::vector<int64_t> h_kv(static_cast<size_t>(B * qlen), -1);
         std::vector<int32_t> h_treq(static_cast<size_t>(B * qlen), 0);
-        int64_t delta0 = 0;
+        std::vector<int64_t> h_deltas(static_cast<size_t>(B * qlen), 0);
+        std::vector<int64_t> h_mtp_deltas(static_cast<size_t>(B), 0);
 
         for (int r = 0; r < B; ++r) {
             const auto& sl = slots[static_cast<size_t>(dec_slots[static_cast<size_t>(r)])];
             h_rslots[static_cast<size_t>(r)] = sl.slot_id;
-            if (sl.has_mrope && r == 0) delta0 = sl.rope_delta;
+            const int64_t r_delta = sl.has_mrope ? sl.rope_delta : 0;
+            h_mtp_deltas[static_cast<size_t>(r)] = r_delta;
             h_ids[static_cast<size_t>(r * qlen)] = sl.next_anchor;
             for (int dk = 0; dk < eff_k; ++dk) {
                 h_ids[static_cast<size_t>(r * qlen + 1 + dk)] = sl.pending_drafts[dk];
             }
             for (int j = 0; j < qlen; ++j) {
-                h_pos[static_cast<size_t>(r * qlen + j)]  = static_cast<int64_t>(sl.cur_seq_len + j);
-                h_kv[static_cast<size_t>(r * qlen + j)]   = phys_kv_slot(eng.kv_pool_, sl.slot_id, sl.cur_seq_len + j);
-                h_treq[static_cast<size_t>(r * qlen + j)] = sl.slot_id;
+                h_pos[static_cast<size_t>(r * qlen + j)]    = static_cast<int64_t>(sl.cur_seq_len + j);
+                h_kv[static_cast<size_t>(r * qlen + j)]     = phys_kv_slot(eng.kv_pool_, sl.slot_id, sl.cur_seq_len + j);
+                h_treq[static_cast<size_t>(r * qlen + j)]   = sl.slot_id;
+                h_deltas[static_cast<size_t>(r * qlen + j)] = r_delta;
             }
         }
 
         const uint64_t zero64 = 0ULL;
         eng.ctx_.parallel_for_ranks([&](int rank) {
             auto& ar = eng.ctx_.arena[rank];
-            const hipStream_t st = eng.ctx_.main_streams[rank];
+            const hipStream_t st =
+                (use_dec_st && eng.ctx_.main_dec_streams[rank])
+                    ? eng.ctx_.main_dec_streams[rank]
+                    : eng.ctx_.main_streams[rank];
             (void)hipMemcpyAsync(ar.step_req_slots, h_rslots.data(),
                                  h_rslots.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
             (void)hipMemcpyAsync(ar.step_input_ids, h_ids.data(),
@@ -1224,8 +1237,10 @@ struct SybilaEngine::SchedulerImpl {
             (void)hipMemcpyAsync(ar.step_tok_req_slot, h_treq.data(),
                                  h_treq.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
             if (any_mrope) {
-                (void)hipMemcpyAsync(ar.step_rope_delta_dev, &delta0, sizeof(int64_t),
-                                     hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_rope_delta_dev, h_deltas.data(),
+                                     h_deltas.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.mtp_rope_delta_dev, h_mtp_deltas.data(),
+                                     h_mtp_deltas.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
             }
             (void)hipMemcpyAsync(ar.dev_ring_seq, &zero64, sizeof(uint64_t), hipMemcpyHostToDevice, st);
             if (rank == root) {

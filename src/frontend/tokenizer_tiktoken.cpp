@@ -303,9 +303,19 @@ inline bool is_unicode_number(uint32_t cp) {
     if (cp < 0x80u) return false;
     if (cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B9u || (cp >= 0x00BCu && cp <= 0x00BEu)) return true;
     if ((cp >= 0x0660u && cp <= 0x0669u) || (cp >= 0x06F0u && cp <= 0x06F9u)) return true;
-    if ((cp >= 0x0966u && cp <= 0x096Fu) || (cp >= 0x09E6u && cp <= 0x09EFu)) return true;
-    if ((cp >= 0x0E50u && cp <= 0x0E59u) || (cp >= 0xFF10u && cp <= 0xFF19u)) return true;
-    if (cp >= 0x2150u && cp <= 0x2189u) return true;
+    if ((cp >= 0x0966u && cp <= 0x096Fu) || (cp >= 0x09E6u && cp <= 0x09EFu) ||
+        (cp >= 0x0A66u && cp <= 0x0A6Fu) || (cp >= 0x0AE6u && cp <= 0x0AEFu) ||
+        (cp >= 0x0B66u && cp <= 0x0B6Fu) || (cp >= 0x0BE6u && cp <= 0x0BEFu) ||
+        (cp >= 0x0C66u && cp <= 0x0C6Fu) || (cp >= 0x0CE6u && cp <= 0x0CEFu) ||
+        (cp >= 0x0D66u && cp <= 0x0D6Fu) || (cp >= 0x0DE6u && cp <= 0x0DEFu)) return true;
+    if ((cp >= 0x0E50u && cp <= 0x0E59u) || (cp >= 0x0ED0u && cp <= 0x0ED9u) ||
+        (cp >= 0x0F20u && cp <= 0x0F33u) || (cp >= 0x1040u && cp <= 0x1049u) ||
+        (cp >= 0x17E0u && cp <= 0x17E9u)) return true;
+    if (cp == 0x2070u || (cp >= 0x2074u && cp <= 0x2079u) || (cp >= 0x2080u && cp <= 0x2089u)) return true;
+    if ((cp >= 0x2150u && cp <= 0x2189u) || (cp >= 0x2460u && cp <= 0x249Bu) ||
+        (cp >= 0x24EAu && cp <= 0x24FFu)) return true;
+    if (cp == 0x3007u || (cp >= 0xFF10u && cp <= 0xFF19u) ||
+        (cp >= 0x1D7CEu && cp <= 0x1D7FFu)) return true;
     return false;
 }
 
@@ -313,13 +323,42 @@ inline bool is_unicode_mark(uint32_t cp) {
     if (cp < 0x300u) return false;
     return (cp >= 0x0300u && cp <= 0x036Fu) ||
            (cp >= 0x0483u && cp <= 0x0489u) ||
-           (cp >= 0x0591u && cp <= 0x05BDu) ||
-           (cp >= 0x064Bu && cp <= 0x065Fu) ||
+           (cp >= 0x0591u && cp <= 0x05BDu) || cp == 0x05BFu || cp == 0x05C1u || cp == 0x05C2u ||
+           cp == 0x05C4u || cp == 0x05C5u || cp == 0x05C7u ||
+           (cp >= 0x0610u && cp <= 0x061Au) || (cp >= 0x064Bu && cp <= 0x065Fu) || cp == 0x0670u ||
+           (cp >= 0x06D6u && cp <= 0x06DCu) || (cp >= 0x06DFu && cp <= 0x06E4u) ||
+           cp == 0x06E7u || cp == 0x06E8u || (cp >= 0x06EAu && cp <= 0x06EDu) ||
+           (cp >= 0x0900u && cp <= 0x0903u) || (cp >= 0x093Au && cp <= 0x094Fu) ||
+           (cp >= 0x0951u && cp <= 0x0957u) || (cp >= 0x0962u && cp <= 0x0963u) ||
+           (cp >= 0x0981u && cp <= 0x0983u) || cp == 0x09BCu || (cp >= 0x09BEu && cp <= 0x09CDu) ||
+           cp == 0x09D7u || (cp >= 0x09E2u && cp <= 0x09E3u) ||
+           (cp >= 0x0A01u && cp <= 0x0A03u) || (cp >= 0x0A3Cu && cp <= 0x0A51u) ||
+           (cp >= 0x0A70u && cp <= 0x0A71u) ||
+           (cp >= 0x0A81u && cp <= 0x0A83u) || (cp >= 0x0ABCu && cp <= 0x0ACDu) ||
+           (cp >= 0x0B01u && cp <= 0x0B03u) || (cp >= 0x0B3Cu && cp <= 0x0B57u) ||
+           cp == 0x0B82u || (cp >= 0x0BBEu && cp <= 0x0BCDu) || cp == 0x0BD7u ||
+           (cp >= 0x0C00u && cp <= 0x0C04u) || (cp >= 0x0C3Eu && cp <= 0x0C56u) ||
+           (cp >= 0x0C81u && cp <= 0x0C83u) || (cp >= 0x0CBCu && cp <= 0x0CD6u) ||
+           (cp >= 0x0D00u && cp <= 0x0D03u) || (cp >= 0x0D3Bu && cp <= 0x0D4Du) || cp == 0x0D57u ||
+           (cp >= 0x0D81u && cp <= 0x0D83u) || (cp >= 0x0DCAu && cp <= 0x0DDFu) ||
+           (cp >= 0x0DF2u && cp <= 0x0DF3u) ||
+           cp == 0x0E31u || (cp >= 0x0E34u && cp <= 0x0E3Au) || (cp >= 0x0E47u && cp <= 0x0E4Eu) ||
+           cp == 0x0EB1u || (cp >= 0x0EB4u && cp <= 0x0EBCu) || (cp >= 0x0EC8u && cp <= 0x0ECEu) ||
+           (cp >= 0x0F18u && cp <= 0x0F19u) || cp == 0x0F35u || cp == 0x0F37u || cp == 0x0F39u ||
+           (cp >= 0x0F3Eu && cp <= 0x0F3Fu) || (cp >= 0x0F71u && cp <= 0x0F84u) ||
+           (cp >= 0x0F86u && cp <= 0x0F87u) || (cp >= 0x0F8Du && cp <= 0x0FBCu) ||
+           (cp >= 0x102Bu && cp <= 0x103Eu) || (cp >= 0x1056u && cp <= 0x1059u) ||
+           (cp >= 0x105Eu && cp <= 0x1060u) || (cp >= 0x1062u && cp <= 0x1064u) ||
+           (cp >= 0x1067u && cp <= 0x106Du) || (cp >= 0x1071u && cp <= 0x1074u) ||
+           (cp >= 0x1082u && cp <= 0x108Du) ||
+           (cp >= 0x1712u && cp <= 0x1715u) || (cp >= 0x17B4u && cp <= 0x17D3u) || cp == 0x17DDu ||
            (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
            (cp >= 0x1DC0u && cp <= 0x1DFFu) ||
            (cp >= 0x20D0u && cp <= 0x20FFu) ||
+           cp == 0x3099u || cp == 0x309Au ||
            (cp >= 0xFE00u && cp <= 0xFE0Fu) ||
-           (cp >= 0xFE20u && cp <= 0xFE2Fu);
+           (cp >= 0xFE20u && cp <= 0xFE2Fu) ||
+           (cp >= 0xE0100u && cp <= 0xE01EFu);
 }
 
 inline bool is_unicode_letter(uint32_t cp) {
@@ -331,23 +370,55 @@ inline bool is_unicode_letter(uint32_t cp) {
         (cp >= 0x02C6u && cp <= 0x02D1u) || (cp >= 0x02E0u && cp <= 0x02E4u)) {
         return true;
     }
-    if ((cp >= 0x0370u && cp <= 0x0377u) || (cp >= 0x037Au && cp <= 0x037Du) ||
-        (cp >= 0x0386u && cp <= 0x03FFu) || (cp >= 0x0400u && cp <= 0x052Fu) ||
+    if ((cp >= 0x0370u && cp <= 0x0377u) || (cp >= 0x037Au && cp <= 0x037Du) || cp == 0x037Fu ||
+        cp == 0x0386u || (cp >= 0x0388u && cp <= 0x038Au) || cp == 0x038Cu ||
+        (cp >= 0x038Eu && cp <= 0x03A1u) || (cp >= 0x03A3u && cp <= 0x03F5u) ||
+        (cp >= 0x03F7u && cp <= 0x03FFu) ||
+        (cp >= 0x0400u && cp <= 0x0481u) || (cp >= 0x048Au && cp <= 0x052Fu) ||
         (cp >= 0x0531u && cp <= 0x0556u) || (cp >= 0x0560u && cp <= 0x0588u) ||
-        (cp >= 0x05D0u && cp <= 0x05EAu) || (cp >= 0x0620u && cp <= 0x064Au) ||
-        (cp >= 0x066Eu && cp <= 0x06D5u) || (cp >= 0x0904u && cp <= 0x0939u) ||
-        (cp >= 0x0958u && cp <= 0x0961u) || (cp >= 0x0985u && cp <= 0x09B9u) ||
+        (cp >= 0x05D0u && cp <= 0x05EAu) || (cp >= 0x05EFu && cp <= 0x05F2u) ||
+        (cp >= 0x0620u && cp <= 0x064Au) || (cp >= 0x066Eu && cp <= 0x066Fu) ||
+        (cp >= 0x0671u && cp <= 0x06D3u) || cp == 0x06D5u || (cp >= 0x06E5u && cp <= 0x06E6u) ||
+        (cp >= 0x06EEu && cp <= 0x06EFu) || (cp >= 0x06FAu && cp <= 0x06FCu) || cp == 0x06FFu ||
+        (cp >= 0x0750u && cp <= 0x077Fu) || (cp >= 0x08A0u && cp <= 0x08FFu) ||
+        (cp >= 0x0904u && cp <= 0x0939u) || cp == 0x093Du || cp == 0x0950u ||
+        (cp >= 0x0958u && cp <= 0x0961u) || (cp >= 0x0971u && cp <= 0x0980u) ||
+        (cp >= 0x0985u && cp <= 0x09B9u) || cp == 0x09BDu || cp == 0x09CEu ||
+        (cp >= 0x09DCu && cp <= 0x09DFu) || (cp >= 0x09F0u && cp <= 0x09F1u) ||
+        (cp >= 0x0A05u && cp <= 0x0A39u) || (cp >= 0x0A59u && cp <= 0x0A5Eu) ||
+        (cp >= 0x0A72u && cp <= 0x0A74u) || (cp >= 0x0A85u && cp <= 0x0AB9u) ||
+        cp == 0x0ABDu || cp == 0x0AD0u || (cp >= 0x0AE0u && cp <= 0x0AE1u) ||
+        (cp >= 0x0B05u && cp <= 0x0B39u) || cp == 0x0B3Du || (cp >= 0x0B5Cu && cp <= 0x0B61u) ||
+        cp == 0x0B71u || (cp >= 0x0B83u && cp <= 0x0BB9u) || cp == 0x0BD0u ||
+        (cp >= 0x0C05u && cp <= 0x0C39u) || cp == 0x0C3Du || (cp >= 0x0C58u && cp <= 0x0C61u) ||
+        (cp >= 0x0C85u && cp <= 0x0CB9u) || cp == 0x0CBDu || cp == 0x0CDEu ||
+        (cp >= 0x0CE0u && cp <= 0x0CE1u) || (cp >= 0x0D05u && cp <= 0x0D3Au) ||
+        cp == 0x0D3Du || cp == 0x0D4Eu || (cp >= 0x0D54u && cp <= 0x0D61u) ||
+        (cp >= 0x0D7Au && cp <= 0x0D7Fu) || (cp >= 0x0D85u && cp <= 0x0DC6u) ||
         (cp >= 0x0E01u && cp <= 0x0E30u) || (cp >= 0x0E32u && cp <= 0x0E33u) ||
-        (cp >= 0x0E40u && cp <= 0x0E46u) || (cp >= 0x10A0u && cp <= 0x10FFu) ||
-        (cp >= 0x1100u && cp <= 0x11FFu) || (cp >= 0x1E00u && cp <= 0x1EFFu)) {
+        (cp >= 0x0E40u && cp <= 0x0E46u) || (cp >= 0x0E81u && cp <= 0x0EB0u) ||
+        (cp >= 0x0EB2u && cp <= 0x0EB3u) || cp == 0x0EBDu || (cp >= 0x0EC0u && cp <= 0x0EC6u) ||
+        (cp >= 0x0EDCu && cp <= 0x0EDFu) || cp == 0x0F00u || (cp >= 0x0F40u && cp <= 0x0F6Cu) ||
+        (cp >= 0x0F88u && cp <= 0x0F8Cu) || (cp >= 0x1000u && cp <= 0x102Au) || cp == 0x103Fu ||
+        (cp >= 0x1050u && cp <= 0x1055u) || (cp >= 0x105Au && cp <= 0x105Du) || cp == 0x1061u ||
+        (cp >= 0x1065u && cp <= 0x1066u) || (cp >= 0x106Eu && cp <= 0x1070u) ||
+        (cp >= 0x1075u && cp <= 0x1081u) || cp == 0x108Eu ||
+        (cp >= 0x10A0u && cp <= 0x10FFu) || (cp >= 0x1100u && cp <= 0x11FFu) ||
+        (cp >= 0x1200u && cp <= 0x137Fu) || (cp >= 0x13A0u && cp <= 0x13FDu) ||
+        (cp >= 0x1780u && cp <= 0x17B3u) || cp == 0x17D7u || cp == 0x17DCu ||
+        (cp >= 0x1E00u && cp <= 0x1EFFu) || (cp >= 0x1F00u && cp <= 0x1FFFu)) {
         return true;
     }
-    if ((cp >= 0x3041u && cp <= 0x3096u) || (cp >= 0x30A1u && cp <= 0x30FAu) ||
+    if (cp == 0x3005u || cp == 0x3006u || (cp >= 0x3031u && cp <= 0x3035u) ||
+        (cp >= 0x303Bu && cp <= 0x303Cu) || (cp >= 0x3041u && cp <= 0x3096u) ||
+        (cp >= 0x309Du && cp <= 0x309Fu) || (cp >= 0x30A1u && cp <= 0x30FAu) ||
+        cp == 0x30FCu || (cp >= 0x30FDu && cp <= 0x30FFu) ||
         (cp >= 0x3105u && cp <= 0x312Fu) || (cp >= 0x3131u && cp <= 0x318Eu) ||
         (cp >= 0x3400u && cp <= 0x4DBFu) || (cp >= 0x4E00u && cp <= 0x9FFFu) ||
         (cp >= 0xAC00u && cp <= 0xD7AFu) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
         (cp >= 0xFF21u && cp <= 0xFF3Au) || (cp >= 0xFF41u && cp <= 0xFF5Au) ||
-        (cp >= 0xFF66u && cp <= 0xFFDCu) || (cp >= 0x20000u && cp <= 0x2FA1Fu)) {
+        (cp >= 0xFF66u && cp <= 0xFFDCu) || (cp >= 0x1D400u && cp <= 0x1D7CBu) ||
+        (cp >= 0x20000u && cp <= 0x323AFu)) {
         return true;
     }
     return false;
@@ -738,14 +809,42 @@ bool TiktokenTokenizer::load_from_memory(const std::string& tiktoken_content,
     }
 
     if (!parsed_added) {
-        if (special_map_.find("<|endoftext|>") == special_map_.end()) {
-            register_special("<|endoftext|>", kQwen4DefaultEosId, true);
+        // Fallback core Qwen4 special tokens when tokenizer_config.json is absent
+        struct FallbackSp { const char* tok; int32_t id; };
+        static constexpr FallbackSp kCoreSp[] = {
+            {"<|endoftext|>",     248044},
+            {"<|im_start|>",      248045},
+            {"<|im_end|>",        248046},
+            {"<|vision_start|>",  248053},
+            {"<|vision_end|>",    248054},
+            {"<|vision_pad|>",    248055},
+            {"<|image_pad|>",     248056},
+            {"<|video_pad|>",     248057},
+            {"<tool_call>",       248058},
+            {"</tool_call>",      248059},
+            {"<tool_response>",   248066},
+            {"</tool_response>",  248067},
+            {"<think>",           248068},
+            {"</think>",          248069},
+            {"<|audio_start|>",   248070},
+            {"<|audio_end|>",     248071},
+            {"<|audio_pad|>",     248076},
+        };
+        for (const auto& sp : kCoreSp) {
+            if (special_map_.find(sp.tok) == special_map_.end()) {
+                register_special(sp.tok, sp.id, true);
+            }
         }
-        if (special_map_.find("<|im_start|>") == special_map_.end()) {
-            register_special("<|im_start|>", kQwen4DefaultImStartId, true);
-        }
-        if (special_map_.find("<|im_end|>") == special_map_.end()) {
-            register_special("<|im_end|>", kQwen4DefaultImEndId, true);
+    }
+
+    // Official Qwen4Tokenizer pads 248044 base + 276 special/reserved slots -> 248320 vocab_size
+    if (num_base_tokens_ == kQwen4DefaultEosId) {
+        constexpr int32_t kFinalVocab = kQwen4DefaultVocabSize; // 248320
+        for (int32_t tid = num_base_tokens_; tid < kFinalVocab; ++tid) {
+            const size_t uid = static_cast<size_t>(tid);
+            if (uid >= id_spans_.size() || !id_spans_[uid].valid()) {
+                register_special("<|reserved_token_" + std::to_string(tid) + "|>", tid, true);
+            }
         }
     }
 
@@ -969,8 +1068,14 @@ bool TiktokenTokenizer::is_special_token(int32_t id) const {
 
 std::vector<int32_t> TiktokenTokenizer::stop_token_ids() const {
     std::vector<int32_t> stops;
-    if (im_end_id_ >= 0) stops.push_back(im_end_id_);
-    if (eos_id_ >= 0 && eos_id_ != im_end_id_) stops.push_back(eos_id_);
+    auto push_unique = [&](int32_t id) {
+        if (id < 0) return;
+        for (int32_t x : stops) if (x == id) return;
+        stops.push_back(id);
+    };
+    push_unique(im_end_id_);
+    push_unique(eos_id_);
+    push_unique(pad_id_);
     return stops;
 }
 

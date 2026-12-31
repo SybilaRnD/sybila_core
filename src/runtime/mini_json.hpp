@@ -31,6 +31,7 @@ struct JsonValue {
     std::string sval;
     std::vector<JsonValue> aval;
     std::unordered_map<std::string, JsonValue> oval;
+    std::vector<std::string> okeys; // insertion order preserved by Parser::parse_object
 
     bool is_null()       const noexcept { return type == Type::Null; }
     bool is_bool()       const noexcept { return type == Type::Bool; }
@@ -397,6 +398,7 @@ private:
         ++p_; // skip '{'
         out.type = JsonValue::Type::Object;
         out.oval.clear();
+        out.okeys.clear();
         skip_ws();
         if (p_ < end_ && *p_ == '}') {
             ++p_;
@@ -418,10 +420,12 @@ private:
             ++p_;
             JsonValue val;
             if (!parse_value(val, depth)) return false;
-            if (out.oval.size() >= kMaxObjectKeys && out.oval.find(key) == out.oval.end()) {
+            const bool is_new = (out.oval.find(key) == out.oval.end());
+            if (is_new && out.oval.size() >= kMaxObjectKeys) {
                 set_err("JSON object key count limit exceeded");
                 return false;
             }
+            if (is_new) out.okeys.push_back(key);
             out.oval.insert_or_assign(std::move(key), std::move(val));
             skip_ws();
             if (p_ >= end_) {

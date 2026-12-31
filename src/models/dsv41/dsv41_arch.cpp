@@ -480,6 +480,7 @@ void Dsv41Arch::EngramHost::close_all() {
         tab.rows = 0;
     }
     req_history_.clear();
+    pc_history_.clear();
 }
 
 void Dsv41Arch::EngramHost::init_layout(const Dsv41Params& dcfg) {
@@ -555,9 +556,11 @@ bool Dsv41Arch::EngramHost::load_token_map_file(const std::string& path) {
                (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
     };
     if (hdr[0] == 'E' && hdr[1] == 'G' && hdr[2] == 'R' && hdr[3] == 'M') {
-        const uint32_t ver      = rd_u32(hdr + 4);
-        const uint32_t vocab_sz = rd_u32(hdr + 8);
+        const uint32_t ver        = rd_u32(hdr + 4);
+        const uint32_t vocab_sz   = rd_u32(hdr + 8);
+        const uint32_t comp_vocab = rd_u32(hdr + 12);
         if (ver != 1 || static_cast<std::streamsize>(16ULL + vocab_sz * 4ULL) != sz) return false;
+        if (comp_vocab != 0 && comp_vocab != static_cast<uint32_t>(kEngramCompressedVocabSize)) return false;
         std::vector<int32_t> tmp(vocab_sz);
         if (!ifs.read(reinterpret_cast<char*>(tmp.data()), static_cast<std::streamsize>(vocab_sz * 4ULL))) {
             return false;
@@ -578,6 +581,40 @@ bool Dsv41Arch::EngramHost::load_token_map_file(const std::string& path) {
 void Dsv41Arch::EngramHost::reset_request(int req_slot) {
     std::lock_guard<std::mutex> lk(mu_);
     req_history_.erase(req_slot);
+}
+
+void Dsv41Arch::EngramHost::snapshot_prefix_slot(int req_slot, int pc_slot, int boundary_pos) {
+    if (req_slot < 0 || pc_slot < 0 || boundary_pos <= 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = req_history_.find(req_slot);
+    if (it == req_history_.end()) return;
+    const auto& hist = it->second;
+    const int keep = kSwaWindow + kEngramMaxNgram;
+    const int start_pos = std::max(0, boundary_pos - keep);
+    PcHistorySnap snap;
+    snap.start_pos    = start_pos;
+    snap.boundary_pos = boundary_pos;
+    snap.tail.assign(static_cast<size_t>(boundary_pos - start_pos), -1);
+    for (int p = start_pos; p < boundary_pos; ++p) {
+        if (static_cast<size_t>(p) < hist.size()) {
+            snap.tail[static_cast<size_t>(p - start_pos)] = hist[static_cast<size_t>(p)];
+        }
+    }
+    pc_history_[pc_slot] = std::move(snap);
+}
+
+void Dsv41Arch::EngramHost::restore_prefix_slot(int pc_slot, int req_slot) {
+    if (pc_slot < 0 || req_slot < 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = pc_history_.find(pc_slot);
+    if (it == pc_history_.end()) return;
+    const auto& snap = it->second;
+    auto& hist = req_history_[req_slot];
+    hist.assign(static_cast<size_t>(snap.boundary_pos), -1);
+    for (size_t i = 0; i < snap.tail.size(); ++i) {
+        const size_t pos = static_cast<size_t>(snap.start_pos) + i;
+        if (pos < hist.size()) hist[pos] = snap.tail[i];
+    }
 }
 
 bool Dsv41Arch::EngramHost::ready() const {
@@ -628,13 +665,14 @@ void Dsv41Arch::EngramHost::gather_layer_host(
             const int slot    = tok_req_slots ? tok_req_slots[t] : 0;
             const int64_t pos = positions ? positions[t] : static_cast<int64_t>(t);
             const int32_t tid = tok_ids ? tok_ids[t] : -1;
-            if (out_mask) out_mask[t] = (tid >= 0 && tid < vocab_sz) ? 1u : 0u;
+            const bool is_text_tok = (tid >= 0 && tid < vocab_sz && tid != kImageTokenId);
+            if (out_mask) out_mask[t] = is_text_tok ? 1u : 0u;
             if (slot < 0 || pos < 0) continue;
             auto& hist = req_history_[slot];
             if (static_cast<size_t>(pos) >= hist.size()) {
                 hist.resize(static_cast<size_t>(pos) + 1, -1);
             }
-            hist[static_cast<size_t>(pos)] = (tid >= 0 && tid < vocab_sz) ? token_map_[static_cast<size_t>(tid)] : -1;
+            hist[static_cast<size_t>(pos)] = is_text_tok ? token_map_[static_cast<size_t>(tid)] : -1;
         }
         for (int t = 0; t < num_tokens; ++t) {
             const int slot    = tok_req_slots ? tok_req_slots[t] : 0;
@@ -985,10 +1023,11 @@ Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
     v.swa_slots     = static_cast<int64_t*>(alloc(static_cast<size_t>(T) * 8));
     v.swa_ragged    = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * 160 * 4));
     v.swa_indptr    = static_cast<int32_t*>(alloc(static_cast<size_t>(T + 1) * 4));
-    v.topk_ragged   = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kSparseTopK * 4));
-    v.topk_indptr   = static_cast<int32_t*>(alloc(static_cast<size_t>(T + 1) * 4));
-    v.chunk_indptr  = static_cast<int32_t*>(alloc(static_cast<size_t>(T + 1) * 4));
-    v.topk_lens     = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * 4));
+    v.topk_ragged     = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kSparseTopK * 4));
+    v.topk_indptr     = static_cast<int32_t*>(alloc(static_cast<size_t>(T + 1) * 4));
+    v.chunk_indptr    = static_cast<int32_t*>(alloc(static_cast<size_t>(T + 1) * 4));
+    v.topk_lens       = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * 4));
+    v.l20_cand_blocks = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kCandidateTopkBlocks * 4));
 
     // Sized strictly by T_dec (num_splits > 1 only on T <= 16 -> saves ~1.25 GiB/GPU!)
     v.attn_part_m   = static_cast<float*>(alloc(static_cast<size_t>(T_dec) * 8 * 20 * 4));
@@ -1850,7 +1889,8 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                     ok.store(false);
                 }
             }
-            L.router_bias = load_f32_full(p + "ffn.gate.bias", kNumExperts, false);
+            L.router_bias    = load_f32_full(p + "ffn.gate.bias", kNumExperts, false);
+            L.router_bias_vl = load_f32_full(p + "ffn.gate.bias_vl", kNumExperts, false);
             if (!load_mxfp4_experts(p + "ffn.experts.", kNumExperts,
                                     L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
                                     L.experts_prepacked)) {
@@ -2206,7 +2246,8 @@ void Dsv41Arch::free_resources(GpuContext& ctx) {
             for (auto& eg : L.engram.wkv_grps) free_fp8(eg);
             hip_free_ptr(L.engram.q_weight); hip_free_ptr(L.engram.k_weight);
             free_fp8(L.sh_w13); free_fp8(L.sh_w2);
-            hip_free_ptr(L.router_w); hip_free_ptr(L.router_w_p16); hip_free_ptr(L.router_bias);
+            hip_free_ptr(L.router_w); hip_free_ptr(L.router_w_p16);
+            hip_free_ptr(L.router_bias); hip_free_ptr(L.router_bias_vl);
             hip_free_ptr(L.w13_fp4);  hip_free_ptr(L.w13_scale);
             hip_free_ptr(L.w2_fp4);   hip_free_ptr(L.w2_scale);
         }
@@ -2634,7 +2675,8 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
     const void* router_w, const void* router_w_p16, const float* router_bias,
     const uint8_t* w13_u, const uint8_t* s13_u,
     const uint8_t* w2_u,  const uint8_t* s2_u,
-    int T, int E, int topk, int n_slices, hipStream_t stream
+    int T, int E, int topk, int n_slices, hipStream_t stream,
+    const float* router_bias_vl, const int32_t* vis_map
 ) const {
     if (T <= 0 || n_slices <= 0) return;
     auto& sc = scratch_[static_cast<size_t>(rank)];
@@ -2672,14 +2714,24 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
     }
 
     // 2. Pure-DPP SqrtSoftplus+Bias TopK + HSACO Tile Planner + Level-3 AMDGCN MXFP4 G1 & G2 (n_slices x 288!)
+    const bool use_vl_bias = (router_bias_vl != nullptr && vis_map != nullptr);
     if (TL <= 1024) {
         const int max_g = std::min(sc.moe_max_tiles, (TL <= 256) ? TL : std::min(TL, E + TL / 8));
-        sybila_dsv41_router_topk_plan(
-            sc.router_partial_f32, router_bias,
-            sc.moe_topk_ids, sc.moe_topk_w,
-            sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_sorted,
-            sc.moe_exp_counts, sc.moe_exp_offs,
-            T, E, topk, r_splits, /*tile_m=*/8, max_g, kRoutedScale, stream);
+        if (use_vl_bias) {
+            sybila_dsv41_router_topk_vl(
+                sc.router_partial_f32, router_bias, router_bias_vl, vis_map,
+                sc.moe_topk_ids, sc.moe_topk_w,
+                sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_sorted,
+                sc.moe_exp_counts, sc.moe_exp_offs,
+                T, E, topk, r_splits, /*tile_m=*/8, max_g, kRoutedScale, stream);
+        } else {
+            sybila_dsv41_router_topk_plan(
+                sc.router_partial_f32, router_bias,
+                sc.moe_topk_ids, sc.moe_topk_w,
+                sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_sorted,
+                sc.moe_exp_counts, sc.moe_exp_offs,
+                T, E, topk, r_splits, /*tile_m=*/8, max_g, kRoutedScale, stream);
+        }
 
         const bool use_v22 = (T >= 48);
         const char* g1_stem = use_v22
@@ -2737,12 +2789,21 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
 
     // Prefill path (TL > 1024): tile_m = 64 -> mxfp4_g1_l2swiz_k{6,3} + mxfp4_g2_w8_atomic_k{6,3}_w19 (0 extra VRAM!)
     const int max_tiles = std::min(sc.moe_max_tiles, (TL + 63) / 64 + E);
-    sybila_dsv41_router_topk_plan(
-        sc.router_partial_f32, router_bias,
-        sc.moe_topk_ids, sc.moe_topk_w,
-        sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_sorted,
-        sc.moe_exp_counts, sc.moe_exp_offs,
-        T, E, topk, r_splits, /*tile_m=*/64, max_tiles, kRoutedScale, stream);
+    if (use_vl_bias) {
+        sybila_dsv41_router_topk_vl(
+            sc.router_partial_f32, router_bias, router_bias_vl, vis_map,
+            sc.moe_topk_ids, sc.moe_topk_w,
+            sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_sorted,
+            sc.moe_exp_counts, sc.moe_exp_offs,
+            T, E, topk, r_splits, /*tile_m=*/64, max_tiles, kRoutedScale, stream);
+    } else {
+        sybila_dsv41_router_topk_plan(
+            sc.router_partial_f32, router_bias,
+            sc.moe_topk_ids, sc.moe_topk_w,
+            sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_sorted,
+            sc.moe_exp_counts, sc.moe_exp_offs,
+            T, E, topk, r_splits, /*tile_m=*/64, max_tiles, kRoutedScale, stream);
+    }
 
     const char* pg1_stem = (topk == 6) ? "mxfp4_g1_l2swiz_k6" : "mxfp4_g1_l2swiz_k3";
     const char* pg2_stem = (topk == 6) ? "mxfp4_g2_w8_atomic_k6_w19" : "mxfp4_g2_w8_atomic_k3_w19";
@@ -2866,6 +2927,7 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
     bool           trimmed_at_l20      = false;
     const int64_t* cur_positions       = ar.step_positions;
     const int32_t* cur_tok_req_slot    = ar.step_tok_req_slot;
+    const int32_t* cur_vis_map         = (args.use_mm_embeds && ar.vis_map) ? ar.vis_map : nullptr;
     const bool     use_linear_swa      = (args.prefill_mode != 0 && T > kSwaWindow);
     const int64_t  chunk_start_pos     = use_linear_swa
         ? std::max<int64_t>(0, static_cast<int64_t>(args.max_ctx_len) - static_cast<int64_t>(T)) : 0LL;
@@ -2877,11 +2939,13 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         sc.swa_slots, sc.swa_ragged, sc.swa_indptr, sc.topk_lens,
         T_cur, ring_slots, kSwaWindow, cur_lin_pre_len, /*noncausal_qlen=*/0, /*block_cap=*/0, stream);
 
-    static const bool kDisableDecoderReplay = []() {
-        const char* v = std::getenv("SYBILA_NO_DECODER_REPLAY");
+    // DecoderReplay L20 cut is strictly opt-in (SYBILA_DECODER_REPLAY=1): trimming tokens
+    // 0..T-129 at L20 truncates SWA windows on L21..L39 for the trailing 128 tokens.
+    static const bool kEnableDecoderReplay = []() {
+        const char* v = std::getenv("SYBILA_DECODER_REPLAY");
         return (v != nullptr && v[0] == '1');
     }();
-    const bool can_l20_cut = !kDisableDecoderReplay &&
+    const bool can_l20_cut = kEnableDecoderReplay &&
                              (args.prefill_mode != 0) &&
                              !args.graph_capture_mode &&
                              (T > 768) &&
@@ -2933,6 +2997,10 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
             T, kHiddenSize, vocab_start, vocab_end, stream);
         sybila_xgmi_allreduce(xp, sc.x_sub_out, /*in_is_f32=*/0, nullptr, 0,
                               sc.x_norm, T, kHiddenSize, sq, stream);
+        if (args.use_mm_embeds && ar.vis_embeds != nullptr && cur_vis_map != nullptr) {
+            sybila_overlay_visual_embeds_bf16(
+                ar.vis_embeds, cur_vis_map, sc.x_norm, T, kHiddenSize, stream);
+        }
 
         const void* entry_norm = (range.count() > 0)
             ? W.layers[static_cast<size_t>(range.start)].attn_norm
@@ -2955,6 +3023,11 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                              static_cast<size_t>(T) * kSparseTopK * sizeof(int32_t), hipMemcpyDeviceToDevice, stream);
         (void)hipMemcpyAsync(sc.topk_indptr, pp_bytes + static_cast<size_t>(T) * 43024ULL,
                              static_cast<size_t>(T + 1) * sizeof(int32_t), hipMemcpyDeviceToDevice, stream);
+        if (range.start > kCandidateSourceLayer && args.max_ctx_len > kCandidateThreshold && sc.l20_cand_blocks) {
+            (void)hipMemcpyAsync(sc.l20_cand_blocks, pp_bytes + static_cast<size_t>(T) * 43040ULL,
+                                 static_cast<size_t>(T) * kCandidateTopkBlocks * sizeof(int32_t),
+                                 hipMemcpyDeviceToDevice, stream);
+        }
 
         const void* entry_norm = (range.count() > 0)
             ? W.layers[static_cast<size_t>(range.start)].attn_norm
@@ -3090,6 +3163,7 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
 
             cur_positions    = ar.step_positions    + tok_off;
             cur_tok_req_slot = ar.step_tok_req_slot + tok_off;
+            if (cur_vis_map) cur_vis_map += tok_off;
             T_cur            = kSwaWindow;
             trimmed_at_l20   = true;
 
@@ -3152,6 +3226,12 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                 const int max_rows_fit = std::max(1, static_cast<int>(
                     ar.indexer_scratch_bytes / (static_cast<size_t>(row_stride) * sizeof(float))));
                 auto* idx_logits = static_cast<float*>(ar.indexer_scratch);
+                const bool is_cand_src = (l == kCandidateSourceLayer) &&
+                                         (comp_max_len > kCandidateThreshold) &&
+                                         (sc.l20_cand_blocks != nullptr);
+                const bool uses_cands  = (l > kCandidateSourceLayer) &&
+                                         (comp_max_len > kCandidateThreshold) &&
+                                         (sc.l20_cand_blocks != nullptr);
 
                 if (args.prefill_mode == 0 && max_rows_fit >= T_cur) {
                     // Decode / verify (100% HIPGraph-safe, handles arbitrary ar.step_req_slots!)
@@ -3173,6 +3253,16 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                         comp_bs, P.max_blocks_per_req, row_stride,
                         T_cur, eff_nn, comp_bs, P.max_blocks_per_req, comp_max_len,
                         owner_kv.max_blocks, /*ctx_per_row=*/1, stream);
+                    if (is_cand_src) {
+                        sybila_mla_candidate_blocks_2048(
+                            idx_logits, sc.comp_row_lens, sc.l20_cand_blocks,
+                            T_cur, row_stride, /*next_n=*/1,
+                            kCandidateBlockSize, kCandidateTopkBlocks, stream);
+                    } else if (uses_cands) {
+                        sybila_mla_mask_logits_candidates(
+                            idx_logits, sc.comp_row_lens, sc.l20_cand_blocks,
+                            T_cur, row_stride, kCandidateBlockSize, kCandidateTopkBlocks, stream);
+                    }
                     sybila_mla_topk_512_decode_and_pack(
                         idx_logits, sc.comp_row_lens, nullptr, cur_tok_req_slot, P.block_table,
                         sc.topk_ragged, sc.topk_indptr, sc.topk_lens,
@@ -3195,6 +3285,16 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                             comp_bs, P.max_blocks_per_req, row_stride,
                             T_cur, T_cur, comp_bs, P.max_blocks_per_req, comp_max_len,
                             owner_kv.max_blocks, /*ctx_per_row=*/1, stream);
+                        if (is_cand_src) {
+                            sybila_mla_candidate_blocks_2048(
+                                idx_logits, sc.comp_row_lens, sc.l20_cand_blocks,
+                                T_cur, row_stride, /*next_n=*/1,
+                                kCandidateBlockSize, kCandidateTopkBlocks, stream);
+                        } else if (uses_cands) {
+                            sybila_mla_mask_logits_candidates(
+                                idx_logits, sc.comp_row_lens, sc.l20_cand_blocks,
+                                T_cur, row_stride, kCandidateBlockSize, kCandidateTopkBlocks, stream);
+                        }
                         sybila_mla_topk_512_decode_and_pack(
                             idx_logits, sc.comp_row_lens, nullptr, cur_tok_req_slot, P.block_table,
                             sc.topk_ragged, sc.topk_indptr, sc.topk_lens,
@@ -3219,6 +3319,18 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                                 comp_bs, P.max_blocks_per_req, row_stride,
                                 qc, qc, comp_bs, P.max_blocks_per_req, comp_max_len,
                                 owner_kv.max_blocks, /*ctx_per_row=*/1, stream);
+                            if (is_cand_src) {
+                                sybila_mla_candidate_blocks_2048(
+                                    idx_logits, sc.comp_row_lens + q0,
+                                    sc.l20_cand_blocks + static_cast<size_t>(q0) * kCandidateTopkBlocks,
+                                    qc, row_stride, /*next_n=*/1,
+                                    kCandidateBlockSize, kCandidateTopkBlocks, stream);
+                            } else if (uses_cands) {
+                                sybila_mla_mask_logits_candidates(
+                                    idx_logits, sc.comp_row_lens + q0,
+                                    sc.l20_cand_blocks + static_cast<size_t>(q0) * kCandidateTopkBlocks,
+                                    qc, row_stride, kCandidateBlockSize, kCandidateTopkBlocks, stream);
+                            }
                             sybila_mla_topk_512_decode_and_pack(
                                 idx_logits, sc.comp_row_lens + q0, nullptr,
                                 cur_tok_req_slot + q0, P.block_table,
@@ -3335,17 +3447,36 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         run_mxfp8_linear(ctx, rank, sc.sh_act, L.sh_w2, sc.sh_out, T_cur, stream);
 
         // 2h. 384-Expert MXFP4 Routed MoE (Level-3 gfx90a .hsaco for ALL TP via 288-slices, else Tier-0/1!)
+        const bool use_vl_bias = (cur_vis_map != nullptr && L.router_bias_vl != nullptr);
         if (L.experts_prepacked && W.use_gfx90a_hsaco && W.hsaco.registry && W.fp4_lut) {
             run_mxfp4_moe_hsaco(
                 ctx, rank, sc.x_norm, L.router_w, L.router_w_p16, L.router_bias,
                 L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
-                T_cur, kNumExperts, kTopKExperts, moe_inter_l / 288, stream);
+                T_cur, kNumExperts, kTopKExperts, moe_inter_l / 288, stream,
+                use_vl_bias ? L.router_bias_vl : nullptr,
+                use_vl_bias ? cur_vis_map : nullptr);
         } else {
-            sybila_moe_router_topk(
-                sc.x_norm, L.router_w, L.router_bias,
-                sc.moe_topk_ids, sc.moe_topk_w,
-                T_cur, kHiddenSize, kNumExperts, kTopKExperts,
-                SYBILA_ROUTER_SQRTSOFTPLUS_BIAS, /*norm_topk_prob=*/1, kRoutedScale, stream);
+            if (use_vl_bias) {
+                if (T_cur <= 16) {
+                    sybila_gemm_bf16_small_m(sc.x_norm, L.router_w, sc.router_partial_f32,
+                                             T_cur, kNumExperts, kHiddenSize, 1, 0, stream);
+                } else {
+                    ctx.rocblas[rank].gemm_bf16_nt(sc.x_norm, L.router_w, sc.router_partial_f32,
+                                                   T_cur, kNumExperts, kHiddenSize, /*out_f32=*/true);
+                }
+                sybila_dsv41_router_topk_vl(
+                    sc.router_partial_f32, L.router_bias, L.router_bias_vl, cur_vis_map,
+                    sc.moe_topk_ids, sc.moe_topk_w,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    T_cur, kNumExperts, kTopKExperts, /*n_splits=*/1,
+                    /*tile_m=*/0, /*max_tiles=*/0, kRoutedScale, stream);
+            } else {
+                sybila_moe_router_topk(
+                    sc.x_norm, L.router_w, L.router_bias,
+                    sc.moe_topk_ids, sc.moe_topk_w,
+                    T_cur, kHiddenSize, kNumExperts, kTopKExperts,
+                    SYBILA_ROUTER_SQRTSOFTPLUS_BIAS, /*norm_topk_prob=*/1, kRoutedScale, stream);
+            }
 
             if (T_cur <= 64) {
                 sybila_moe_mxfp4_w1(
@@ -3400,6 +3531,12 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                 (void)hipMemcpyAsync(pp_bytes + static_cast<size_t>(T_cur) * 43024ULL,
                                      sc.topk_indptr, static_cast<size_t>(T_cur + 1) * sizeof(int32_t),
                                      hipMemcpyDeviceToDevice, stream);
+                if (range.end > kCandidateSourceLayer && args.max_ctx_len > kCandidateThreshold && sc.l20_cand_blocks) {
+                    (void)hipMemcpyAsync(pp_bytes + static_cast<size_t>(T_cur) * 43040ULL,
+                                         sc.l20_cand_blocks,
+                                         static_cast<size_t>(T_cur) * kCandidateTopkBlocks * sizeof(int32_t),
+                                         hipMemcpyDeviceToDevice, stream);
+                }
             }
             timer.mark(StageTag::MhcAr);
             timer.finalize(args.prof);
@@ -3894,11 +4031,14 @@ void Dsv41Arch::snapshot_prefix_slot_rank(GpuContext& ctx, int rank,
                                           int req_slot, int pc_slot,
                                           int32_t boundary_src_block,
                                           int32_t boundary_dst_block,
-                                          int /*boundary_pos*/,
+                                          int boundary_pos,
                                           hipStream_t stream) {
     auto& P = pools_[static_cast<size_t>(rank)];
     if (boundary_src_block >= 0 && boundary_dst_block >= 0) {
         copy_kv_block_rank(ctx, rank, boundary_src_block, boundary_dst_block, stream);
+    }
+    if (rank == ctx.first_stage_root() && engram_loaded_) {
+        engram_host_.snapshot_prefix_slot(req_slot, pc_slot, boundary_pos);
     }
     if (pc_slot < 0 || pc_slot >= P.prefix_cache_slots || !P.pc_r2_tail_kv || !P.pc_r2_tail_score) return;
 
@@ -3925,6 +4065,9 @@ void Dsv41Arch::restore_prefix_slot_rank(GpuContext& ctx, int rank,
     auto& P = pools_[static_cast<size_t>(rank)];
     if (boundary_src_block >= 0 && boundary_dst_block >= 0) {
         copy_kv_block_rank(ctx, rank, boundary_src_block, boundary_dst_block, stream);
+    }
+    if (rank == ctx.first_stage_root() && engram_loaded_) {
+        engram_host_.restore_prefix_slot(pc_slot, req_slot);
     }
     if (pc_slot < 0 || pc_slot >= P.prefix_cache_slots || !P.pc_r2_tail_kv || !P.pc_r2_tail_score) return;
 

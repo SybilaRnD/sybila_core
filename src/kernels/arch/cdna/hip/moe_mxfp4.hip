@@ -55,6 +55,15 @@ __device__ __forceinline__ float bf16_hi_f32(uint32_t u) {
     return __builtin_bit_cast(float, v);
 }
 
+// Saturating FP32 -> FP16 clamp (prevents BF16 activations |x| > 65504 from overflowing to FP16 Inf -> NaN!)
+__device__ __forceinline__ _Float16 f32_to_fp16_sat(float x) {
+    return (_Float16)fminf(fmaxf(x, -65504.0f), 65504.0f);
+}
+
+__device__ __forceinline__ Fp16x2 bf16_u32_to_fp16x2_sat(uint32_t u) {
+    return {f32_to_fp16_sat(bf16_lo_f32(u)), f32_to_fp16_sat(bf16_hi_f32(u))};
+}
+
 __device__ __forceinline__ uint16_t f32_to_bf16_rne(float f) {
     uint32_t u = __builtin_bit_cast(uint32_t, f);
     if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
@@ -152,10 +161,10 @@ __device__ __forceinline__ float dot8_mxfp4_fp16x2(
 }
 
 __device__ __forceinline__ float dot8_mxfp4_bf16_fdot2(uint4 x, uint32_t w, float acc) {
-    Fp16x2 x01 = {(_Float16)bf16_lo_f32(x.x), (_Float16)bf16_hi_f32(x.x)};
-    Fp16x2 x23 = {(_Float16)bf16_lo_f32(x.y), (_Float16)bf16_hi_f32(x.y)};
-    Fp16x2 x45 = {(_Float16)bf16_lo_f32(x.z), (_Float16)bf16_hi_f32(x.z)};
-    Fp16x2 x67 = {(_Float16)bf16_lo_f32(x.w), (_Float16)bf16_hi_f32(x.w)};
+    Fp16x2 x01 = bf16_u32_to_fp16x2_sat(x.x);
+    Fp16x2 x23 = bf16_u32_to_fp16x2_sat(x.y);
+    Fp16x2 x45 = bf16_u32_to_fp16x2_sat(x.z);
+    Fp16x2 x67 = bf16_u32_to_fp16x2_sat(x.w);
     return dot8_mxfp4_fp16x2(x01, x23, x45, x67, w, acc);
 }
 
@@ -1428,10 +1437,10 @@ void moe_mxfp4_w1_1exp_768_kernel(
     __shared__ Fp16x2 s_x[384];
     if (tid < 96) {
         const uint4 xv = x_latent_bf16[int64_t(tok) * 96 + tid];
-        s_x[tid * 4 + 0] = {(_Float16)bf16_lo_f32(xv.x), (_Float16)bf16_hi_f32(xv.x)};
-        s_x[tid * 4 + 1] = {(_Float16)bf16_lo_f32(xv.y), (_Float16)bf16_hi_f32(xv.y)};
-        s_x[tid * 4 + 2] = {(_Float16)bf16_lo_f32(xv.z), (_Float16)bf16_hi_f32(xv.z)};
-        s_x[tid * 4 + 3] = {(_Float16)bf16_lo_f32(xv.w), (_Float16)bf16_hi_f32(xv.w)};
+        s_x[tid * 4 + 0] = bf16_u32_to_fp16x2_sat(xv.x);
+        s_x[tid * 4 + 1] = bf16_u32_to_fp16x2_sat(xv.y);
+        s_x[tid * 4 + 2] = bf16_u32_to_fp16x2_sat(xv.z);
+        s_x[tid * 4 + 3] = bf16_u32_to_fp16x2_sat(xv.w);
     }
     __syncthreads();
     if (n >= inter_local) return;
@@ -1510,10 +1519,10 @@ void moe_mxfp4_w1_tokouter_768_kernel(
     __shared__ Fp16x2 s_x[384];
     if (tid < 96) {
         const uint4 xv = x_latent_bf16[int64_t(tok) * 96 + tid];
-        s_x[tid * 4 + 0] = {(_Float16)bf16_lo_f32(xv.x), (_Float16)bf16_hi_f32(xv.x)};
-        s_x[tid * 4 + 1] = {(_Float16)bf16_lo_f32(xv.y), (_Float16)bf16_hi_f32(xv.y)};
-        s_x[tid * 4 + 2] = {(_Float16)bf16_lo_f32(xv.z), (_Float16)bf16_hi_f32(xv.z)};
-        s_x[tid * 4 + 3] = {(_Float16)bf16_lo_f32(xv.w), (_Float16)bf16_hi_f32(xv.w)};
+        s_x[tid * 4 + 0] = bf16_u32_to_fp16x2_sat(xv.x);
+        s_x[tid * 4 + 1] = bf16_u32_to_fp16x2_sat(xv.y);
+        s_x[tid * 4 + 2] = bf16_u32_to_fp16x2_sat(xv.z);
+        s_x[tid * 4 + 3] = bf16_u32_to_fp16x2_sat(xv.w);
     }
     __syncthreads();
     if (n >= inter_local) return;
@@ -1723,10 +1732,10 @@ void moe_mxfp4_w2_reduce_mrow_768_kernel(
                 sc[r]  = load_u8_opt<NT_LOAD>(s2_u8 + (rbase + r) * 16LL + (lane >> 2));
             }
             const uint4 x0 = inter_bf16_u4[slot * 64 + lane];
-            const Fp16x2 a0 = {(_Float16)bf16_lo_f32(x0.x), (_Float16)bf16_hi_f32(x0.x)};
-            const Fp16x2 a1 = {(_Float16)bf16_lo_f32(x0.y), (_Float16)bf16_hi_f32(x0.y)};
-            const Fp16x2 a2 = {(_Float16)bf16_lo_f32(x0.z), (_Float16)bf16_hi_f32(x0.z)};
-            const Fp16x2 a3 = {(_Float16)bf16_lo_f32(x0.w), (_Float16)bf16_hi_f32(x0.w)};
+            const Fp16x2 a0 = bf16_u32_to_fp16x2_sat(x0.x);
+            const Fp16x2 a1 = bf16_u32_to_fp16x2_sat(x0.y);
+            const Fp16x2 a2 = bf16_u32_to_fp16x2_sat(x0.z);
+            const Fp16x2 a3 = bf16_u32_to_fp16x2_sat(x0.w);
             #pragma unroll
             for (int r = 0; r < ROWS_PER_WAVE; ++r) {
                 float bdot = dot8_mxfp4_fp16x2(a0, a1, a2, a3, w32[r], 0.0f);
@@ -1741,14 +1750,14 @@ void moe_mxfp4_w2_reduce_mrow_768_kernel(
             }
             const uint4 x0 = inter_bf16_u4[slot * 128 + lane * 2 + 0];
             const uint4 x1 = inter_bf16_u4[slot * 128 + lane * 2 + 1];
-            const Fp16x2 a0 = {(_Float16)bf16_lo_f32(x0.x), (_Float16)bf16_hi_f32(x0.x)};
-            const Fp16x2 a1 = {(_Float16)bf16_lo_f32(x0.y), (_Float16)bf16_hi_f32(x0.y)};
-            const Fp16x2 a2 = {(_Float16)bf16_lo_f32(x0.z), (_Float16)bf16_hi_f32(x0.z)};
-            const Fp16x2 a3 = {(_Float16)bf16_lo_f32(x0.w), (_Float16)bf16_hi_f32(x0.w)};
-            const Fp16x2 b0 = {(_Float16)bf16_lo_f32(x1.x), (_Float16)bf16_hi_f32(x1.x)};
-            const Fp16x2 b1 = {(_Float16)bf16_lo_f32(x1.y), (_Float16)bf16_hi_f32(x1.y)};
-            const Fp16x2 b2 = {(_Float16)bf16_lo_f32(x1.z), (_Float16)bf16_hi_f32(x1.z)};
-            const Fp16x2 b3 = {(_Float16)bf16_lo_f32(x1.w), (_Float16)bf16_hi_f32(x1.w)};
+            const Fp16x2 a0 = bf16_u32_to_fp16x2_sat(x0.x);
+            const Fp16x2 a1 = bf16_u32_to_fp16x2_sat(x0.y);
+            const Fp16x2 a2 = bf16_u32_to_fp16x2_sat(x0.z);
+            const Fp16x2 a3 = bf16_u32_to_fp16x2_sat(x0.w);
+            const Fp16x2 b0 = bf16_u32_to_fp16x2_sat(x1.x);
+            const Fp16x2 b1 = bf16_u32_to_fp16x2_sat(x1.y);
+            const Fp16x2 b2 = bf16_u32_to_fp16x2_sat(x1.z);
+            const Fp16x2 b3 = bf16_u32_to_fp16x2_sat(x1.w);
             #pragma unroll
             for (int r = 0; r < ROWS_PER_WAVE; ++r) {
                 float bdot = dot8_mxfp4_fp16x2(a0, a1, a2, a3, w64[r].x, 0.0f);
@@ -1766,10 +1775,10 @@ void moe_mxfp4_w2_reduce_mrow_768_kernel(
             const uint4 x1 = inter_bf16_u4[slot * 256 + lane * 4 + 1];
             const uint4 x2 = inter_bf16_u4[slot * 256 + lane * 4 + 2];
             const uint4 x3 = inter_bf16_u4[slot * 256 + lane * 4 + 3];
-            const Fp16x2 c0[4] = {{(_Float16)bf16_lo_f32(x0.x),(_Float16)bf16_hi_f32(x0.x)},{(_Float16)bf16_lo_f32(x0.y),(_Float16)bf16_hi_f32(x0.y)},{(_Float16)bf16_lo_f32(x0.z),(_Float16)bf16_hi_f32(x0.z)},{(_Float16)bf16_lo_f32(x0.w),(_Float16)bf16_hi_f32(x0.w)}};
-            const Fp16x2 c1[4] = {{(_Float16)bf16_lo_f32(x1.x),(_Float16)bf16_hi_f32(x1.x)},{(_Float16)bf16_lo_f32(x1.y),(_Float16)bf16_hi_f32(x1.y)},{(_Float16)bf16_lo_f32(x1.z),(_Float16)bf16_hi_f32(x1.z)},{(_Float16)bf16_lo_f32(x1.w),(_Float16)bf16_hi_f32(x1.w)}};
-            const Fp16x2 c2[4] = {{(_Float16)bf16_lo_f32(x2.x),(_Float16)bf16_hi_f32(x2.x)},{(_Float16)bf16_lo_f32(x2.y),(_Float16)bf16_hi_f32(x2.y)},{(_Float16)bf16_lo_f32(x2.z),(_Float16)bf16_hi_f32(x2.z)},{(_Float16)bf16_lo_f32(x2.w),(_Float16)bf16_hi_f32(x2.w)}};
-            const Fp16x2 c3[4] = {{(_Float16)bf16_lo_f32(x3.x),(_Float16)bf16_hi_f32(x3.x)},{(_Float16)bf16_lo_f32(x3.y),(_Float16)bf16_hi_f32(x3.y)},{(_Float16)bf16_lo_f32(x3.z),(_Float16)bf16_hi_f32(x3.z)},{(_Float16)bf16_lo_f32(x3.w),(_Float16)bf16_hi_f32(x3.w)}};
+            const Fp16x2 c0[4] = {bf16_u32_to_fp16x2_sat(x0.x), bf16_u32_to_fp16x2_sat(x0.y), bf16_u32_to_fp16x2_sat(x0.z), bf16_u32_to_fp16x2_sat(x0.w)};
+            const Fp16x2 c1[4] = {bf16_u32_to_fp16x2_sat(x1.x), bf16_u32_to_fp16x2_sat(x1.y), bf16_u32_to_fp16x2_sat(x1.z), bf16_u32_to_fp16x2_sat(x1.w)};
+            const Fp16x2 c2[4] = {bf16_u32_to_fp16x2_sat(x2.x), bf16_u32_to_fp16x2_sat(x2.y), bf16_u32_to_fp16x2_sat(x2.z), bf16_u32_to_fp16x2_sat(x2.w)};
+            const Fp16x2 c3[4] = {bf16_u32_to_fp16x2_sat(x3.x), bf16_u32_to_fp16x2_sat(x3.y), bf16_u32_to_fp16x2_sat(x3.z), bf16_u32_to_fp16x2_sat(x3.w)};
             #pragma unroll
             for (int r = 0; r < ROWS_PER_WAVE; ++r) {
                 float bdot = dot8_mxfp4_fp16x2(c0[0], c0[1], c0[2], c0[3], w128[r].x, 0.0f);
@@ -1850,10 +1859,10 @@ void moe_mxfp4_w2_reduce_generic_8row_kernel(
 // ============================================================================
 
 __device__ __forceinline__ void store_bf16u4_to_fp16u2(uint2* dst2, uint4 xv) {
-    const Fp16x2 h01 = {(_Float16)bf16_lo_f32(xv.x), (_Float16)bf16_hi_f32(xv.x)};
-    const Fp16x2 h23 = {(_Float16)bf16_lo_f32(xv.y), (_Float16)bf16_hi_f32(xv.y)};
-    const Fp16x2 h45 = {(_Float16)bf16_lo_f32(xv.z), (_Float16)bf16_hi_f32(xv.z)};
-    const Fp16x2 h67 = {(_Float16)bf16_lo_f32(xv.w), (_Float16)bf16_hi_f32(xv.w)};
+    const Fp16x2 h01 = bf16_u32_to_fp16x2_sat(xv.x);
+    const Fp16x2 h23 = bf16_u32_to_fp16x2_sat(xv.y);
+    const Fp16x2 h45 = bf16_u32_to_fp16x2_sat(xv.z);
+    const Fp16x2 h67 = bf16_u32_to_fp16x2_sat(xv.w);
     dst2[0] = make_uint2(__builtin_bit_cast(uint32_t, h01), __builtin_bit_cast(uint32_t, h23));
     dst2[1] = make_uint2(__builtin_bit_cast(uint32_t, h45), __builtin_bit_cast(uint32_t, h67));
 }
@@ -3088,6 +3097,156 @@ void sybila_moe_mxfp4_grouped_w2_reduce(
             tile_exp_id, tile_start, tile_count, num_tiles_dev,
             out_f32, out_dim, inter_local, topk, 16.0f, 0.0625f);
     }
+}
+
+namespace sybila_cdna_vl_router {
+
+__global__ __launch_bounds__(64, 4)
+void cdna_dsv41_router_reduce_topk_vl_kernel(
+    const float*   __restrict__ partial_f32,
+    const float*   __restrict__ bias_text_f32,
+    const float*   __restrict__ bias_vl_f32,
+    const int32_t* __restrict__ vis_map,
+    int32_t*       __restrict__ topk_ids,
+    float*         __restrict__ topk_weights,
+    int32_t T, int32_t E, int32_t topk, int32_t n_splits, float routed_scale
+) {
+    const int t = int(blockIdx.x);
+    if (t >= T) return;
+    const int lane = int(threadIdx.x);
+    const bool use_vl = (vis_map != nullptr && vis_map[t] >= 0 && bias_vl_f32 != nullptr);
+    const float* bias = use_vl ? bias_vl_f32 : bias_text_f32;
+    const int64_t sp_stride = int64_t(T) * E;
+
+    __shared__ float s_scores[512];
+    __shared__ float s_weights[512];
+
+    for (int e = lane; e < E; e += 64) {
+        float acc = 0.0f;
+        for (int s = 0; s < n_splits; ++s) {
+            acc += partial_f32[int64_t(s) * sp_stride + int64_t(t) * E + e];
+        }
+        const float spv = (acc > 20.0f) ? acc : log1pf(expf(acc));
+        const float wt  = sqrtf(fmaxf(spv, 0.0f));
+        float sc = wt + (bias ? bias[e] : 0.0f);
+        if (sc != sc) sc = -1.0e30f;
+        s_weights[e] = wt;
+        s_scores[e]  = sc;
+    }
+    __syncthreads();
+
+    float w_sel[16];
+    int32_t id_sel[16];
+    float wsum = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        float best_s = -1.0e31f;
+        int best_e = E;
+        for (int e = lane; e < E; e += 64) {
+            const float sc = s_scores[e];
+            if (sc > best_s || (sc == best_s && e < best_e)) {
+                best_s = sc;
+                best_e = e;
+            }
+        }
+        #pragma unroll
+        for (int off = 32; off >= 1; off >>= 1) {
+            const float os = __shfl_down(best_s, off, 64);
+            const int   oe = __shfl_down(best_e, off, 64);
+            if (os > best_s || (os == best_s && oe < best_e)) {
+                best_s = os;
+                best_e = oe;
+            }
+        }
+        const int chosen = __shfl(best_e, 0, 64);
+        if (lane == 0) {
+            const int safe_e = (chosen >= 0 && chosen < E) ? chosen : 0;
+            id_sel[k] = safe_e;
+            w_sel[k]  = s_weights[safe_e];
+            wsum     += w_sel[k];
+            s_scores[safe_e] = -1.0e32f;
+        }
+        __syncthreads();
+    }
+    if (lane == 0) {
+        const float inv = routed_scale / (wsum + 1.0e-20f);
+        for (int k = 0; k < topk; ++k) {
+            topk_ids[t * topk + k]     = id_sel[k];
+            topk_weights[t * topk + k] = w_sel[k] * inv;
+        }
+    }
+}
+
+__global__ void cdna_plan_tiles_hsaco_vl_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int32_t TL, int32_t E, int32_t tile_m, int32_t max_tiles,
+    int32_t* __restrict__ exp_counts,
+    int32_t* __restrict__ exp_offsets,
+    int32_t* __restrict__ exp_ids,
+    int32_t* __restrict__ grp_offs,
+    int32_t* __restrict__ grp_cnts,
+    int32_t* __restrict__ order
+) {
+    if (threadIdx.x != 0) return;
+    for (int e = 0; e < E; ++e) exp_counts[e] = 0;
+    for (int i = 0; i < TL; ++i) {
+        const int e = topk_ids[i];
+        if (e >= 0 && e < E) exp_counts[e] += 1;
+    }
+    int acc = 0, nt = 0;
+    for (int e = 0; e < E; ++e) {
+        const int c = exp_counts[e];
+        exp_offsets[e] = acc;
+        exp_counts[e]  = 0;
+        const int tiles_e = (c > 0) ? ((c + tile_m - 1) / tile_m) : 0;
+        for (int k = 0; k < tiles_e; ++k) {
+            if (nt < max_tiles) {
+                const int rem = c - k * tile_m;
+                exp_ids[nt]  = e;
+                grp_offs[nt] = acc + k * tile_m;
+                grp_cnts[nt] = (rem < tile_m) ? rem : tile_m;
+            }
+            ++nt;
+        }
+        acc += c;
+    }
+    exp_offsets[E] = acc;
+    for (int g = nt; g < max_tiles; ++g) {
+        exp_ids[g]  = -1;
+        grp_offs[g] = 0;
+        grp_cnts[g] = 0;
+    }
+    for (int i = 0; i < TL; ++i) {
+        const int e = topk_ids[i];
+        if (e >= 0 && e < E) {
+            order[exp_offsets[e] + exp_counts[e]] = i;
+            exp_counts[e] += 1;
+        }
+    }
+}
+
+} // namespace sybila_cdna_vl_router
+
+void sybila_dsv41_router_topk_vl(
+    const float* router_partial_f32,
+    const float* bias_text_f32,
+    const float* bias_vl_f32,
+    const int32_t* vis_map,
+    int32_t* topk_ids, float* topk_weights,
+    int32_t* exp_ids, int32_t* grp_offs, int32_t* grp_cnts, int32_t* order,
+    int32_t* exp_counts, int32_t* exp_offsets,
+    int32_t T, int32_t E, int32_t topk, int32_t n_splits,
+    int32_t tile_m, int32_t max_tiles, float routed_scale, hipStream_t stream
+) {
+    if (T <= 0 || E <= 0 || E > 512 || topk <= 0 || topk > 16 || n_splits <= 0 ||
+        !router_partial_f32 || !topk_ids || !topk_weights) return;
+    sybila_cdna_vl_router::cdna_dsv41_router_reduce_topk_vl_kernel
+        <<<dim3(static_cast<unsigned>(T)), dim3(64u), 0, stream>>>(
+            router_partial_f32, bias_text_f32, bias_vl_f32, vis_map,
+            topk_ids, topk_weights, T, E, topk, n_splits, routed_scale);
+    if (!exp_ids || !grp_offs || !grp_cnts || !order || !exp_counts || !exp_offsets || max_tiles <= 0) return;
+    sybila_cdna_vl_router::cdna_plan_tiles_hsaco_vl_kernel<<<1, 1, 0, stream>>>(
+        topk_ids, T * topk, E, (tile_m > 0 ? tile_m : 8), max_tiles,
+        exp_counts, exp_offsets, exp_ids, grp_offs, grp_cnts, order);
 }
 
 } // namespace sybila::kernels::cdna

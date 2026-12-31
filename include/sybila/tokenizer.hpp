@@ -153,6 +153,8 @@ public:
 
     // Accepts either a model directory containing `tekken.json` or a direct path to `tekken.json`.
     bool load(const std::string& model_dir_or_file);
+    // Loads a Tekken JSON buffer directly from memory (used by standalone unit tests).
+    bool load_from_memory(const std::string& json_text);
 
     TokenizerKind kind() const override { return TokenizerKind::kTekken; }
     const char* kind_name() const override { return "tekken"; }

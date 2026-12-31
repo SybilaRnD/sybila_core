@@ -81,9 +81,9 @@ constexpr float   kDsv41VisRmsNormEps        = 1.0e-6f;
 constexpr double  kDsv41VisRopeTheta         = 10000.0;
 
 constexpr int8_t  kDsv41TokTypeImageStart    = 0;
-constexpr int8_t  kDsv41TokTypeImageEnd      = 1;
+constexpr int8_t  kDsv41TokTypeImage         = 1;
 constexpr int8_t  kDsv41TokTypeImageNewline  = 2;
-constexpr int8_t  kDsv41TokTypeImage         = 3;
+constexpr int8_t  kDsv41TokTypeImageEnd      = 3;
 
 // ============================================================================
 // Unified Image Grid, Output & Debug Dump Types

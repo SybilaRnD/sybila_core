@@ -289,7 +289,7 @@ __device__ __forceinline__ float apply_qsa_q_rope64_wave64(
         return apply_mrope64_rotate_half_wave64(x_lane, cos_sin, mrope_pos_3d, tok, lane);
     }
     int64_t rpos = positions[tok];
-    if (rope_delta_dev != nullptr) rpos += *rope_delta_dev;
+    if (rope_delta_dev != nullptr) rpos += rope_delta_dev[tok];
     if (rpos < 0) rpos = 0;
     return apply_rope64_rotate_half_wave64(x_lane, cos_sin, rpos, lane);
 }
@@ -317,7 +317,7 @@ __device__ __forceinline__ float apply_qsa_k_group_rope64_wave64(
         return (lane < 32) ? (x_lane * c - partner * s) : (x_lane * c + partner * s);
     }
     int64_t rpos = p0;
-    if (rope_delta_dev != nullptr) rpos += *rope_delta_dev;
+    if (rope_delta_dev != nullptr) rpos += rope_delta_dev[tok];
     if (rpos < 0) rpos = 0;
     return apply_rope64_rotate_half_wave64(x_lane, cos_sin, rpos, lane);
 }
@@ -378,7 +378,7 @@ void attn_qkv_norm_rope_kv_insert_kernel(
         } else {
             int64_t pos = positions[tok];
             if constexpr (HAS_DELTA) {
-                if (rope_delta_dev != nullptr) pos += *rope_delta_dev;
+                if (rope_delta_dev != nullptr) pos += rope_delta_dev[tok];
             }
             if (pos < 0) pos = 0;
             x0 = apply_rope64_rotate_half_wave64(x0, cos_sin, pos, lane);
@@ -422,7 +422,7 @@ void attn_qkv_norm_rope_kv_insert_kernel(
         } else {
             int64_t pos = positions[tok];
             if constexpr (HAS_DELTA) {
-                if (rope_delta_dev != nullptr) pos += *rope_delta_dev;
+                if (rope_delta_dev != nullptr) pos += rope_delta_dev[tok];
             }
             if (pos < 0) pos = 0;
             x0 = apply_rope64_rotate_half_wave64(x0, cos_sin, pos, lane);

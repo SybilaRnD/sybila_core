@@ -1051,9 +1051,15 @@ bool TekkenTokenizer::load(const std::string& model_dir_or_file) {
         return false;
     }
 
+    return load_from_memory(raw);
+}
+
+bool TekkenTokenizer::load_from_memory(const std::string& raw) {
+    clear();
+
     StreamJson js{raw.data(), raw.size(), 0};
     if (!js.consume('{')) {
-        std::fprintf(stderr, "[tekken] ERROR: invalid JSON object in %s\n", path.c_str());
+        std::fprintf(stderr, "[tekken] ERROR: invalid JSON object\n");
         return false;
     }
 
@@ -1083,7 +1089,7 @@ bool TekkenTokenizer::load(const std::string& model_dir_or_file) {
     if (js.i < js.n && js.s[js.i] != '}') {
         while (true) {
             if (!js.parse_string(key) || !js.consume(':')) {
-                std::fprintf(stderr, "[tekken] ERROR: malformed top-level key in %s\n", path.c_str());
+                std::fprintf(stderr, "[tekken] ERROR: malformed top-level key\n");
                 return false;
             }
 
@@ -1235,47 +1241,58 @@ bool TekkenTokenizer::load(const std::string& model_dir_or_file) {
                         while (true) {
                             if (!js.parse_string(skey) || !js.consume(':')) return false;
                             if (skey == "reasoning_effort") {
-                                if (!js.consume('{')) return false;
                                 js.skip_ws();
-                                if (js.i < js.n && js.s[js.i] != '}') {
-                                    while (true) {
-                                        std::string rkey;
-                                        if (!js.parse_string(rkey) || !js.consume(':')) return false;
-                                        if (rkey == "default") {
-                                            js.skip_ws();
-                                            if (js.i < js.n && js.s[js.i] == '"') {
-                                                if (!js.parse_string(settings_cfg_.default_reasoning_effort)) return false;
+                                if (js.i < js.n && js.s[js.i] == '{') {
+                                    ++js.i;
+                                    js.skip_ws();
+                                    if (js.i < js.n && js.s[js.i] != '}') {
+                                        while (true) {
+                                            std::string rkey;
+                                            if (!js.parse_string(rkey) || !js.consume(':')) return false;
+                                            if (rkey == "default") {
+                                                js.skip_ws();
+                                                if (js.i < js.n && js.s[js.i] == '"') {
+                                                    if (!js.parse_string(settings_cfg_.default_reasoning_effort)) return false;
+                                                } else {
+                                                    // e.g. "default": null -> explicitly clear default!
+                                                    settings_cfg_.default_reasoning_effort.clear();
+                                                    if (!js.skip_value()) return false;
+                                                }
+                                            } else if (rkey == "accepts_none") {
+                                                if (!js.parse_bool(settings_cfg_.reasoning_effort_accepts_none)) return false;
+                                            } else if (rkey == "values") {
+                                                if (!js.consume('[')) return false;
+                                                settings_cfg_.allowed_reasoning_efforts.clear();
+                                                js.skip_ws();
+                                                if (js.i < js.n && js.s[js.i] != ']') {
+                                                    while (true) {
+                                                        if (!js.parse_string(sval)) return false;
+                                                        settings_cfg_.allowed_reasoning_efforts.push_back(sval);
+                                                        js.skip_ws();
+                                                        if (js.i < js.n && js.s[js.i] == ',') { ++js.i; continue; }
+                                                        if (js.i < js.n && js.s[js.i] == ']') { ++js.i; break; }
+                                                        return false;
+                                                    }
+                                                } else {
+                                                    if (!js.consume(']')) return false;
+                                                }
                                             } else {
                                                 if (!js.skip_value()) return false;
                                             }
-                                        } else if (rkey == "accepts_none") {
-                                            if (!js.parse_bool(settings_cfg_.reasoning_effort_accepts_none)) return false;
-                                        } else if (rkey == "values") {
-                                            if (!js.consume('[')) return false;
-                                            settings_cfg_.allowed_reasoning_efforts.clear();
                                             js.skip_ws();
-                                            if (js.i < js.n && js.s[js.i] != ']') {
-                                                while (true) {
-                                                    if (!js.parse_string(sval)) return false;
-                                                    settings_cfg_.allowed_reasoning_efforts.push_back(sval);
-                                                    js.skip_ws();
-                                                    if (js.i < js.n && js.s[js.i] == ',') { ++js.i; continue; }
-                                                    if (js.i < js.n && js.s[js.i] == ']') { ++js.i; break; }
-                                                    return false;
-                                                }
-                                            } else {
-                                                if (!js.consume(']')) return false;
-                                            }
-                                        } else {
-                                            if (!js.skip_value()) return false;
+                                            if (js.i < js.n && js.s[js.i] == ',') { ++js.i; continue; }
+                                            if (js.i < js.n && js.s[js.i] == '}') { ++js.i; break; }
+                                            return false;
                                         }
-                                        js.skip_ws();
-                                        if (js.i < js.n && js.s[js.i] == ',') { ++js.i; continue; }
-                                        if (js.i < js.n && js.s[js.i] == '}') { ++js.i; break; }
-                                        return false;
+                                    } else {
+                                        if (!js.consume('}')) return false;
                                     }
                                 } else {
-                                    if (!js.consume('}')) return false;
+                                    // e.g. "reasoning_effort": null -> disabled in model_settings_builder
+                                    settings_cfg_.default_reasoning_effort.clear();
+                                    settings_cfg_.allowed_reasoning_efforts.clear();
+                                    settings_cfg_.reasoning_effort_accepts_none = true;
+                                    if (!js.skip_value()) return false;
                                 }
                             } else {
                                 if (!js.skip_value()) return false;

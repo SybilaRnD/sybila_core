@@ -70,6 +70,7 @@ public:
     static constexpr int kEngramHeads      = 8;
     static constexpr int kEngramHashCols   = (kEngramMaxNgram - 1) * kEngramHeads; // 24
     static constexpr int kEngramHeadDim    = 256;
+    static constexpr int kEngramCompressedVocabSize = 99092;
     static constexpr int kEngramLookupDim  = kEngramHashCols * kEngramHeadDim; // 6144
     static constexpr int kEngramWidth      = 640;
     static constexpr int kEngramSendStride = 656; // 640 BF16 val + 8 FP32 partials (16 BF16)
@@ -78,15 +79,21 @@ public:
     static constexpr int kCompR2BlockSize  = 32;
     static constexpr int kCompR1BlockSize  = 64;
     static constexpr int kTailRingSlots    = 16;
-    static constexpr int kNoiseTokenId     = 128799;
-    static constexpr int kSinkhornIters    = 20;
+    static constexpr int kNoiseTokenId         = 128799;
+    static constexpr int kImageTokenId         = 129264;
+    static constexpr int kSinkhornIters        = 20;
+    static constexpr int kCandidateSourceLayer = 20;
+    static constexpr int kCandidateTopkBlocks  = 2048;
+    static constexpr int kCandidateBlockSize   = 8;
+    static constexpr int kCandidateThreshold   = kCandidateTopkBlocks * kCandidateBlockSize; // 16384
 
     // WAR-safe PP handoff payload per token (BF16 elements):
     //   [0 .. 20480): residual_4h (40960 B/tok)
     //   + 8 BF16 (16 B/tok): ffn_pre [4 FP32]
     //   + 1024 BF16 (2048 B/tok): topk_ragged [<=512 int32]
     //   + 8 BF16 (16 B/tok): topk_indptr [(T+1) int32 <= 8*T B for T>=1]
-    static constexpr int kPpActDimBf16     = kMhcTotalDim + 1040; // 21520 BF16 = 43040 B/tok
+    //   + 4096 BF16 (8192 B/tok): l20_cand_blocks [2048 int32] (for L20 -> L32/36 when ctx > 16384)
+    static constexpr int kPpActDimBf16     = kMhcTotalDim + 1040 + kCandidateTopkBlocks * 2; // 25616 BF16 = 51232 B/tok
 
     static constexpr float  kRmsEps        = 1.0e-20f;
     static constexpr float  kHcEps         = 1.0e-6f;
@@ -179,6 +186,8 @@ public:
         bool load_token_map_file(const std::string& path);
         void set_token_map(const std::vector<int32_t>& token_map, int32_t pad_raw_id);
         void reset_request(int req_slot);
+        void snapshot_prefix_slot(int req_slot, int pc_slot, int boundary_pos);
+        void restore_prefix_slot(int pc_slot, int req_slot);
         void gather_layer_host(int engram_idx,
                                const int32_t* tok_ids,
                                const int64_t* positions,
@@ -188,6 +197,12 @@ public:
                                uint8_t* out_mask);
         bool ready() const;
 
+        struct PcHistorySnap {
+            int start_pos    = 0;
+            int boundary_pos = 0;
+            std::vector<int32_t> tail;
+        };
+
         mutable std::mutex mu_;
         std::vector<int32_t> token_map_;
         int32_t pad_raw_id_        = 2;
@@ -195,6 +210,7 @@ public:
         bool token_map_ready_      = false;
         std::array<LayerTable, kNumEngramLayers> tables_{};
         std::unordered_map<int, std::vector<int32_t>> req_history_;
+        std::unordered_map<int, PcHistorySnap> pc_history_;
     };
 
     // Adaptive Sliding-K v21 Controller (per-request Dual-Timescale Hazard + Page-Hinkley CUSUM)
@@ -352,6 +368,7 @@ private:
         void*    router_w          = nullptr;  // [384, 5120] BF16
         void*    router_w_p16      = nullptr;  // [24, 160, 64] uint4 (gfx90a Zero-LDS router v22!)
         float*   router_bias       = nullptr;  // [384] FP32
+        float*   router_bias_vl    = nullptr;  // [384] FP32 (optional VL image-span router bias)
         uint8_t* w13_fp4           = nullptr;  // [384, 2 * moe_inter_local, 5120/2] (raw or prepack_unified)
         uint8_t* w13_scale         = nullptr;  // [384, 2 * moe_inter_local, 5120/32]
         uint8_t* w2_fp4            = nullptr;  // [384, 5120, moe_inter_local/2]
@@ -500,6 +517,7 @@ private:
         int32_t*  topk_indptr    = nullptr; // [T + 1]
         int32_t*  chunk_indptr   = nullptr; // [T + 1]
         int32_t*  topk_lens      = nullptr; // [T]
+        int32_t*  l20_cand_blocks = nullptr;// [T * 2048] (L20 -> L24/28/32/36 two-level candidates)
 
         // Sized strictly by max_dec_toks (num_splits > 1 only runs on T <= 16 -> saves 1.25 GiB/GPU!)
         float*    attn_part_m    = nullptr; // [T_dec * 8 * 20]
@@ -573,7 +591,9 @@ private:
                              const void* router_w, const void* router_w_p16, const float* router_bias,
                              const uint8_t* w13_u, const uint8_t* s13_u,
                              const uint8_t* w2_u,  const uint8_t* s2_u,
-                             int T, int E, int topk, int n_slices, hipStream_t stream) const;
+                             int T, int E, int topk, int n_slices, hipStream_t stream,
+                             const float* router_bias_vl = nullptr,
+                             const int32_t* vis_map = nullptr) const;
     void run_grouped_wo_a(GpuContext& ctx, int rank,
                           const void* attn_out_bf16,
                           const std::array<Mxfp8Weight, kOGroups>& wo_a_grps,

@@ -129,6 +129,20 @@ inline float ue8m0_inv_f32_cpu(uint8_t s_u8) {
     return std::ldexp(1.0f, 127 - static_cast<int>(s_u8));
 }
 
+inline uint16_t f32_to_bf16_rne_cpu(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+}
+
+std::string resolve_tok_embeddings_name(const SafetensorsIndex& ckpt) {
+    if (ckpt.has("tok_embeddings.weight")) return "tok_embeddings.weight";
+    if (ckpt.has("mm_embeddings.tok_embeddings.weight")) return "mm_embeddings.tok_embeddings.weight";
+    return "tok_embeddings.weight";
+}
+
 bool read_bf16_slice(
     const SafetensorsIndex& ckpt,
     const std::string& name,
@@ -190,23 +204,41 @@ bool quantize_bf16_slice_to_mxfp8_gpu(
             weight_name.substr(weight_name.size() - suffix.size()) == suffix) {
             const std::string qname = weight_name.substr(0, weight_name.size() - suffix.size()) + ".qscale_weight";
             const SafetensorEntry* qte = ckpt.find(qname);
-            if (qte && qte->dtype == DType::kFP32 && qte->shape.size() == 2 &&
-                sc_col_off + sc_cols <= qte->shape[1]) {
+            if (qte && qte->shape.size() == 2 &&
+                row_off >= 0 && row_off + rows <= qte->shape[0] &&
+                sc_col_off >= 0 && sc_col_off + sc_cols <= qte->shape[1] &&
+                (qte->dtype == DType::kFP32 || qte->dtype == DType::kU8)) {
                 const int64_t total_sc_cols = qte->shape[1];
                 ckpt_scales.resize(static_cast<size_t>(rows * sc_cols));
                 bool ok = true;
-                if (sc_cols == total_sc_cols && sc_col_off == 0) {
-                    const uint64_t rel = static_cast<uint64_t>(row_off * total_sc_cols) * sizeof(float);
-                    ok = ckpt.read_slice(qname, rel, ckpt_scales.size() * sizeof(float), ckpt_scales.data());
+                if (qte->dtype == DType::kFP32) {
+                    if (sc_cols == total_sc_cols && sc_col_off == 0) {
+                        const uint64_t rel = static_cast<uint64_t>(row_off * total_sc_cols) * sizeof(float);
+                        ok = ckpt.read_slice(qname, rel, ckpt_scales.size() * sizeof(float), ckpt_scales.data());
+                    } else {
+                        std::vector<float> tmp(static_cast<size_t>(rows * total_sc_cols));
+                        const uint64_t rel = static_cast<uint64_t>(row_off * total_sc_cols) * sizeof(float);
+                        ok = ckpt.read_slice(qname, rel, tmp.size() * sizeof(float), tmp.data());
+                        if (ok) {
+                            for (int64_t r = 0; r < rows; ++r) {
+                                std::memcpy(ckpt_scales.data() + static_cast<size_t>(r * sc_cols),
+                                            tmp.data() + static_cast<size_t>(r * total_sc_cols + sc_col_off),
+                                            static_cast<size_t>(sc_cols) * sizeof(float));
+                            }
+                        }
+                    }
                 } else {
-                    std::vector<float> tmp(static_cast<size_t>(rows * total_sc_cols));
-                    const uint64_t rel = static_cast<uint64_t>(row_off * total_sc_cols) * sizeof(float);
-                    ok = ckpt.read_slice(qname, rel, tmp.size() * sizeof(float), tmp.data());
+                    // UE8M0 uint8 scale bytes: convert exp byte -> float power-of-two
+                    std::vector<uint8_t> tmp_u8(static_cast<size_t>(rows * total_sc_cols));
+                    const uint64_t rel = static_cast<uint64_t>(row_off * total_sc_cols);
+                    ok = ckpt.read_slice(qname, rel, tmp_u8.size(), tmp_u8.data());
                     if (ok) {
                         for (int64_t r = 0; r < rows; ++r) {
-                            std::memcpy(ckpt_scales.data() + static_cast<size_t>(r * sc_cols),
-                                        tmp.data() + static_cast<size_t>(r * total_sc_cols + sc_col_off),
-                                        static_cast<size_t>(sc_cols) * sizeof(float));
+                            for (int64_t c = 0; c < sc_cols; ++c) {
+                                const uint8_t e = tmp_u8[static_cast<size_t>(r * total_sc_cols + sc_col_off + c)];
+                                ckpt_scales[static_cast<size_t>(r * sc_cols + c)] =
+                                    (e == 0u) ? 0.0f : std::ldexp(1.0f, static_cast<int>(e) - 127);
+                            }
                         }
                     }
                 }
@@ -286,6 +318,34 @@ bool load_bf16_tensor_gpu(
     return true;
 }
 
+bool load_bf16_or_f32_1d_as_bf16_gpu(
+    const SafetensorsIndex& ckpt,
+    const std::string& name,
+    int64_t exp_len,
+    void** gpu_dst,
+    hipStream_t stream)
+{
+    const SafetensorEntry* te = ckpt.find(name);
+    if (!te || te->shape.size() != 1 || te->shape[0] != exp_len) {
+        std::fprintf(stderr, "[sybila][nemochonk] Missing/bad 1D BF16/FP32 tensor '%s'\n", name.c_str());
+        return false;
+    }
+    std::vector<uint16_t> out(static_cast<size_t>(exp_len));
+    if (te->dtype == DType::kBF16) {
+        if (!ckpt.read_slice(name, 0, out.size() * 2ULL, out.data())) return false;
+    } else if (te->dtype == DType::kFP32) {
+        std::vector<float> tmp(static_cast<size_t>(exp_len));
+        if (!ckpt.read_slice(name, 0, tmp.size() * 4ULL, tmp.data())) return false;
+        for (int64_t i = 0; i < exp_len; ++i) {
+            out[static_cast<size_t>(i)] = f32_to_bf16_rne_cpu(tmp[static_cast<size_t>(i)]);
+        }
+    } else {
+        std::fprintf(stderr, "[sybila][nemochonk] Unsupported dtype for 1D tensor '%s'\n", name.c_str());
+        return false;
+    }
+    return upload_gpu_bytes(gpu_dst, out.data(), out.size() * 2ULL, stream, name.c_str());
+}
+
 bool load_f32_1d_gpu(
     const SafetensorsIndex& ckpt,
     const std::string& name,
@@ -343,6 +403,7 @@ inline void bf16_gemm(
             A_bf16, B_bf16, C_out, M, N, K,
             out_is_f32 ? 1 : 0, nt_weights ? 1 : 0, stream);
     } else {
+        ctx.rocblas[rank].set_stream(stream);
         ctx.rocblas[rank].gemm_bf16_nt(A_bf16, B_bf16, C_out, M, N, K, out_is_f32);
     }
 }
@@ -632,6 +693,22 @@ bool NemoChonkArch::verify_checkpoint_manifest(
         return true;
     };
 
+    auto require_bf16_or_f32 = [&](const std::string& name, std::initializer_list<int64_t> sh) -> bool {
+        const SafetensorEntry* te = ckpt.find(name);
+        if (!te || (te->dtype != DType::kBF16 && te->dtype != DType::kFP32) || te->shape.size() != sh.size()) {
+            std::fprintf(stderr, "[sybila][nemochonk][verify] MISSING/BAD (BF16/FP32): %s\n", name.c_str());
+            return false;
+        }
+        size_t i = 0;
+        for (int64_t d : sh) {
+            if (te->shape[i++] != d) {
+                std::fprintf(stderr, "[sybila][nemochonk][verify] SHAPE MISMATCH: %s\n", name.c_str());
+                return false;
+            }
+        }
+        return true;
+    };
+
     const int gdp_q_dim     = p.gdp_n_heads * p.gdp_qk_head_dim;
     const int gdp_k_dim     = p.gdp_n_heads * p.gdp_num_hh * p.gdp_qk_head_dim;
     const int gdp_v_dim     = p.gdp_n_heads * p.gdp_num_hh * p.gdp_v_head_dim;
@@ -641,18 +718,18 @@ bool NemoChonkArch::verify_checkpoint_manifest(
     const int w1_sk         = p.moe_latent_dim / kMxfp4BlockSize;
 
     bool ok = true;
-    ok &= require("tok_embeddings.weight", {V, H}, DType::kBF16);
+    ok &= require(resolve_tok_embeddings_name(ckpt), {V, H}, DType::kBF16);
     ok &= require("output.weight", {V, H}, DType::kBF16);
     ok &= require("norm.weight", {H}, DType::kBF16);
-    ok &= require("wide_residual_readout.read_logit", {p.wide_num_residuals}, DType::kBF16);
+    ok &= require_bf16_or_f32("wide_residual_readout.read_logit", {p.wide_num_residuals});
 
     for (int b = 0; b < kNemoChonkNumBlocks && ok; ++b) {
         const auto& sp = kNemoChonkBlockSpecs[b];
         const std::string ap = "layers." + std::to_string(sp.attn_ckpt_layer);
         ok &= require(ap + ".attention_norm.weight", {H}, DType::kBF16);
-        ok &= require(ap + ".attention_connection.reader.read_logit", {3}, DType::kBF16);
-        ok &= require(ap + ".attention_connection.writer.write_logit", {3}, DType::kBF16);
-        ok &= require(ap + ".attention_connection.writer.discount.retention_logit", {3}, DType::kBF16);
+        ok &= require_bf16_or_f32(ap + ".attention_connection.reader.read_logit", {3});
+        ok &= require_bf16_or_f32(ap + ".attention_connection.writer.write_logit", {3});
+        ok &= require_bf16_or_f32(ap + ".attention_connection.writer.discount.retention_logit", {3});
 
         if (sp.has_gdp) {
             ok &= require(ap + ".attention.wq.weight", {gdp_q_dim, H}, DType::kBF16);
@@ -749,9 +826,9 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         MoeHostStaging moe_stg;
 
         auto load_wide_conn = [&](const std::string& pfx, WideResWeights& dst) -> bool {
-            return load_bf16_tensor_gpu(ckpt, pfx + ".reader.read_logit", 1, 3, 0, 1, 0, 3, &dst.read_logit, st) &&
-                   load_bf16_tensor_gpu(ckpt, pfx + ".writer.write_logit", 1, 3, 0, 1, 0, 3, &dst.write_logit, st) &&
-                   load_bf16_tensor_gpu(ckpt, pfx + ".writer.discount.retention_logit", 1, 3, 0, 1, 0, 3, &dst.retention_logit, st);
+            return load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".reader.read_logit", 3, &dst.read_logit, st) &&
+                   load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".writer.write_logit", 3, &dst.write_logit, st) &&
+                   load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".writer.discount.retention_logit", 3, &dst.retention_logit, st);
         };
 
         auto load_gdp = [&](const std::string& pfx, GdpWeights& dst) -> bool {
@@ -789,27 +866,30 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             const SafetensorEntry* ta = ckpt.find(pfx + ".decay.A_log");
             const SafetensorEntry* tb = ckpt.find(pfx + ".decay.dt_bias");
             if (!ta || !tb || ta->shape.size() != 1 || ta->shape[0] != p.gdp_n_heads ||
-                tb->shape.size() != 1 || tb->shape[0] != p.gdp_n_heads || ta->dtype != tb->dtype) {
+                tb->shape.size() != 1 || tb->shape[0] != p.gdp_n_heads ||
+                (ta->dtype != DType::kBF16 && ta->dtype != DType::kFP32) ||
+                (tb->dtype != DType::kBF16 && tb->dtype != DType::kFP32)) {
                 return false;
             }
             std::vector<float> a_log(static_cast<size_t>(gdp_heads_l));
             std::vector<float> neg_exp_a(static_cast<size_t>(gdp_heads_l));
             std::vector<float> dt_bias(static_cast<size_t>(gdp_heads_l));
             if (ta->dtype == DType::kBF16) {
-                std::vector<uint16_t> tmp_a(static_cast<size_t>(gdp_heads_l)), tmp_b(static_cast<size_t>(gdp_heads_l));
-                if (!ckpt.read_slice(pfx + ".decay.A_log", static_cast<uint64_t>(h_off) * 2ULL, tmp_a.size() * 2ULL, tmp_a.data()) ||
-                    !ckpt.read_slice(pfx + ".decay.dt_bias", static_cast<uint64_t>(h_off) * 2ULL, tmp_b.size() * 2ULL, tmp_b.data())) return false;
-                for (int i = 0; i < gdp_heads_l; ++i) {
-                    a_log[static_cast<size_t>(i)]     = bf16_to_f32_cpu(tmp_a[static_cast<size_t>(i)]);
-                    neg_exp_a[static_cast<size_t>(i)] = -std::exp(a_log[static_cast<size_t>(i)]);
-                    dt_bias[static_cast<size_t>(i)]   = bf16_to_f32_cpu(tmp_b[static_cast<size_t>(i)]);
-                }
+                std::vector<uint16_t> tmp_a(static_cast<size_t>(gdp_heads_l));
+                if (!ckpt.read_slice(pfx + ".decay.A_log", static_cast<uint64_t>(h_off) * 2ULL, tmp_a.size() * 2ULL, tmp_a.data())) return false;
+                for (int i = 0; i < gdp_heads_l; ++i) a_log[static_cast<size_t>(i)] = bf16_to_f32_cpu(tmp_a[static_cast<size_t>(i)]);
             } else {
-                if (!ckpt.read_slice(pfx + ".decay.A_log", static_cast<uint64_t>(h_off) * 4ULL, a_log.size() * 4ULL, a_log.data()) ||
-                    !ckpt.read_slice(pfx + ".decay.dt_bias", static_cast<uint64_t>(h_off) * 4ULL, dt_bias.size() * 4ULL, dt_bias.data())) return false;
-                for (int i = 0; i < gdp_heads_l; ++i) {
-                    neg_exp_a[static_cast<size_t>(i)] = -std::exp(a_log[static_cast<size_t>(i)]);
-                }
+                if (!ckpt.read_slice(pfx + ".decay.A_log", static_cast<uint64_t>(h_off) * 4ULL, a_log.size() * 4ULL, a_log.data())) return false;
+            }
+            if (tb->dtype == DType::kBF16) {
+                std::vector<uint16_t> tmp_b(static_cast<size_t>(gdp_heads_l));
+                if (!ckpt.read_slice(pfx + ".decay.dt_bias", static_cast<uint64_t>(h_off) * 2ULL, tmp_b.size() * 2ULL, tmp_b.data())) return false;
+                for (int i = 0; i < gdp_heads_l; ++i) dt_bias[static_cast<size_t>(i)] = bf16_to_f32_cpu(tmp_b[static_cast<size_t>(i)]);
+            } else {
+                if (!ckpt.read_slice(pfx + ".decay.dt_bias", static_cast<uint64_t>(h_off) * 4ULL, dt_bias.size() * 4ULL, dt_bias.data())) return false;
+            }
+            for (int i = 0; i < gdp_heads_l; ++i) {
+                neg_exp_a[static_cast<size_t>(i)] = -std::exp(a_log[static_cast<size_t>(i)]);
             }
             if (!upload_gpu_bytes(reinterpret_cast<void**>(&dst.A_log), a_log.data(), a_log.size() * 4ULL, st, "A_log") ||
                 !upload_gpu_bytes(reinterpret_cast<void**>(&dst.neg_exp_A), neg_exp_a.data(), neg_exp_a.size() * 4ULL, st, "neg_exp_A") ||
@@ -851,7 +931,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
 
         auto load_moe = [&](const std::string& pfx, bool has_wide_res, LatentMoeWeights& dst) -> bool {
             if (has_wide_res) {
-                if (!load_bf16_tensor_gpu(ckpt, pfx + ".shortcut_moe_reader.read_logit", 1, 3, 0, 1, 0, 3, &dst.shortcut_read_logit, st)) return false;
+                if (!load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".shortcut_moe_reader.read_logit", 3, &dst.shortcut_read_logit, st)) return false;
             }
             if (!load_bf16_tensor_gpu(ckpt, pfx + ".shortcut_moe_pre_norm.weight", 1, H, 0, 1, 0, H, &dst.shortcut_pre_norm, st) ||
                 !load_bf16_tensor_gpu(ckpt, pfx + ".gate.weight", p.num_experts, H, 0, p.num_experts, 0, H, &dst.gate_w, st) ||
@@ -943,7 +1023,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
 
         // 1. Top-level weights (stage 0 owns tok_embeddings; last stage owns lm_head + norm + optional MTP embed)
         if (is_first || (is_last && has_mtp_ckpt)) {
-            if (!load_bf16_tensor_gpu(ckpt, "tok_embeddings.weight", V, H, 0, V, 0, H, &rw.embed_tokens, st)) {
+            if (!load_bf16_tensor_gpu(ckpt, resolve_tok_embeddings_name(ckpt), V, H, 0, V, 0, H, &rw.embed_tokens, st)) {
                 load_ok.store(false);
                 return;
             }
@@ -952,7 +1032,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             if (!load_bf16_tensor_gpu(ckpt, "output.weight", V, H, tp_rank * v_l, v_l, 0, H, &rw.lm_head, st,
                                       (cfg.use_mxfp8_decode && cfg.load_spec) ? &rw.lm_head_mxfp8.weight : nullptr,
                                       (cfg.use_mxfp8_decode && cfg.load_spec) ? &rw.lm_head_mxfp8.weight_scale : nullptr) ||
-                !load_bf16_tensor_gpu(ckpt, "wide_residual_readout.read_logit", 1, 3, 0, 1, 0, 3, &rw.final_read_logit, st) ||
+                !load_bf16_or_f32_1d_as_bf16_gpu(ckpt, "wide_residual_readout.read_logit", p.wide_num_residuals, &rw.final_read_logit, st) ||
                 !load_bf16_tensor_gpu(ckpt, "norm.weight", 1, H, 0, 1, 0, H, &rw.final_norm, st)) {
                 load_ok.store(false);
                 return;
@@ -1674,6 +1754,7 @@ void NemoChonkArch::run_lm_head_rank(
                 x_lm_bf16, w.lm_head, ca.local_logits_f32,
                 lm_rows, vocab_l, m.hidden_size, /*out_is_f32=*/1, /*nt_weights=*/1, s);
         } else {
+            ctx.rocblas[rank].set_stream(s);
             ctx.rocblas[rank].gemm_bf16_nt(
                 x_lm_bf16, w.lm_head, ca.local_logits_f32,
                 lm_rows, vocab_l, m.hidden_size, /*out_f32=*/true);
@@ -1689,7 +1770,12 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
     const int num_tokens = args.num_tokens;
     if (num_tokens <= 0) return;
 
-    hipStream_t s     = ctx.main_streams[rank];
+    const bool is_prefill = (args.prefill_mode != 0);
+    hipStream_t s =
+        (ctx.cfg.enable_track_a_cumask && ctx.track_a_streams_ready &&
+         !is_prefill && ctx.main_dec_streams[rank])
+            ? ctx.main_dec_streams[rank]
+            : ctx.main_streams[rank];
     hipStream_t aux_s = ctx.aux_streams[rank];
     auto& ca = ctx.arena[rank];
     auto& ar = arch_arena_[rank];
@@ -1699,7 +1785,6 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
     const auto& p = m.nemochonk;
     const int H   = m.hidden_size;
 
-    const bool is_prefill = (args.prefill_mode != 0);
     // Zero-jitter dual-stream overlap: strictly single-stream for T == 1 (#161/#163),
     // and uses 64-slot aux_fork_ev_ring / aux_join_ev_ring (Target 0..55, MTP 56..59) -> zero event reuse!
     const bool use_dual =
@@ -2015,7 +2100,11 @@ void NemoChonkArch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForward
     if (!mtp.loaded) return;
     const int tp_rank = ctx.tp_rank_of(rank);
 
-    hipStream_t s     = ctx.main_streams[rank];
+    hipStream_t s =
+        (ctx.cfg.enable_track_a_cumask && ctx.track_a_streams_ready &&
+         !args.is_prefill && ctx.main_dec_streams[rank])
+            ? ctx.main_dec_streams[rank]
+            : ctx.main_streams[rank];
     hipStream_t aux_s = ctx.aux_streams[rank];
     auto& ca = ctx.arena[rank];
     auto& ar = arch_arena_[rank];

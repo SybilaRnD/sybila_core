@@ -49,6 +49,19 @@ __device__ __forceinline__ float bf16_hi_f32(uint32_t u) {
     return __builtin_bit_cast(float, v);
 }
 
+// Saturating FP32 -> FP16 clamp (prevents BF16 activations |x| > 65504 from overflowing to FP16 Inf -> NaN!)
+__device__ __forceinline__ _Float16 f32_to_fp16_sat(float x) {
+    return (_Float16)fminf(fmaxf(x, -65504.0f), 65504.0f);
+}
+
+__device__ __forceinline__ Fp16x2 bf16_pair_lo_fp16x2_sat(uint32_t a, uint32_t b) {
+    return {f32_to_fp16_sat(bf16_lo_f32(a)), f32_to_fp16_sat(bf16_lo_f32(b))};
+}
+
+__device__ __forceinline__ Fp16x2 bf16_pair_hi_fp16x2_sat(uint32_t a, uint32_t b) {
+    return {f32_to_fp16_sat(bf16_hi_f32(a)), f32_to_fp16_sat(bf16_hi_f32(b))};
+}
+
 __device__ __forceinline__ uint16_t f32_to_bf16_rne(float f) {
     uint32_t u = __builtin_bit_cast(uint32_t, f);
     if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
@@ -259,14 +272,14 @@ void mxfp8_gemv_1w_k1024_kernel(
         for (int m = 0; m < M_FIXED; ++m) {
             const uint4* xp = reinterpret_cast<const uint4*>(A_bf16 + int64_t(m) * K + col0);
             const uint4 x0 = xp[0], x1 = xp[1];
-            Fp16x2 xe0 = {(_Float16)bf16_lo_f32(x0.x), (_Float16)bf16_lo_f32(x0.y)};
-            Fp16x2 xo0 = {(_Float16)bf16_hi_f32(x0.x), (_Float16)bf16_hi_f32(x0.y)};
-            Fp16x2 xe1 = {(_Float16)bf16_lo_f32(x0.z), (_Float16)bf16_lo_f32(x0.w)};
-            Fp16x2 xo1 = {(_Float16)bf16_hi_f32(x0.z), (_Float16)bf16_hi_f32(x0.w)};
-            Fp16x2 xe2 = {(_Float16)bf16_lo_f32(x1.x), (_Float16)bf16_lo_f32(x1.y)};
-            Fp16x2 xo2 = {(_Float16)bf16_hi_f32(x1.x), (_Float16)bf16_hi_f32(x1.y)};
-            Fp16x2 xe3 = {(_Float16)bf16_lo_f32(x1.z), (_Float16)bf16_lo_f32(x1.w)};
-            Fp16x2 xo3 = {(_Float16)bf16_hi_f32(x1.z), (_Float16)bf16_hi_f32(x1.w)};
+            Fp16x2 xe0 = bf16_pair_lo_fp16x2_sat(x0.x, x0.y);
+            Fp16x2 xo0 = bf16_pair_hi_fp16x2_sat(x0.x, x0.y);
+            Fp16x2 xe1 = bf16_pair_lo_fp16x2_sat(x0.z, x0.w);
+            Fp16x2 xo1 = bf16_pair_hi_fp16x2_sat(x0.z, x0.w);
+            Fp16x2 xe2 = bf16_pair_lo_fp16x2_sat(x1.x, x1.y);
+            Fp16x2 xo2 = bf16_pair_hi_fp16x2_sat(x1.x, x1.y);
+            Fp16x2 xe3 = bf16_pair_lo_fp16x2_sat(x1.z, x1.w);
+            Fp16x2 xo3 = bf16_pair_hi_fp16x2_sat(x1.z, x1.w);
 
             float d = __builtin_amdgcn_fdot2(xe0, we0, 0.0f, false);
             d = __builtin_amdgcn_fdot2(xo0, wo0, d, false);
@@ -338,10 +351,10 @@ void mxfp8_gemv_k128_kernel(
         #pragma unroll
         for (int m = 0; m < M_FIXED; ++m) {
             const uint4 xraw = *reinterpret_cast<const uint4*>(A_bf16 + int64_t(m) * K + col0);
-            Fp16x2 xe0 = {(_Float16)bf16_lo_f32(xraw.x), (_Float16)bf16_lo_f32(xraw.y)};
-            Fp16x2 xo0 = {(_Float16)bf16_hi_f32(xraw.x), (_Float16)bf16_hi_f32(xraw.y)};
-            Fp16x2 xe1 = {(_Float16)bf16_lo_f32(xraw.z), (_Float16)bf16_lo_f32(xraw.w)};
-            Fp16x2 xo1 = {(_Float16)bf16_hi_f32(xraw.z), (_Float16)bf16_hi_f32(xraw.w)};
+            Fp16x2 xe0 = bf16_pair_lo_fp16x2_sat(xraw.x, xraw.y);
+            Fp16x2 xo0 = bf16_pair_hi_fp16x2_sat(xraw.x, xraw.y);
+            Fp16x2 xe1 = bf16_pair_lo_fp16x2_sat(xraw.z, xraw.w);
+            Fp16x2 xo1 = bf16_pair_hi_fp16x2_sat(xraw.z, xraw.w);
             float d = __builtin_amdgcn_fdot2(xe0, we0, 0.0f, false);
             d = __builtin_amdgcn_fdot2(xo0, wo0, d, false);
             d = __builtin_amdgcn_fdot2(xe1, we1, d, false);
@@ -447,10 +460,10 @@ void mxfp8_mfma_k128_splitk_kernel(
                 if (a_row != nullptr) {
                     const uint2 av0 = *reinterpret_cast<const uint2*>(a_row + kc + sb * 32 + 0);
                     const uint2 av1 = *reinterpret_cast<const uint2*>(a_row + kc + sb * 32 + 16);
-                    a0 = {(_Float16)bf16_lo_f32(av0.x), (_Float16)bf16_lo_f32(av0.y),
-                          (_Float16)bf16_hi_f32(av0.x), (_Float16)bf16_hi_f32(av0.y)};
-                    a1 = {(_Float16)bf16_lo_f32(av1.x), (_Float16)bf16_lo_f32(av1.y),
-                          (_Float16)bf16_hi_f32(av1.x), (_Float16)bf16_hi_f32(av1.y)};
+                    a0 = {f32_to_fp16_sat(bf16_lo_f32(av0.x)), f32_to_fp16_sat(bf16_lo_f32(av0.y)),
+                          f32_to_fp16_sat(bf16_hi_f32(av0.x)), f32_to_fp16_sat(bf16_hi_f32(av0.y))};
+                    a1 = {f32_to_fp16_sat(bf16_lo_f32(av1.x)), f32_to_fp16_sat(bf16_lo_f32(av1.y)),
+                          f32_to_fp16_sat(bf16_hi_f32(av1.x)), f32_to_fp16_sat(bf16_hi_f32(av1.y))};
                 }
 
                 Float4 blk_acc = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -539,14 +552,14 @@ void mxfp8_mfma_1w_kernel(
             const uint4* xp = reinterpret_cast<const uint4*>(A_bf16 + int64_t(mr) * K + kc);
             const uint4 x0 = xp[0], x1 = xp[1];
             const int xi = wc * 8;
-            s_x[wr][xi + 0] = {(_Float16)bf16_lo_f32(x0.x), (_Float16)bf16_lo_f32(x0.y)};
-            s_x[wr][xi + 1] = {(_Float16)bf16_hi_f32(x0.x), (_Float16)bf16_hi_f32(x0.y)};
-            s_x[wr][xi + 2] = {(_Float16)bf16_lo_f32(x0.z), (_Float16)bf16_lo_f32(x0.w)};
-            s_x[wr][xi + 3] = {(_Float16)bf16_hi_f32(x0.z), (_Float16)bf16_hi_f32(x0.w)};
-            s_x[wr][xi + 4] = {(_Float16)bf16_lo_f32(x1.x), (_Float16)bf16_lo_f32(x1.y)};
-            s_x[wr][xi + 5] = {(_Float16)bf16_hi_f32(x1.x), (_Float16)bf16_hi_f32(x1.y)};
-            s_x[wr][xi + 6] = {(_Float16)bf16_lo_f32(x1.z), (_Float16)bf16_lo_f32(x1.w)};
-            s_x[wr][xi + 7] = {(_Float16)bf16_hi_f32(x1.z), (_Float16)bf16_hi_f32(x1.w)};
+            s_x[wr][xi + 0] = bf16_pair_lo_fp16x2_sat(x0.x, x0.y);
+            s_x[wr][xi + 1] = bf16_pair_hi_fp16x2_sat(x0.x, x0.y);
+            s_x[wr][xi + 2] = bf16_pair_lo_fp16x2_sat(x0.z, x0.w);
+            s_x[wr][xi + 3] = bf16_pair_hi_fp16x2_sat(x0.z, x0.w);
+            s_x[wr][xi + 4] = bf16_pair_lo_fp16x2_sat(x1.x, x1.y);
+            s_x[wr][xi + 5] = bf16_pair_hi_fp16x2_sat(x1.x, x1.y);
+            s_x[wr][xi + 6] = bf16_pair_lo_fp16x2_sat(x1.z, x1.w);
+            s_x[wr][xi + 7] = bf16_pair_hi_fp16x2_sat(x1.z, x1.w);
         } else {
             const int xi = wc * 8;
             const Fp16x2 z = {(_Float16)0.0f, (_Float16)0.0f};
@@ -649,10 +662,10 @@ void mxfp8_mfma_4w_bk128_kernel(
         const int mr = m_base + xr;
         if (mr < M) {
             const uint4 xv = *reinterpret_cast<const uint4*>(A_bf16 + int64_t(mr) * K + k0 + x8 * 8);
-            s_x[xr][x8 * 4 + 0] = {(_Float16)bf16_lo_f32(xv.x), (_Float16)bf16_lo_f32(xv.y)};
-            s_x[xr][x8 * 4 + 1] = {(_Float16)bf16_hi_f32(xv.x), (_Float16)bf16_hi_f32(xv.y)};
-            s_x[xr][x8 * 4 + 2] = {(_Float16)bf16_lo_f32(xv.z), (_Float16)bf16_lo_f32(xv.w)};
-            s_x[xr][x8 * 4 + 3] = {(_Float16)bf16_hi_f32(xv.z), (_Float16)bf16_hi_f32(xv.w)};
+            s_x[xr][x8 * 4 + 0] = bf16_pair_lo_fp16x2_sat(xv.x, xv.y);
+            s_x[xr][x8 * 4 + 1] = bf16_pair_hi_fp16x2_sat(xv.x, xv.y);
+            s_x[xr][x8 * 4 + 2] = bf16_pair_lo_fp16x2_sat(xv.z, xv.w);
+            s_x[xr][x8 * 4 + 3] = bf16_pair_hi_fp16x2_sat(xv.z, xv.w);
         } else {
             const Fp16x2 z = {(_Float16)0.0f, (_Float16)0.0f};
             s_x[xr][x8 * 4 + 0] = z; s_x[xr][x8 * 4 + 1] = z;
@@ -877,8 +890,8 @@ void lm_head_mxfp8_argmax_small_t_kernel(
             const float x1 = bf16_hi_f32(xr.x);
             const float x2 = bf16_lo_f32(xr.y);
             const float x3 = bf16_hi_f32(xr.y);
-            smem.xe[t][i * 2 + 0] = {(_Float16)x0, (_Float16)x2};
-            smem.xe[t][i * 2 + 1] = {(_Float16)x1, (_Float16)x3};
+            smem.xe[t][i * 2 + 0] = {f32_to_fp16_sat(x0), f32_to_fp16_sat(x2)};
+            smem.xe[t][i * 2 + 1] = {f32_to_fp16_sat(x1), f32_to_fp16_sat(x3)};
         }
     }
     __syncthreads();
@@ -1002,10 +1015,10 @@ void lm_head_mxfp8_argmax_mfma_v3_kernel(
     auto load_x_tile = [&](int buf, int k0) {
         if (mr < T) {
             uint4 xv = *reinterpret_cast<const uint4*>(x_bf16 + int64_t(mr) * K + k0 + x8 * 8);
-            smem.g.x[buf][xr][x8 * 4 + 0] = {(_Float16)bf16_lo_f32(xv.x), (_Float16)bf16_lo_f32(xv.y)};
-            smem.g.x[buf][xr][x8 * 4 + 1] = {(_Float16)bf16_hi_f32(xv.x), (_Float16)bf16_hi_f32(xv.y)};
-            smem.g.x[buf][xr][x8 * 4 + 2] = {(_Float16)bf16_lo_f32(xv.z), (_Float16)bf16_lo_f32(xv.w)};
-            smem.g.x[buf][xr][x8 * 4 + 3] = {(_Float16)bf16_hi_f32(xv.z), (_Float16)bf16_hi_f32(xv.w)};
+            smem.g.x[buf][xr][x8 * 4 + 0] = bf16_pair_lo_fp16x2_sat(xv.x, xv.y);
+            smem.g.x[buf][xr][x8 * 4 + 1] = bf16_pair_hi_fp16x2_sat(xv.x, xv.y);
+            smem.g.x[buf][xr][x8 * 4 + 2] = bf16_pair_lo_fp16x2_sat(xv.z, xv.w);
+            smem.g.x[buf][xr][x8 * 4 + 3] = bf16_pair_hi_fp16x2_sat(xv.z, xv.w);
         } else {
             Fp16x2 z = {(_Float16)0.0f, (_Float16)0.0f};
             smem.g.x[buf][xr][x8 * 4 + 0] = z; smem.g.x[buf][xr][x8 * 4 + 1] = z;
@@ -1200,8 +1213,8 @@ void mxfp8_gemv_k32_kernel(
         #pragma unroll
         for (int m = 0; m < M_FIXED; ++m) {
             const uint2 x2 = *reinterpret_cast<const uint2*>(A_bf16 + int64_t(m) * K + col0);
-            Fp16x2 xe0 = {(_Float16)bf16_lo_f32(x2.x), (_Float16)bf16_lo_f32(x2.y)};
-            Fp16x2 xo0 = {(_Float16)bf16_hi_f32(x2.x), (_Float16)bf16_hi_f32(x2.y)};
+            Fp16x2 xe0 = bf16_pair_lo_fp16x2_sat(x2.x, x2.y);
+            Fp16x2 xo0 = bf16_pair_hi_fp16x2_sat(x2.x, x2.y);
             float d = __builtin_amdgcn_fdot2(xe0, we0, 0.0f, false);
             d = __builtin_amdgcn_fdot2(xo0, wo0, d, false);
             acc[m] = fmaf(d, sc, acc[m]);

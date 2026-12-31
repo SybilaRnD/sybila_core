@@ -1326,6 +1326,10 @@ def emit_mxfp8_v21_nt1_asm(
                 for sp in range(1, grid_sp):
                     E(f"v_add_f32_e32 v8, v8, v{8+sp}")
                     E(f"v_add_f32_e32 v16, v16, v{16+sp}")
+                # DSV4.1 swiglu_limit=10.0: gate = min(gate, 10.0), up = clamp(up, -10.0, 10.0)
+                E("v_min_f32_e32 v8, 0x41200000, v8")
+                E("v_min_f32_e32 v16, 0x41200000, v16")
+                E("v_max_f32_e32 v16, 0xc1200000, v16")
                 E("v_mul_f32_e32 v20, s47, v8")
                 E("v_exp_f32_e32 v20, v20")
                 E("v_add_f32_e32 v20, 1.0, v20")

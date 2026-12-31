@@ -300,8 +300,16 @@ void SybilaEngine::snapshot_prefix_entry(int req_slot,
     if (prefix_cache_.capacity() <= 0 || prefix_len <= 0) return;
 
     const int bs = kv_pool_.block_size();
-    const int n_full = prefix_len / bs;
-    const int rem    = prefix_len % bs;
+    int n_full = prefix_len / bs;
+    const int rem = prefix_len % bs;
+    // If speculative MTP/DSpark is loaded and prefix_len is block-aligned (rem == 0),
+    // resuming MTP runs a 1-token bridge at position (prefix_len - 1), which writes to
+    // slot (bs - 1) of block (n_full - 1). Privatize that last block via CoW so shared
+    // full_blocks stay 100% read-only across concurrent requests!
+    const bool need_private_boundary = (rem > 0) || (arch_->is_spec_loaded() && n_full > 0);
+    if (rem == 0 && need_private_boundary) {
+        --n_full;
+    }
 
     std::vector<int32_t> full_blocks;
     full_blocks.reserve(static_cast<size_t>(n_full));
@@ -311,10 +319,10 @@ void SybilaEngine::snapshot_prefix_entry(int req_slot,
         full_blocks.push_back(pb);
     }
 
-    // Allocate a PRIVATE boundary block if prefix_len is not block-aligned (zero mutation aliasing!)
+    // Allocate a PRIVATE boundary block if prefix_len is unaligned or MTP bridge may write (prefix_len - 1)
     int32_t boundary_src = -1;
     int32_t boundary_dst = -1;
-    if (rem > 0) {
+    if (need_private_boundary) {
         boundary_src = kv_pool_.block_at(req_slot, n_full);
         if (boundary_src < 0) return;
         hipStream_t ws[4] = {};
@@ -1199,6 +1207,8 @@ GenerateResult SybilaEngine::generate_batch_impl(
     std::vector<int64_t> h_init_pos(static_cast<size_t>(B * (K + 1)), 0);
     std::vector<int64_t> h_init_kv(static_cast<size_t>(B * (K + 1)), -1);
     std::vector<int32_t> h_init_treq(static_cast<size_t>(B * (K + 1)), 0);
+    std::vector<int64_t> h_init_deltas(static_cast<size_t>(B * (K + 1)), 0);
+    std::vector<int64_t> h_mtp_deltas(static_cast<size_t>(B), 0);
     int max_cur_seq = 0;
 
     for (int r = 0; r < B; ++r) {
@@ -1208,6 +1218,8 @@ GenerateResult SybilaEngine::generate_batch_impl(
         ensure_req_kv_capacity(r, compute_tight_kv_target_len(c, K, ctx_.cfg.max_seq_len),
                                hit_entries[static_cast<size_t>(r)]);
         h_init_ids[static_cast<size_t>(r * (K + 1))] = first_tokens[static_cast<size_t>(r)];
+        const int64_t r_delta = (has_mrope && r == 0) ? rope_delta : 0;
+        h_mtp_deltas[static_cast<size_t>(r)] = r_delta;
         if (do_dspark) {
             for (int dk = 0; dk < K; ++dk) {
                 h_init_ids[static_cast<size_t>(r * (K + 1) + 1 + dk)] =
@@ -1215,9 +1227,10 @@ GenerateResult SybilaEngine::generate_batch_impl(
             }
         }
         for (int j = 0; j <= K; ++j) {
-            h_init_pos[static_cast<size_t>(r * (K + 1) + j)]  = static_cast<int64_t>(c + j);
-            h_init_kv[static_cast<size_t>(r * (K + 1) + j)]   = phys_kv_slot(kv_pool_, r, c + j);
-            h_init_treq[static_cast<size_t>(r * (K + 1) + j)] = r;
+            h_init_pos[static_cast<size_t>(r * (K + 1) + j)]    = static_cast<int64_t>(c + j);
+            h_init_kv[static_cast<size_t>(r * (K + 1) + j)]     = phys_kv_slot(kv_pool_, r, c + j);
+            h_init_treq[static_cast<size_t>(r * (K + 1) + j)]   = r;
+            h_init_deltas[static_cast<size_t>(r * (K + 1) + j)] = r_delta;
         }
     }
     upload_block_tables();
@@ -1244,8 +1257,10 @@ GenerateResult SybilaEngine::generate_batch_impl(
         (void)hipMemcpyAsync(ar.step_tok_req_slot, h_init_treq.data(),
                              h_init_treq.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
         if (has_mrope) {
-            (void)hipMemcpyAsync(ar.step_rope_delta_dev, &rope_delta, sizeof(int64_t),
-                                 hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(ar.step_rope_delta_dev, h_init_deltas.data(),
+                                 h_init_deltas.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(ar.mtp_rope_delta_dev, h_mtp_deltas.data(),
+                                 h_mtp_deltas.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
         }
         const uint64_t zero64 = 0ULL;
         (void)hipMemcpyAsync(ar.dev_ring_seq, &zero64, sizeof(uint64_t), hipMemcpyHostToDevice, st);
@@ -1277,10 +1292,22 @@ GenerateResult SybilaEngine::generate_batch_impl(
                                  static_cast<size_t>(B) * static_cast<size_t>(state_dim) * sizeof(uint16_t),
                                  hipMemcpyDeviceToDevice, st);
             if (has_mrope) {
-                const int last_p0 = std::max(0, cur_seq_lens[0] - 1);
-                (void)hipMemcpyAsync(ar.step_mrope_pos_3d,
-                                     mm->mrope_pos_3d.data() + static_cast<size_t>(last_p0) * 3ULL,
-                                     3ULL * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                std::vector<int64_t> h_mrope_seed(static_cast<size_t>(B) * 3ULL, 0);
+                for (int r = 0; r < B; ++r) {
+                    const int last_pr = std::max(0, cur_seq_lens[static_cast<size_t>(r)] - 1);
+                    if (r == 0 && static_cast<size_t>(last_pr + 1) * 3ULL <= mm->mrope_pos_3d.size()) {
+                        h_mrope_seed[0] = mm->mrope_pos_3d[static_cast<size_t>(last_pr) * 3ULL + 0];
+                        h_mrope_seed[1] = mm->mrope_pos_3d[static_cast<size_t>(last_pr) * 3ULL + 1];
+                        h_mrope_seed[2] = mm->mrope_pos_3d[static_cast<size_t>(last_pr) * 3ULL + 2];
+                    } else {
+                        h_mrope_seed[static_cast<size_t>(r) * 3ULL + 0] = static_cast<int64_t>(last_pr);
+                        h_mrope_seed[static_cast<size_t>(r) * 3ULL + 1] = static_cast<int64_t>(last_pr);
+                        h_mrope_seed[static_cast<size_t>(r) * 3ULL + 2] = static_cast<int64_t>(last_pr);
+                    }
+                }
+                (void)hipMemcpyAsync(ar.step_mrope_pos_3d, h_mrope_seed.data(),
+                                     h_mrope_seed.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                (void)hipStreamSynchronize(st);
             }
 
             for (int dk = 0; dk < K; ++dk) {

@@ -2677,4 +2677,62 @@ void sybila_transpose_groups_bf16(
     }
 }
 
+__global__ __launch_bounds__(256)
+void overlay_visual_embeds_vec8_kernel(
+    const uint4*   __restrict__ visual_embeds,
+    const int32_t* __restrict__ vis_map,
+    uint4*         __restrict__ hidden,
+    int32_t num_tokens, int32_t H8
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= num_tokens) return;
+    const int32_t vidx = vis_map[t];
+    if (vidx < 0) return;
+    const uint4* src = visual_embeds + static_cast<int64_t>(vidx) * H8;
+    uint4*       dst = hidden        + static_cast<int64_t>(t)    * H8;
+    for (int i = static_cast<int>(threadIdx.x); i < H8; i += 256) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ __launch_bounds__(256)
+void overlay_visual_embeds_scalar_kernel(
+    const uint16_t* __restrict__ visual_embeds,
+    const int32_t*  __restrict__ vis_map,
+    uint16_t*       __restrict__ hidden,
+    int32_t num_tokens, int32_t hidden_size
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= num_tokens) return;
+    const int32_t vidx = vis_map[t];
+    if (vidx < 0) return;
+    const uint16_t* src = visual_embeds + static_cast<int64_t>(vidx) * hidden_size;
+    uint16_t*       dst = hidden        + static_cast<int64_t>(t)    * hidden_size;
+    for (int i = static_cast<int>(threadIdx.x); i < hidden_size; i += 256) {
+        dst[i] = src[i];
+    }
+}
+
+void sybila_overlay_visual_embeds_bf16(
+    const void* visual_embeds_bf16, const int32_t* vis_map, void* hidden_bf16,
+    int32_t num_tokens, int32_t hidden_size, hipStream_t stream
+) {
+    if (num_tokens <= 0 || hidden_size <= 0 || !visual_embeds_bf16 || !vis_map || !hidden_bf16) return;
+    if (((hidden_size & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(visual_embeds_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(hidden_bf16) & 15u) == 0u)) {
+        overlay_visual_embeds_vec8_kernel<<<static_cast<unsigned int>(num_tokens), 256, 0, stream>>>(
+            static_cast<const uint4*>(visual_embeds_bf16),
+            vis_map,
+            static_cast<uint4*>(hidden_bf16),
+            num_tokens, hidden_size >> 3);
+    } else {
+        overlay_visual_embeds_scalar_kernel<<<static_cast<unsigned int>(num_tokens), 256, 0, stream>>>(
+            static_cast<const uint16_t*>(visual_embeds_bf16),
+            vis_map,
+            static_cast<uint16_t*>(hidden_bf16),
+            num_tokens, hidden_size);
+    }
+}
+
 } // namespace sybila::kernels::generic

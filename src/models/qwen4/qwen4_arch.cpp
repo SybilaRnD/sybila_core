@@ -183,6 +183,7 @@ inline void bf16_gemm(
             A_bf16, B_bf16, C_out, M, N, K,
             out_is_f32 ? 1 : 0, nt_weights ? 1 : 0, stream);
     } else {
+        ctx.rocblas[rank].set_stream(stream);
         ctx.rocblas[rank].gemm_bf16_nt(A_bf16, B_bf16, C_out, M, N, K, out_is_f32);
     }
 }
@@ -1818,7 +1819,11 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
     ensure_arch_scratch(ctx, rank);
 
     const bool is_prefill = (args.prefill_mode != 0);
-    hipStream_t s   = ctx.main_streams[rank];
+    hipStream_t s =
+        (ctx.cfg.enable_track_a_cumask && ctx.track_a_streams_ready &&
+         !is_prefill && ctx.main_dec_streams[rank])
+            ? ctx.main_dec_streams[rank]
+            : ctx.main_streams[rank];
     hipStream_t aux = ctx.aux_streams[rank];
     auto& w  = weights_[rank];
     auto& ca = ctx.arena[rank];
@@ -2126,7 +2131,11 @@ void Qwen4Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
 
     ensure_arch_scratch(ctx, rank);
 
-    hipStream_t s   = ctx.main_streams[rank];
+    hipStream_t s =
+        (ctx.cfg.enable_track_a_cumask && ctx.track_a_streams_ready &&
+         !args.is_prefill && ctx.main_dec_streams[rank])
+            ? ctx.main_dec_streams[rank]
+            : ctx.main_streams[rank];
     hipStream_t aux = ctx.aux_streams[rank];
     auto& ca = ctx.arena[rank];
     auto& ar = arch_arena_[rank];
@@ -2146,7 +2155,12 @@ void Qwen4Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
         (aux != nullptr) && (ctx.aux_fork_ev_ring[rank][0] != nullptr);
 
     const int64_t* mrope_ptr = args.use_mrope ? ca.step_mrope_pos_3d : nullptr;
-    const int64_t* delta_ptr = (!args.use_mrope && args.use_rope_delta) ? ca.step_rope_delta_dev : nullptr;
+    const int64_t* delta_ptr = nullptr;
+    if (!args.use_mrope && args.use_rope_delta) {
+        delta_ptr = (args.select_nacc_rows || args.num_tokens != args.num_reqs)
+                        ? ca.step_rope_delta_dev
+                        : ca.mtp_rope_delta_dev;
+    }
 
     // 1. MTP Input Fusion + mtp.layers.0.attn_hc.hc_norm -> ca.mtp_h_a, ar.h_norm
     if (num_tokens > 32) {
@@ -2156,6 +2170,7 @@ void Qwen4Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
             args.use_mm_embeds ? ca.vis_map : nullptr,
             args.h_in_dev, mtp.pre_fc_norm_embed, mtp.pre_fc_norm_hidden,
             ar.mtp_embed_tmp, ar.mtp_hn_tmp, num_tokens, m.vocab_size, s);
+        ctx.rocblas[rank].set_stream(s);
         ctx.rocblas[rank].gemm_bf16_nt(
             ar.mtp_embed_tmp, mtp.fc_embed, ar.sublayer_out,
             num_tokens, kHiddenSize, kHiddenSize, false);
@@ -2317,9 +2332,11 @@ void Qwen4Arch::reset_req_recurrent_state_rank(
                              0, ple_c_b, stream);
     }
     if (st.ple_ngram_pool != nullptr) {
-        std::vector<int32_t> h_ng(static_cast<size_t>(kStatePoolSlots) * kPleNgramCtxLen, kPleEosId);
-        (void)hipMemcpyAsync(st.ple_ngram_pool + static_cast<size_t>(req_slot) * h_ng.size(),
-                             h_ng.data(), h_ng.size() * sizeof(int32_t), hipMemcpyHostToDevice, stream);
+        static const std::vector<int32_t> kInitPleNgram(
+            static_cast<size_t>(kStatePoolSlots) * kPleNgramCtxLen, kPleEosId);
+        (void)hipMemcpyAsync(st.ple_ngram_pool + static_cast<size_t>(req_slot) * kInitPleNgram.size(),
+                             kInitPleNgram.data(), kInitPleNgram.size() * sizeof(int32_t),
+                             hipMemcpyHostToDevice, stream);
     }
 
     const size_t qr_b = static_cast<size_t>(kQsaRawRingSlots) * kQsaIndexerHeadDim * 2;

@@ -258,8 +258,42 @@ void preprocess_dsv41_rgb_to_patches(
 {
     const int dst_h = grid.grid_h * kDsv41VisPatchSize;
     const int dst_w = grid.grid_w * kDsv41VisPatchSize;
+
+    // Official ImageOps.pad(..., (dst_w, dst_h), color=(127, 127, 127)):
+    // aspect-preserving bicubic fit inside (dst_w, dst_h), centered on RGB(127, 127, 127) canvas.
+    int fit_w = dst_w;
+    int fit_h = dst_h;
+    if (src_w > 0 && src_h > 0) {
+        const double sx = static_cast<double>(dst_w) / static_cast<double>(src_w);
+        const double sy = static_cast<double>(dst_h) / static_cast<double>(src_h);
+        if (sx <= sy) {
+            fit_w = dst_w;
+            fit_h = std::clamp(static_cast<int>(std::lround(static_cast<double>(src_h) * sx)), 1, dst_h);
+        } else {
+            fit_h = dst_h;
+            fit_w = std::clamp(static_cast<int>(std::lround(static_cast<double>(src_w) * sy)), 1, dst_w);
+        }
+    }
+
     std::vector<float> resized_rgb;
-    resize_rgb_bicubic_pil(src_rgb, src_w, src_h, resized_rgb, dst_w, dst_h);
+    resize_rgb_bicubic_pil(src_rgb, src_w, src_h, resized_rgb, fit_w, fit_h);
+
+    std::vector<float> canvas_rgb;
+    const float* img_rgb = nullptr;
+    if (fit_w == dst_w && fit_h == dst_h) {
+        img_rgb = resized_rgb.data();
+    } else {
+        canvas_rgb.assign(static_cast<size_t>(dst_h) * static_cast<size_t>(dst_w) * 3u, 127.0f);
+        const int pad_x = (dst_w - fit_w) / 2;
+        const int pad_y = (dst_h - fit_h) / 2;
+        for (int y = 0; y < fit_h; ++y) {
+            const float* srow = resized_rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(fit_w) * 3u;
+            float* drow = canvas_rgb.data() +
+                (static_cast<size_t>(pad_y + y) * static_cast<size_t>(dst_w) + static_cast<size_t>(pad_x)) * 3u;
+            std::memcpy(drow, srow, static_cast<size_t>(fit_w) * 3u * sizeof(float));
+        }
+        img_rgb = canvas_rgb.data();
+    }
 
     const size_t np = static_cast<size_t>(grid.patch_tokens());
     const size_t pp = static_cast<size_t>(kDsv41VisPatchSize) * kDsv41VisPatchSize;
@@ -272,7 +306,7 @@ void preprocess_dsv41_rgb_to_patches(
                             (static_cast<size_t>(pr) * static_cast<size_t>(grid.grid_w) +
                              static_cast<size_t>(pc)) * kDsv41VisPatchDim;
             for (int dy = 0; dy < kDsv41VisPatchSize; ++dy) {
-                const float* row = resized_rgb.data() +
+                const float* row = img_rgb +
                     static_cast<size_t>(pr * kDsv41VisPatchSize + dy) * static_cast<size_t>(dst_w) * 3;
                 for (int dx = 0; dx < kDsv41VisPatchSize; ++dx) {
                     const float* px = row + static_cast<size_t>(pc * kDsv41VisPatchSize + dx) * 3;

@@ -1093,6 +1093,53 @@ __global__ void generic_plan_tiles_hsaco_kernel(
     }
 }
 
+__global__ void generic_dsv41_router_reduce_topk_vl_kernel(
+    const float*   __restrict__ partial_f32,
+    const float*   __restrict__ bias_text_f32,
+    const float*   __restrict__ bias_vl_f32,
+    const int32_t* __restrict__ vis_map,
+    int32_t*       __restrict__ topk_ids,
+    float*         __restrict__ topk_weights,
+    int32_t T, int32_t E, int32_t topk, int32_t n_splits, float routed_scale
+) {
+    const int t = int(blockIdx.x);
+    if (t >= T || threadIdx.x != 0) return;
+    const bool use_vl = (vis_map != nullptr && vis_map[t] >= 0 && bias_vl_f32 != nullptr);
+    const float* bias = use_vl ? bias_vl_f32 : bias_text_f32;
+    float w_sel[16];
+    int32_t id_sel[16];
+    float scores[512];
+    float weights[512];
+    const int64_t sp_stride = int64_t(T) * E;
+    for (int e = 0; e < E; ++e) {
+        float acc = 0.0f;
+        for (int s = 0; s < n_splits; ++s) acc += partial_f32[int64_t(s) * sp_stride + int64_t(t) * E + e];
+        const float spv = (acc > 20.0f) ? acc : log1pf(expf(acc));
+        const float wt  = sqrtf(fmaxf(spv, 0.0f));
+        float sc = wt + (bias ? bias[e] : 0.0f);
+        if (sc != sc) sc = -1.0e30f;
+        weights[e] = wt;
+        scores[e]  = sc;
+    }
+    float wsum = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        int best_e = 0;
+        float best_s = -1.0e31f;
+        for (int e = 0; e < E; ++e) {
+            if (scores[e] > best_s) { best_s = scores[e]; best_e = e; }
+        }
+        id_sel[k] = best_e;
+        w_sel[k]  = weights[best_e];
+        wsum     += w_sel[k];
+        scores[best_e] = -1.0e32f;
+    }
+    const float inv = routed_scale / (wsum + 1.0e-20f);
+    for (int k = 0; k < topk; ++k) {
+        topk_ids[t * topk + k]     = id_sel[k];
+        topk_weights[t * topk + k] = w_sel[k] * inv;
+    }
+}
+
 } // namespace
 
 void sybila_prepack_mxfp4_unified(
@@ -1129,6 +1176,28 @@ void sybila_dsv41_router_topk_plan(
         !router_partial_f32 || !topk_ids || !topk_weights) return;
     generic_dsv41_router_reduce_topk_kernel<<<dim3(static_cast<unsigned>(T)), 1, 0, stream>>>(
         router_partial_f32, bias_f32, topk_ids, topk_weights, T, E, topk, n_splits, routed_scale);
+    if (!exp_ids || !grp_offs || !grp_cnts || !order || !exp_counts || !exp_offsets || max_tiles <= 0) return;
+    generic_plan_tiles_hsaco_kernel<<<1, 1, 0, stream>>>(
+        topk_ids, T * topk, E, (tile_m > 0 ? tile_m : 8), max_tiles,
+        exp_counts, exp_offsets, exp_ids, grp_offs, grp_cnts, order);
+}
+
+void sybila_dsv41_router_topk_vl(
+    const float* router_partial_f32,
+    const float* bias_text_f32,
+    const float* bias_vl_f32,
+    const int32_t* vis_map,
+    int32_t* topk_ids, float* topk_weights,
+    int32_t* exp_ids, int32_t* grp_offs, int32_t* grp_cnts, int32_t* order,
+    int32_t* exp_counts, int32_t* exp_offsets,
+    int32_t T, int32_t E, int32_t topk, int32_t n_splits,
+    int32_t tile_m, int32_t max_tiles, float routed_scale, hipStream_t stream
+) {
+    if (T <= 0 || E <= 0 || E > 512 || topk <= 0 || topk > 16 || n_splits <= 0 ||
+        !router_partial_f32 || !topk_ids || !topk_weights) return;
+    generic_dsv41_router_reduce_topk_vl_kernel<<<dim3(static_cast<unsigned>(T)), 1, 0, stream>>>(
+        router_partial_f32, bias_text_f32, bias_vl_f32, vis_map,
+        topk_ids, topk_weights, T, E, topk, n_splits, routed_scale);
     if (!exp_ids || !grp_offs || !grp_cnts || !order || !exp_counts || !exp_offsets || max_tiles <= 0) return;
     generic_plan_tiles_hsaco_kernel<<<1, 1, 0, stream>>>(
         topk_ids, T * topk, E, (tile_m > 0 ? tile_m : 8), max_tiles,

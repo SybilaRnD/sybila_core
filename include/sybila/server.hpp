@@ -782,7 +782,7 @@ inline bool parse_chat_render_options(
     std::string& err)
 {
     opts = proto::ChatRenderOptions{};
-    opts.default_thinking = (family == ModelFamily::kDsv41);
+    opts.default_thinking = (family == ModelFamily::kDsv41 || family == ModelFamily::kQwen4);
 
     if (const auto* j = root.get("tools"); j && !j->is_null()) {
         if (!j->is_array()) { err = "'tools' must be an array"; return false; }
@@ -823,8 +823,37 @@ inline bool parse_chat_render_options(
     }
 
     if (!read_bool_opt(&root, "enable_thinking", opts.enable_thinking, &opts.has_enable_thinking)) return false;
+    if (!read_bool_opt(&root, "thinking",        opts.enable_thinking, &opts.has_enable_thinking)) return false;
     if (!read_bool_opt(ctk,   "enable_thinking", opts.enable_thinking, &opts.has_enable_thinking)) return false;
     if (!read_bool_opt(ctk,   "thinking",        opts.enable_thinking, &opts.has_enable_thinking)) return false;
+
+    auto read_thinking_mode = [&](const json::JsonValue* obj) -> bool {
+        if (!obj || !obj->is_object()) return true;
+        if (const auto* tm = obj->get("thinking_mode"); tm && !tm->is_null()) {
+            if (!tm->is_string()) { err = "'thinking_mode' must be a string"; return false; }
+            if (tm->sval == "thinking") {
+                opts.enable_thinking = true;
+                opts.has_enable_thinking = true;
+            } else if (tm->sval == "chat") {
+                opts.enable_thinking = false;
+                opts.has_enable_thinking = true;
+            } else {
+                err = "'thinking_mode' must be \"thinking\" or \"chat\"";
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!read_thinking_mode(&root)) return false;
+    if (!read_thinking_mode(ctk))   return false;
+
+    if (opts.reasoning_effort.empty() && ctk && ctk->is_object()) {
+        if (const auto* je = ctk->get("reasoning_effort"); je && !je->is_null()) {
+            if (je->is_string()) opts.reasoning_effort = je->sval;
+            else if (je->is_int()) opts.reasoning_effort = std::to_string(je->ival);
+            else { err = "'chat_template_kwargs.reasoning_effort' must be a string or integer"; return false; }
+        }
+    }
     if (!read_bool_opt(&root, "preserve_thinking", opts.preserve_thinking)) return false;
     if (!read_bool_opt(ctk,   "preserve_thinking", opts.preserve_thinking)) return false;
     if (!read_bool_opt(&root, "drop_thinking", opts.drop_thinking)) return false;
