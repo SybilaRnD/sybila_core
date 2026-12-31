@@ -106,6 +106,12 @@ void register_generic_ops(OpTable& t) noexcept {
     t.mla_dense_topk_pack = &generic::sybila_mla_dense_topk_pack;
     t.mla_sparse_attn_decode = &generic::sybila_mla_sparse_attn_decode;
     t.mla_qrope_swa_insert = &generic::sybila_mla_qrope_swa_insert;
+    t.mla_qrope_swa_insert_nh = &generic::sybila_mla_qrope_swa_insert_nh;
+    t.mla_swa_ring_meta = &generic::sybila_mla_swa_ring_meta;
+    t.mla_swa_ring_copy = &generic::sybila_mla_swa_ring_copy;
+    t.mla_gather_batch_bt = &generic::sybila_mla_gather_batch_bt;
+    t.dspark_prepare_inputs = &generic::sybila_dspark_prepare_inputs;
+    t.dspark_markov_step = &generic::sybila_dspark_markov_step;
     t.engram_gate_local = &generic::sybila_engram_gate_local;
     t.engram_gate_finish = &generic::sybila_engram_gate_finish;
     t.vision_rmsnorm_bf16 = &generic::sybila_vision_rmsnorm_bf16;

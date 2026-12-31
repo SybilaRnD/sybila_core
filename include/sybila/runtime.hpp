@@ -90,6 +90,10 @@ public:
     const SafetensorEntry* find(const std::string& name) const;
     size_t                 num_tensors() const noexcept { return tensors_.size(); }
     size_t                 num_shards()  const noexcept { return shards_.size(); }
+    const SafetensorShard* shard(int idx) const noexcept {
+        return (idx >= 0 && static_cast<size_t>(idx) < shards_.size())
+            ? &shards_[static_cast<size_t>(idx)] : nullptr;
+    }
 
     const std::unordered_map<std::string, SafetensorEntry>& tensors() const noexcept {
         return tensors_;

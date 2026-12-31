@@ -434,7 +434,9 @@ struct SybilaEngine::SchedulerImpl {
         const int clen = chunk_end - sl.prefill_pos;
         const bool is_last = (chunk_end == P);
         const bool stoch_or_pen = !sl.sampling.is_pure_greedy();
-        const bool do_mtp = (K > 0 && caps.spec_mode == SpecMode::kMtp && eng.arch_->is_spec_loaded());
+        const bool do_mtp    = (K > 0 && caps.spec_mode == SpecMode::kMtp && eng.arch_->is_spec_loaded());
+        const bool do_dspark = (K > 0 && caps.spec_mode == SpecMode::kDspark && eng.arch_->is_spec_loaded());
+        if (is_last) sl.cur_seq_len = P;
 
         std::vector<int64_t> h_pos(static_cast<size_t>(clen));
         std::vector<int64_t> h_kv(static_cast<size_t>(clen));
@@ -502,6 +504,31 @@ struct SybilaEngine::SchedulerImpl {
                     sybila_advance_rng_steps(ar.sampling_descs, ar.step_req_slots, 1, st);
                 }
                 sybila_xgmi_barrier(&eng.ctx_.xgmi_peers[rank], st);
+            }
+
+            // Populate DSpark context KV (L40..42) and seed initial K parallel drafts on is_last!
+            if (do_dspark) {
+                if (is_last) {
+                    (void)hipMemcpyAsync(eng.arch_->req_seq_lens_dev(rank) + sl.slot_id,
+                                         &sl.cur_seq_len, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                }
+                MtpForwardArgs dargs{};
+                dargs.num_reqs                = 1;
+                dargs.num_tokens              = clen;
+                dargs.next_ids_dev            = is_last ? ar.pred_tokens : nullptr;
+                dargs.h_in_dev                = eng.arch_->final_hidden_for_spec_dev(rank);
+                dargs.positions_dev           = ar.step_positions;
+                dargs.tok_req_slot_dev        = ar.step_tok_req_slot;
+                dargs.max_ctx_len             = chunk_end;
+                dargs.preds_out_dev           = is_last ? ar.draft_tokens : nullptr;
+                dargs.single_prefill_req_slot = sl.slot_id;
+                dargs.output_full_logits      = (is_last && stoch_or_pen);
+                dargs.select_mtp_k            = is_last ? K : 0;
+                dargs.is_prefill              = true;
+                eng.arch_->forward_mtp_rank(eng.ctx_, rank, dargs);
+                if (is_last && stoch_or_pen && is_root) {
+                    sybila_advance_rng_steps(ar.sampling_descs, ar.step_req_slots, 1, st);
+                }
             }
 
             // Populate MTP KV & indexer caches for prompt positions [0 .. P-2] + save h[chunk_end - 1]!
@@ -589,6 +616,11 @@ struct SybilaEngine::SchedulerImpl {
             }
         };
 
+        if (eng.arch_->needs_host_step_prep()) {
+            eng.arch_->prepare_host_step(eng.ctx_, sl.prompt.data() + sl.prefill_pos,
+                                         h_pos.data(), h_treq.data(), clen, /*use_dec_streams=*/false);
+        }
+
         if (!eng.ctx_.is_pp_enabled()) {
             eng.ctx_.parallel_for_ranks([&](int rank) {
                 const hipStream_t st = eng.ctx_.main_streams[rank];
@@ -600,7 +632,7 @@ struct SybilaEngine::SchedulerImpl {
                 targs.qlen_uniform            = 0;
                 targs.max_ctx_len             = chunk_end;
                 targs.prefill_mode            = pf_mode;
-                targs.capture_h_for_spec      = do_mtp;
+                targs.capture_h_for_spec      = (do_mtp || do_dspark);
                 targs.run_lm_head             = is_last;
                 targs.lm_head_tok_offset      = is_last ? (clen - 1) : 0;
                 targs.lm_head_num_toks        = is_last ? 1 : 0;
@@ -632,7 +664,7 @@ struct SybilaEngine::SchedulerImpl {
                     targs.qlen_uniform            = 0;
                     targs.max_ctx_len             = chunk_end;
                     targs.prefill_mode            = pf_mode;
-                    targs.capture_h_for_spec      = (do_mtp && is_last_st);
+                    targs.capture_h_for_spec      = ((do_mtp || do_dspark) && is_last_st);
                     targs.run_lm_head             = (is_last && is_last_st);
                     targs.lm_head_tok_offset      = (is_last && is_last_st) ? (clen - 1) : 0;
                     targs.lm_head_num_toks        = (is_last && is_last_st) ? 1 : 0;
@@ -807,7 +839,7 @@ struct SybilaEngine::SchedulerImpl {
         }
 
         sl.state = SlotState::kDecode;
-        if (do_mtp) {
+        if (do_mtp || do_dspark) {
             (void)hipSetDevice(eng.ctx_.cfg.device_ids[static_cast<size_t>(root)]);
             (void)hipMemcpyAsync(sl.pending_drafts, eng.ctx_.arena[root].draft_tokens,
                                  static_cast<size_t>(K) * sizeof(int32_t),
@@ -1022,6 +1054,10 @@ struct SybilaEngine::SchedulerImpl {
                         gk.track_a_cumask  = eng.ctx_.track_a_streams_ready;
                         gk.pp_stage        = s;
                         if (!eng.graphs_.get_exec_raw(gk, eng.ctx_.global_rank(s, 0))) {
+                            if (eng.arch_->needs_host_step_prep()) {
+                                eng.arch_->prepare_host_step(eng.ctx_, mb.h_ids.data(), mb.h_pos.data(),
+                                                             mb.h_treq.data(), mb.nb * qlen, use_dec_st, s);
+                            }
                             eng.ctx_.parallel_for_stage(s, [&](int rank) { upload_mb_rank(rank, mb); });
                             (void)eng.graphs_.ensure_captured(eng.ctx_, gk, [&](int rank) {
                                 eng.run_decode_stage_rank(rank, s, mb.nb, eff_k, mb.max_step_ctx,
@@ -1053,6 +1089,15 @@ struct SybilaEngine::SchedulerImpl {
                 static_cast<size_t>(eng.ctx_.cfg.max_batch_size) * static_cast<size_t>(kMaxSpecK);
 
             for (int w = 0; w < num_waves; ++w) {
+                if (eng.arch_->needs_host_step_prep()) {
+                    for (int s = 0; s < pp; ++s) {
+                        const int m = w - s;
+                        if (m < 0 || m >= M) continue;
+                        const auto& mb = mbs[static_cast<size_t>(m)];
+                        eng.arch_->prepare_host_step(eng.ctx_, mb.h_ids.data(), mb.h_pos.data(),
+                                                     mb.h_treq.data(), mb.nb * qlen, use_dec_st, s);
+                    }
+                }
                 // Launch ALL active stages for wave w concurrently across disjoint GPUs!
                 eng.ctx_.parallel_for_ranks([&](int rank) {
                     const int s = eng.ctx_.stage_of(rank);
@@ -1188,6 +1233,11 @@ struct SybilaEngine::SchedulerImpl {
                 *ar.device_stop_flag = 0u;
             }
         });
+
+        if (eng.arch_->needs_host_step_prep()) {
+            eng.arch_->prepare_host_step(eng.ctx_, h_ids.data(), h_pos.data(),
+                                         h_treq.data(), B * qlen, use_dec_st);
+        }
 
         const auto t0 = std::chrono::steady_clock::now();
         const int max_step_ctx = compute_max_step_ctx(max_c, eff_k);

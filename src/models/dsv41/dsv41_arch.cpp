@@ -1,12 +1,16 @@
 // sybila_core Pluggable Architecture Backend: DeepSeek-V4.1-Flash (Dsv41Arch)
-// Target: AMD Instinct MI250 (gfx90a), TP1/2/4/8, 40 Target + 3 DSpark layers.
+// Target: AMD Instinct MI250 (gfx90a) + Multi-Arch (generic / cdna / chip), TP1/2/4/8 & Hybrid PP x TP.
 //
-// Baked-in Audit Fixes:
-//   1. Clamped SwiGLU (swiglu_limit = 10.0f) on BOTH shared expert AND 384 routed MXFP4 experts!
-//   2. Thread-safe EngramHost::set_token_map (single mutex held across mutations AND reads!)
-//   3. Sliding-K v21 adaptive speculative controller + permanent req_slot draft logits cache
-//   4. Optional Level-3 HSACO fast path (clean fallback to libsybila_kernels.so)
-//   5. Uses audited mla.hip (num_splits==1 LDS WAR fix + max_end CTA-max indexer fix)
+// Verified Architecture & Fixes:
+//   - Exact 40 Target layers + 3 DSpark parallel draft layers + Rank-256 Markov head
+//   - Exact YaRN compressed RoPE (theta=160000, factor=16) on L2..39; base 10000 on L0..1 & DSpark
+//   - Exact grouped wo_a (8 x [1024, 4096] MXFP8) + wo_b ([5120, 8192] MXFP8) for TP1/2/4/8
+//   - Exact MXFP8 indexer.wq_b [4096, 1280], engram.wkv (5x640 strided slices), mtp.0.main_proj [5120, 15360]
+//   - Exact 4 KV/Index-K sources {2,8,14,20} (L24..36 share L20 idx_kv!) + batch_bt gather for arbitrary req_slots
+//   - Zero-copy mmap FP8+UE8M0 EngramHost (0 GiB extra RAM, <1 ms load) + HIPGraph-safe host pre-staging!
+//   - Exact 20-iter Sinkhorn mHC + Engram post-only seam + aux capture (L36->37, L37->38, L38->39)
+//   - WAR-safe Hybrid PP x TP handoff packing (residual_4h | ffn_pre | topk_ragged | topk_indptr)
+//   - Clamped SwiGLU (swiglu_limit = 10.0f) on shared & routed MXFP4 experts (384 target / 128 draft)
 
 #include "models/dsv41/dsv41_arch.hpp"
 
@@ -15,11 +19,22 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace sybila {
 
@@ -127,23 +142,147 @@ void* gpu_alloc_fg(size_t bytes, bool zero, int rank, const char* tag) {
     return p;
 }
 
-void build_rope_cos_sin(int max_pos, int rope_dim, double theta, double factor,
-                        std::vector<float>& out) {
-    const int half = rope_dim / 2;
-    out.resize(static_cast<size_t>(max_pos) * static_cast<size_t>(rope_dim));
-    std::vector<double> inv_freq(static_cast<size_t>(half));
-    for (int i = 0; i < half; ++i) {
-        inv_freq[static_cast<size_t>(i)] =
-            1.0 / (std::pow(theta, static_cast<double>(2 * i) / static_cast<double>(rope_dim)) * factor);
+// Exact DeepSeek-V4.1 RoPE tables (matching dsv41_native/src/runtime/gpu_context.cpp:749-775)
+void build_dsv41_rope_tables(int max_pos,
+                             const Dsv41Params& dcfg,
+                             std::vector<float>& out_swa,
+                             std::vector<float>& out_comp) {
+    constexpr int kRopeDim  = Dsv41Arch::kRopeDim; // 64
+    constexpr int kHalf     = kRopeDim / 2;        // 32
+    constexpr double kPi    = 3.14159265358979323846;
+
+    const double base_swa    = Dsv41Arch::kSwaRopeTheta;
+    const double base_comp   = (dcfg.compress_rope_theta > 0.0f)
+        ? static_cast<double>(dcfg.compress_rope_theta) : Dsv41Arch::kCompRopeTheta;
+    const double orig_len    = static_cast<double>(dcfg.yarn_orig_max_pos);
+    const double yarn_factor = static_cast<double>(dcfg.yarn_factor);
+    const double beta_fast   = static_cast<double>(dcfg.yarn_beta_fast);
+    const double beta_slow   = static_cast<double>(dcfg.yarn_beta_slow);
+
+    auto corrected_dim = [&](double rotations) -> double {
+        return static_cast<double>(kRopeDim) *
+               std::log(orig_len / (rotations * 2.0 * kPi)) /
+               (2.0 * std::log(base_comp));
+    };
+    const double yarn_low   = std::max(std::floor(corrected_dim(beta_fast)), 0.0);
+    const double yarn_high  = std::min(std::ceil(corrected_dim(beta_slow)), static_cast<double>(kRopeDim - 1));
+    const double yarn_denom = std::max(yarn_high - yarn_low, 1.0e-3);
+
+    double inv_swa[kHalf];
+    double inv_comp[kHalf];
+    for (int i = 0; i < kHalf; ++i) {
+        inv_swa[i] = 1.0 / std::pow(base_swa, (2.0 * i) / static_cast<double>(kRopeDim));
+        double f_c = 1.0 / std::pow(base_comp, (2.0 * i) / static_cast<double>(kRopeDim));
+        if (dcfg.yarn_orig_max_pos > 0 && yarn_factor > 1.0) {
+            const double ramp   = std::clamp((static_cast<double>(i) - yarn_low) / yarn_denom, 0.0, 1.0);
+            const double smooth = 1.0 - ramp;
+            f_c = (f_c / yarn_factor) * (1.0 - smooth) + f_c * smooth;
+        }
+        inv_comp[i] = f_c;
     }
+
+    const size_t total = static_cast<size_t>(max_pos) * static_cast<size_t>(kRopeDim);
+    out_swa.resize(total);
+    out_comp.resize(total);
     for (int p = 0; p < max_pos; ++p) {
-        float* row = out.data() + static_cast<size_t>(p) * static_cast<size_t>(rope_dim);
-        for (int i = 0; i < half; ++i) {
-            const double ang = static_cast<double>(p) * inv_freq[static_cast<size_t>(i)];
-            row[i]        = static_cast<float>(std::cos(ang));
-            row[half + i] = static_cast<float>(std::sin(ang));
+        float* r_swa  = out_swa.data()  + static_cast<size_t>(p) * kRopeDim;
+        float* r_comp = out_comp.data() + static_cast<size_t>(p) * kRopeDim;
+        const double dp = static_cast<double>(p);
+        for (int i = 0; i < kHalf; ++i) {
+            const double a_s = dp * inv_swa[i];
+            const double a_c = dp * inv_comp[i];
+            r_swa[i]          = static_cast<float>(std::cos(a_s));
+            r_swa[kHalf + i]  = static_cast<float>(std::sin(a_s));
+            r_comp[i]         = static_cast<float>(std::cos(a_c));
+            r_comp[kHalf + i] = static_cast<float>(std::sin(a_c));
         }
     }
+}
+
+// Miller-Rabin 64-bit exact primality test (for Engram 48-prime table layout)
+uint64_t mulmod_u64(uint64_t a, uint64_t b, uint64_t m) noexcept {
+#if defined(__SIZEOF_INT128__)
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) % m);
+#else
+    uint64_t res = 0;
+    a %= m;
+    while (b > 0) {
+        if (b & 1u) res = (res + a) % m;
+        a = (a << 1u) % m;
+        b >>= 1u;
+    }
+    return res;
+#endif
+}
+
+uint64_t powmod_u64(uint64_t base, uint64_t exp, uint64_t mod) noexcept {
+    uint64_t res = 1;
+    base %= mod;
+    while (exp > 0) {
+        if (exp & 1u) res = mulmod_u64(res, base, mod);
+        base = mulmod_u64(base, base, mod);
+        exp >>= 1u;
+    }
+    return res;
+}
+
+bool is_prime_i64(int64_t n_signed) noexcept {
+    if (n_signed < 2) return false;
+    const uint64_t n = static_cast<uint64_t>(n_signed);
+    static constexpr uint64_t kSmallPrimes[] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37};
+    for (uint64_t p : kSmallPrimes) {
+        if (n == p) return true;
+        if (n % p == 0) return false;
+    }
+    uint64_t d = n - 1;
+    int r = 0;
+    while ((d & 1u) == 0) { d >>= 1u; ++r; }
+    for (uint64_t a : kSmallPrimes) {
+        if (a >= n) break;
+        uint64_t x = powmod_u64(a, d, n);
+        if (x == 1 || x == n - 1) continue;
+        bool comp = true;
+        for (int i = 1; i < r; ++i) {
+            x = mulmod_u64(x, x, n);
+            if (x == n - 1) { comp = false; break; }
+        }
+        if (comp) return false;
+    }
+    return true;
+}
+
+// Exact OCP FP8 E4M3FN -> FP32 256-entry LUT + UE8M0 helper (for zero-copy mmap Engram gather)
+struct Fp8LutInit {
+    float table[256];
+    Fp8LutInit() {
+        for (int b = 0; b < 256; ++b) {
+            const int s = (b >> 7) & 1;
+            const int e = (b >> 3) & 0xF;
+            const int m = b & 0x7;
+            float v = 0.0f;
+            if (e == 15 && m == 7) {
+                const uint32_t nan_bits = 0x7FC00000u;
+                std::memcpy(&v, &nan_bits, 4);
+            } else if (e == 0) {
+                v = std::ldexp(static_cast<float>(m), -9);
+                if (s) v = -v;
+            } else {
+                v = std::ldexp(1.0f + static_cast<float>(m) * 0.125f, e - 7);
+                if (s) v = -v;
+            }
+            table[b] = v;
+        }
+    }
+};
+const Fp8LutInit kFp8Lut;
+
+inline float e8m0_to_f32_cpu(uint8_t sb) noexcept {
+    const uint32_t bits = (sb == 0u) ? 0x00400000u
+                        : (sb == 255u) ? 0x7FC00000u
+                        : (static_cast<uint32_t>(sb) << 23);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
 }
 
 bool check_tensor(const SafetensorsIndex& ckpt, const std::string& name,
@@ -159,6 +298,56 @@ bool check_tensor(const SafetensorsIndex& ckpt, const std::string& name,
     }
     return true;
 }
+
+// Temporary RAII mmap of all safetensors shards during load_weights() for fast parallel slice memcpy!
+struct ShardMmapPool {
+    struct Entry {
+        void*  base = nullptr;
+        size_t size = 0;
+    };
+    std::vector<Entry> maps;
+
+    void open(const SafetensorsIndex& ckpt) {
+        maps.resize(ckpt.num_shards());
+#ifdef __linux__
+        for (size_t i = 0; i < ckpt.num_shards(); ++i) {
+            const SafetensorShard* sh = ckpt.shard(static_cast<int>(i));
+            if (!sh || sh->fd < 0 || sh->file_size == 0) continue;
+            // Skip giant >32 GiB Engram shards here (mapped lazily by EngramHost::MmapSlice)
+            if (sh->file_size > (32ULL << 30)) continue;
+            void* p = ::mmap(nullptr, static_cast<size_t>(sh->file_size), PROT_READ, MAP_SHARED, sh->fd, 0);
+            if (p != MAP_FAILED) {
+                maps[i].base = p;
+                maps[i].size = static_cast<size_t>(sh->file_size);
+            }
+        }
+#else
+        (void)ckpt;
+#endif
+    }
+
+    ~ShardMmapPool() {
+#ifdef __linux__
+        for (auto& m : maps) {
+            if (m.base != nullptr && m.size > 0) {
+                ::munmap(m.base, m.size);
+                m.base = nullptr;
+                m.size = 0;
+            }
+        }
+#endif
+    }
+
+    const uint8_t* ptr_for(const SafetensorEntry* e, uint64_t rel_off, uint64_t bytes) const noexcept {
+        if (!e || e->shard_idx < 0 || static_cast<size_t>(e->shard_idx) >= maps.size()) return nullptr;
+        const auto& m = maps[static_cast<size_t>(e->shard_idx)];
+        if (!m.base) return nullptr;
+        if (rel_off > e->byte_size || bytes > e->byte_size - rel_off) return nullptr;
+        const uint64_t foff = e->file_offset + rel_off;
+        if (foff > m.size || bytes > m.size - foff) return nullptr;
+        return static_cast<const uint8_t*>(m.base) + foff;
+    }
+};
 
 enum class StageTag : uint8_t {
     None = 0,
@@ -216,19 +405,172 @@ struct RankStageTimer {
     }
 };
 
+// Zero-copy mmap helper for a single tensor slice inside a safetensors shard
+bool mmap_tensor_slice(const SafetensorsIndex& ckpt,
+                       const std::string& name,
+                       Dsv41Arch::EngramHost::MmapSlice& out) {
+    out.close();
+#ifdef __linux__
+    const SafetensorEntry* e = ckpt.find(name);
+    if (!e || e->shape.size() != 2) return false;
+    const SafetensorShard* sh = ckpt.shard(e->shard_idx);
+    if (!sh || sh->path.empty() || e->byte_size == 0) return false;
+
+    const int fd = ::open(sh->path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    const long pg_raw = ::sysconf(_SC_PAGESIZE);
+    const uint64_t pg = (pg_raw > 0) ? static_cast<uint64_t>(pg_raw) : 4096ULL;
+    const uint64_t aligned_off = (e->file_offset / pg) * pg;
+    const uint64_t delta       = e->file_offset - aligned_off;
+    const uint64_t map_len     = delta + e->byte_size;
+
+    void* p = ::mmap(nullptr, static_cast<size_t>(map_len), PROT_READ, MAP_SHARED, fd,
+                     static_cast<off_t>(aligned_off));
+    if (p == MAP_FAILED) {
+        ::close(fd);
+        return false;
+    }
+    out.fd        = fd;
+    out.map_base  = p;
+    out.map_bytes = static_cast<size_t>(map_len);
+    out.data_off  = delta;
+    out.rows      = e->shape[0];
+    out.cols      = static_cast<int32_t>(e->shape[1]);
+    return true;
+#else
+    (void)ckpt; (void)name;
+    return false;
+#endif
+}
+
 } // namespace
 
 // ============================================================================
-// Thread-Safe EngramHost Implementation (Audit Fix: Mutex Held Across ALL Reads & Writes!)
+// Zero-Copy mmap FP8+UE8M0 EngramHost Implementation
 // ============================================================================
 
-void Dsv41Arch::EngramHost::set_token_map(const std::vector<int32_t>& token_map, int32_t pad_id) {
-    // AUDIT FIX: Hold mu_ across ALL mutations to token_map_, pad_compressed_id_,
-    // and token_map_ready_ (eliminates race in original engram_host.cpp:387-395!).
+void Dsv41Arch::EngramHost::MmapSlice::close() {
+#ifdef __linux__
+    if (map_base != nullptr && map_bytes > 0) {
+        ::munmap(map_base, map_bytes);
+    }
+    if (fd >= 0) {
+        ::close(fd);
+    }
+#endif
+    fd        = -1;
+    map_base  = nullptr;
+    map_bytes = 0;
+    data_off  = 0;
+    rows      = 0;
+    cols      = 0;
+}
+
+Dsv41Arch::EngramHost::~EngramHost() {
+    close_all();
+}
+
+void Dsv41Arch::EngramHost::close_all() {
     std::lock_guard<std::mutex> lk(mu_);
-    token_map_         = token_map;
-    pad_compressed_id_ = pad_id;
-    token_map_ready_   = !token_map_.empty();
+    for (auto& tab : tables_) {
+        tab.w_fp8.close();
+        tab.s_e8m0.close();
+        tab.rows = 0;
+    }
+    req_history_.clear();
+}
+
+void Dsv41Arch::EngramHost::init_layout(const Dsv41Params& dcfg) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::unordered_set<int64_t> seen;
+    seen.reserve(64);
+    constexpr int64_t kEngramVocabSize = 16000000LL;
+
+    for (int l = 0; l < kNumEngramLayers; ++l) {
+        auto& tab = tables_[static_cast<size_t>(l)];
+        int col = 0;
+        for (int ng = 0; ng < kEngramMaxNgram - 1; ++ng) {
+            int64_t cur = kEngramVocabSize - 1;
+            for (int h = 0; h < kEngramHeads; ++h) {
+                ++cur;
+                while (!is_prime_i64(cur) || seen.count(cur) != 0) ++cur;
+                seen.insert(cur);
+                tab.primes[col++] = cur;
+            }
+        }
+        int64_t acc = 0;
+        for (int c = 0; c < kEngramHashCols; ++c) {
+            tab.offsets[c] = acc;
+            acc += tab.primes[c];
+        }
+        tab.rows = acc;
+    }
+
+    // Exact verified NumPy PCG64 multipliers for DeepSeek-V4.1 (layers 1 & 14, V_c=99092)
+    tables_[0].mults[0] = 76632096046245LL;
+    tables_[0].mults[1] = 4839876093313LL;
+    tables_[0].mults[2] = 35959672319349LL;
+    tables_[0].mults[3] = 73987337458391LL;
+
+    tables_[1].mults[0] = 67716810739261LL;
+    tables_[1].mults[1] = 51510806800915LL;
+    tables_[1].mults[2] = 30921347202721LL;
+    tables_[1].mults[3] = 82619226485591LL;
+
+    pad_raw_id_ = dcfg.engram_pad_token_id;
+    if (token_map_ready_ && pad_raw_id_ >= 0 &&
+        static_cast<size_t>(pad_raw_id_) < token_map_.size()) {
+        pad_compressed_id_ = token_map_[static_cast<size_t>(pad_raw_id_)];
+    } else {
+        pad_compressed_id_ = pad_raw_id_;
+    }
+}
+
+void Dsv41Arch::EngramHost::set_token_map(const std::vector<int32_t>& token_map, int32_t pad_raw_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    token_map_       = token_map;
+    pad_raw_id_      = pad_raw_id;
+    token_map_ready_ = !token_map_.empty();
+    if (token_map_ready_ && pad_raw_id_ >= 0 &&
+        static_cast<size_t>(pad_raw_id_) < token_map_.size()) {
+        pad_compressed_id_ = token_map_[static_cast<size_t>(pad_raw_id_)];
+    } else {
+        pad_compressed_id_ = pad_raw_id_;
+    }
+}
+
+bool Dsv41Arch::EngramHost::load_token_map_file(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) return false;
+    const std::streamsize sz = ifs.tellg();
+    ifs.seekg(0, std::ios::beg);
+    if (sz < 16) return false;
+
+    uint8_t hdr[16];
+    if (!ifs.read(reinterpret_cast<char*>(hdr), 16)) return false;
+    auto rd_u32 = [](const uint8_t* b) -> uint32_t {
+        return static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+               (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+    };
+    if (hdr[0] == 'E' && hdr[1] == 'G' && hdr[2] == 'R' && hdr[3] == 'M') {
+        const uint32_t ver      = rd_u32(hdr + 4);
+        const uint32_t vocab_sz = rd_u32(hdr + 8);
+        if (ver != 1 || static_cast<std::streamsize>(16ULL + vocab_sz * 4ULL) != sz) return false;
+        std::vector<int32_t> tmp(vocab_sz);
+        if (!ifs.read(reinterpret_cast<char*>(tmp.data()), static_cast<std::streamsize>(vocab_sz * 4ULL))) {
+            return false;
+        }
+        set_token_map(tmp, pad_raw_id_);
+        return true;
+    }
+    if (sz == static_cast<std::streamsize>(kVocabSize * 4ULL)) {
+        ifs.seekg(0, std::ios::beg);
+        std::vector<int32_t> tmp(kVocabSize);
+        if (!ifs.read(reinterpret_cast<char*>(tmp.data()), sz)) return false;
+        set_token_map(tmp, pad_raw_id_);
+        return true;
+    }
+    return false;
 }
 
 void Dsv41Arch::EngramHost::reset_request(int req_slot) {
@@ -236,92 +578,155 @@ void Dsv41Arch::EngramHost::reset_request(int req_slot) {
     req_history_.erase(req_slot);
 }
 
-void Dsv41Arch::EngramHost::record_tokens(int req_slot, const int32_t* token_ids, int count) {
-    if (!token_ids || count <= 0) return;
-    std::lock_guard<std::mutex> lk(mu_);
-    auto& h = req_history_[req_slot];
-    for (int i = 0; i < count; ++i) {
-        int32_t cid = token_ids[i];
-        if (token_map_ready_ && cid >= 0 && static_cast<size_t>(cid) < token_map_.size()) {
-            cid = token_map_[static_cast<size_t>(cid)];
-        }
-        h.push_back(cid);
-    }
-    if (h.size() > 64) {
-        h.erase(h.begin(), h.end() - 16);
-    }
-}
-
 bool Dsv41Arch::EngramHost::ready() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return tables_[0].rows > 0 || tables_[1].rows > 0;
+    return token_map_ready_ &&
+           tables_[0].w_fp8.data() != nullptr && tables_[0].s_e8m0.data() != nullptr &&
+           tables_[1].w_fp8.data() != nullptr && tables_[1].s_e8m0.data() != nullptr;
 }
 
 void Dsv41Arch::EngramHost::gather_layer_host(
     int engram_idx,
     const int32_t* tok_ids,
+    const int64_t* positions,
     const int32_t* tok_req_slots,
     int num_tokens,
     uint16_t* out_bf16,
     uint8_t* out_mask
-) const {
+) {
     if (engram_idx < 0 || engram_idx >= kNumEngramLayers || num_tokens <= 0 || !out_bf16) return;
-    std::lock_guard<std::mutex> lk(mu_);
-    const auto& tab = tables_[static_cast<size_t>(engram_idx)];
-    if (tab.rows <= 0 || tab.dim <= 0 || tab.embed_bf16.empty()) {
-        std::memset(out_bf16, 0, static_cast<size_t>(num_tokens) * 1280 * sizeof(uint16_t));
-        if (out_mask) std::memset(out_mask, 0, static_cast<size_t>(num_tokens));
-        return;
+
+    std::vector<std::array<int32_t, kEngramMaxNgram>> lookbacks(static_cast<size_t>(num_tokens));
+    const uint8_t* w_base = nullptr;
+    const uint8_t* s_base = nullptr;
+    int64_t tab_rows = 0;
+    int64_t primes[kEngramHashCols];
+    int64_t offsets[kEngramHashCols];
+    int64_t mults[kEngramMaxNgram];
+    int32_t pad_id = 2;
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto& tab = tables_[static_cast<size_t>(engram_idx)];
+        w_base   = tab.w_fp8.data();
+        s_base   = tab.s_e8m0.data();
+        tab_rows = std::min(tab.w_fp8.rows, tab.s_e8m0.rows);
+        if (!token_map_ready_ || !w_base || !s_base || tab_rows <= 0) {
+            std::memset(out_bf16, 0, static_cast<size_t>(num_tokens) * kEngramLookupDim * sizeof(uint16_t));
+            if (out_mask) std::memset(out_mask, 0, static_cast<size_t>(num_tokens));
+            return;
+        }
+        std::memcpy(primes,  tab.primes,  sizeof(primes));
+        std::memcpy(offsets, tab.offsets, sizeof(offsets));
+        std::memcpy(mults,   tab.mults,   sizeof(mults));
+        pad_id = pad_compressed_id_;
+
+        const int vocab_sz = static_cast<int>(token_map_.size());
+        for (int t = 0; t < num_tokens; ++t) {
+            const int slot    = tok_req_slots ? tok_req_slots[t] : 0;
+            const int64_t pos = positions ? positions[t] : static_cast<int64_t>(t);
+            const int32_t tid = tok_ids ? tok_ids[t] : -1;
+            if (out_mask) out_mask[t] = (tid >= 0 && tid < vocab_sz) ? 1u : 0u;
+            if (slot < 0 || pos < 0) continue;
+            auto& hist = req_history_[slot];
+            if (static_cast<size_t>(pos) >= hist.size()) {
+                hist.resize(static_cast<size_t>(pos) + 1, -1);
+            }
+            hist[static_cast<size_t>(pos)] = (tid >= 0 && tid < vocab_sz) ? token_map_[static_cast<size_t>(tid)] : -1;
+        }
+        for (int t = 0; t < num_tokens; ++t) {
+            const int slot    = tok_req_slots ? tok_req_slots[t] : 0;
+            const int64_t pos = positions ? positions[t] : static_cast<int64_t>(t);
+            auto& lb = lookbacks[static_cast<size_t>(t)];
+            if (slot < 0 || pos < 0) {
+                lb.fill(-1);
+                continue;
+            }
+            const auto& hist = req_history_[slot];
+            const size_t hsz = hist.size();
+            for (int shift = 0; shift < kEngramMaxNgram; ++shift) {
+                const int64_t p = pos - shift;
+                lb[shift] = (p >= 0 && static_cast<size_t>(p) < hsz) ? hist[static_cast<size_t>(p)] : -1;
+            }
+        }
     }
 
-    const int head_dim = tab.dim / std::max(1, tab.num_heads);
-    constexpr uint64_t kPrimes[4] = {
-        0x9E3779B185EBCA87ULL, 0xC2B2AE3D27D4EB4FULL,
-        0x165667B19E3779F9ULL, 0x85EBCA77C2B2AE63ULL
+    auto process_range = [&](int t_begin, int t_end) {
+        int64_t hash_ids[kEngramHashCols];
+        for (int t = t_begin; t < t_end; ++t) {
+            const auto& lb = lookbacks[static_cast<size_t>(t)];
+            bool blocked = false;
+            int64_t rolling = 0;
+            for (int shift = 0; shift < kEngramMaxNgram; ++shift) {
+                const int32_t src = lb[shift];
+                if (src < 0) blocked = true;
+                const int64_t v = static_cast<int64_t>(blocked ? pad_id : src);
+                const int64_t prod = v * mults[shift];
+                rolling = (shift == 0) ? prod : (rolling ^ prod);
+                if (shift > 0) {
+                    const int base_col = (shift - 1) * kEngramHeads;
+                    for (int h = 0; h < kEngramHeads; ++h) {
+                        const int col = base_col + h;
+                        hash_ids[col] = (rolling % primes[col]) + offsets[col];
+                    }
+                }
+            }
+#if defined(__GNUC__) || defined(__clang__)
+            for (int col = 0; col < kEngramHashCols; ++col) {
+                const int64_t r = hash_ids[col];
+                if (r >= 0 && r < tab_rows) {
+                    const uint8_t* wp = w_base + static_cast<size_t>(r) * kEngramHeadDim;
+                    const uint8_t* sp = s_base + static_cast<size_t>(r) * (kEngramHeadDim / 32);
+                    __builtin_prefetch(sp, 0, 0);
+                    __builtin_prefetch(wp, 0, 0);
+                    __builtin_prefetch(wp + 64, 0, 0);
+                    __builtin_prefetch(wp + 128, 0, 0);
+                    __builtin_prefetch(wp + 192, 0, 0);
+                }
+            }
+#endif
+            uint16_t* tok_out = out_bf16 + static_cast<size_t>(t) * kEngramLookupDim;
+            for (int col = 0; col < kEngramHashCols; ++col) {
+                uint16_t* col_out = tok_out + static_cast<size_t>(col) * kEngramHeadDim;
+                const int64_t r = hash_ids[col];
+                if (r < 0 || r >= tab_rows) {
+                    std::memset(col_out, 0, kEngramHeadDim * sizeof(uint16_t));
+                    continue;
+                }
+                const uint8_t* wp = w_base + static_cast<size_t>(r) * kEngramHeadDim;
+                const uint8_t* sp = s_base + static_cast<size_t>(r) * (kEngramHeadDim / 32);
+                for (int blk = 0; blk < kEngramHeadDim / 32; ++blk) {
+                    const float sc = e8m0_to_f32_cpu(sp[blk]);
+                    const uint8_t* wb = wp + blk * 32;
+                    uint16_t* ob = col_out + blk * 32;
+                    for (int i = 0; i < 32; ++i) {
+                        ob[i] = f32_to_bf16_rne_cpu(kFp8Lut.table[wb[i]] * sc);
+                    }
+                }
+            }
+        }
     };
 
-    for (int t = 0; t < num_tokens; ++t) {
-        int32_t cur = tok_ids ? tok_ids[t] : 0;
-        if (token_map_ready_ && cur >= 0 && static_cast<size_t>(cur) < token_map_.size()) {
-            cur = token_map_[static_cast<size_t>(cur)];
+    if (num_tokens < 32) {
+        process_range(0, num_tokens);
+    } else {
+        const int nthreads = std::min(16, (num_tokens + 15) / 16);
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(nthreads - 1));
+        const int chunk = (num_tokens + nthreads - 1) / nthreads;
+        for (int w = 1; w < nthreads; ++w) {
+            const int b = w * chunk;
+            if (b >= num_tokens) break;
+            const int e = std::min(b + chunk, num_tokens);
+            workers.emplace_back([&, b, e]() { process_range(b, e); });
         }
-        int32_t prev1 = pad_compressed_id_;
-        int32_t prev2 = pad_compressed_id_;
-        if (tok_req_slots) {
-            auto it = req_history_.find(tok_req_slots[t]);
-            if (it != req_history_.end() && !it->second.empty()) {
-                const auto& hist = it->second;
-                prev1 = hist.back();
-                if (hist.size() >= 2) prev2 = hist[hist.size() - 2];
-            }
-        }
-        if (t > 0 && tok_ids && (!tok_req_slots || tok_req_slots[t] == tok_req_slots[t - 1])) {
-            int32_t p1 = tok_ids[t - 1];
-            if (token_map_ready_ && p1 >= 0 && static_cast<size_t>(p1) < token_map_.size()) {
-                p1 = token_map_[static_cast<size_t>(p1)];
-            }
-            prev2 = prev1;
-            prev1 = p1;
-        }
-        if (out_mask) out_mask[t] = (cur != pad_compressed_id_) ? 1u : 0u;
-
-        uint16_t* dst = out_bf16 + static_cast<size_t>(t) * static_cast<size_t>(tab.dim);
-        for (int h = 0; h < tab.num_heads; ++h) {
-            const uint64_t mix = (static_cast<uint64_t>(static_cast<uint32_t>(cur))   * kPrimes[0]) ^
-                                 (static_cast<uint64_t>(static_cast<uint32_t>(prev1)) * kPrimes[1]) ^
-                                 (static_cast<uint64_t>(static_cast<uint32_t>(prev2)) * kPrimes[2]) ^
-                                 (static_cast<uint64_t>(static_cast<uint32_t>(h + 1 + engram_idx * 17)) * kPrimes[3]);
-            const int64_t row = static_cast<int64_t>(mix % static_cast<uint64_t>(tab.rows));
-            std::memcpy(dst + static_cast<size_t>(h) * static_cast<size_t>(head_dim),
-                        tab.embed_bf16.data() + static_cast<size_t>(row) * static_cast<size_t>(tab.dim)
-                            + static_cast<size_t>(h) * static_cast<size_t>(head_dim),
-                        static_cast<size_t>(head_dim) * sizeof(uint16_t));
-        }
+        process_range(0, std::min(chunk, num_tokens));
+        for (auto& th : workers) th.join();
     }
 }
 
 // ============================================================================
-// Adaptive Sliding-K v21 Controller (Per-Request Dual-Timescale Hazard + CUSUM)
+// Adaptive Sliding-K v21 Controller
 // ============================================================================
 
 Dsv41Arch::SlidingKController::SlidingKController(int max_k)
@@ -352,7 +757,6 @@ int Dsv41Arch::SlidingKController::select_k(
                 const double p_fast = (st.s_fast + 1.5 * p_slow) / (st.s_fast + st.f_fast + 1.5);
                 p = std::clamp(0.5 * p_slow + 0.5 * p_fast, 0.05, 0.99);
             }
-            // E[accepted + 1] = (1 - p^(k+1)) / (1 - p)
             const double exp_r = (std::abs(1.0 - p) < 1e-6)
                 ? static_cast<double>(k + 1)
                 : ((1.0 - std::pow(p, k + 1)) / (1.0 - p));
@@ -364,16 +768,13 @@ int Dsv41Arch::SlidingKController::select_k(
                          2.0 * static_cast<double>(std::max(0, batch_size - 1)) +
                          ctx_pen * (1.0 + 0.12 * static_cast<double>(k));
         auto cit = cost_ewma_ms_.find({std::min(batch_size, 16), k});
-        if (cit != cost_ewma_ms_.end() && cit->second > 0.1) {
-            cost_ms = cit->second;
-        }
+        if (cit != cost_ewma_ms_.end() && cit->second > 0.1) cost_ms = cit->second;
         const double score = expected_toks / std::max(cost_ms, 0.1);
         if (score > best_score) {
             best_score = score;
             best_k     = k;
         }
     }
-
     last_choice_ = best_k;
     return best_k;
 }
@@ -384,12 +785,10 @@ void Dsv41Arch::SlidingKController::observe(uint64_t req_id, int draft_k, int ac
     auto& st = reqs_[req_id];
     const int acc  = std::clamp(accepted, 0, draft_k);
     const int fail = (acc < draft_k) ? 1 : 0;
-
     st.s_slow = st.s_slow * 0.90 + static_cast<double>(acc);
     st.f_slow = st.f_slow * 0.90 + static_cast<double>(fail);
     st.s_fast = st.s_fast * 0.72 + static_cast<double>(acc);
     st.f_fast = st.f_fast * 0.72 + static_cast<double>(fail);
-
     const double p_slow = (st.s_slow + 2.28) / (st.s_slow + st.f_slow + 3.0);
     const double obs_p  = static_cast<double>(acc) / static_cast<double>(draft_k);
     const double diff   = obs_p - p_slow;
@@ -409,11 +808,8 @@ void Dsv41Arch::SlidingKController::observe_step_cost(int batch_size, int k, dou
     std::lock_guard<std::mutex> lk(mu_);
     auto key = std::make_pair(std::min(batch_size, 16), k);
     auto it = cost_ewma_ms_.find(key);
-    if (it == cost_ewma_ms_.end()) {
-        cost_ewma_ms_[key] = step_ms;
-    } else {
-        it->second = 0.75 * it->second + 0.25 * step_ms;
-    }
+    if (it == cost_ewma_ms_.end()) cost_ewma_ms_[key] = step_ms;
+    else it->second = 0.75 * it->second + 0.25 * step_ms;
 }
 
 void Dsv41Arch::SlidingKController::remove_request(uint64_t req_id) {
@@ -429,7 +825,7 @@ void Dsv41Arch::SlidingKController::reset() {
 }
 
 // ============================================================================
-// Dsv41Arch Static Capabilities & Sizing
+// Dsv41Arch Capabilities & Exact VRAM / Scratch Sizing
 // ============================================================================
 
 Dsv41Arch::Dsv41Arch() {
@@ -447,36 +843,28 @@ Dsv41Arch::Dsv41Arch() {
     caps_.supports_track_a_cumask   = true;
     caps_.has_sparse_attention      = true;
     caps_.sparse_budget             = kSparseTopK;
-    caps_.default_spec_k            = 5;
+    caps_.default_spec_k            = 4;
     caps_.kv_block_size             = kKvBlockSize;
     caps_.mtp_state_dim             = kHiddenSize;
-    caps_.pp_act_dim                = kMhcTotalDim; // 20480 BF16 (4-stream mHC)
+    caps_.pp_act_dim                = kPpActDimBf16; // 21520 BF16 (WAR-safe residual + ffn_pre + topk)
     caps_.swa_replay_tokens         = kSwaWindow;
 }
 
 Dsv41Arch::~Dsv41Arch() = default;
 
 size_t Dsv41Arch::kv_bytes_per_token(const EngineConfig& cfg, const ModelManifest&) const {
-    // Per logical token across stage-owned compressed KV caches (r=2 @ 0.5*584, r=1 @ 584)
-    // plus stage-owned indexer K caches (r=2 @ 0.5*132, r=1 @ 132).
-    // Returns max across all PP stages (PP=1 => exact 2318 B/tok!).
+    // ONLY 4 KV sources & 4 Index-K caches (L2,L8,L14 r=2 @ 358 B/tok; L20 r=1 @ 716 B/tok)!
+    // L24..36 read L20's idx_kv directly -> PP=1: 1,790 B/tok; PP=4 max stage: 716 B/tok!
     const int pp = std::max(1, cfg.pp_size);
     size_t max_stage_bytes = 0;
     for (int st = 0; st < pp; ++st) {
         const StageLayerRange range = layer_range_for_stage(kNumTargetLayers, pp, st);
-        size_t r2_kv = 0, r1_kv = 0;
+        size_t r2 = 0, r1 = 0;
         for (int s = 0; s < kNumKvSources; ++s) {
             if (!range.contains(kKvSourceLayers[s])) continue;
-            if (s < kNumR2Sources) ++r2_kv; else ++r1_kv;
+            if (s < kNumR2Sources) ++r2; else ++r1;
         }
-        size_t r2_idx = 0, r1_idx = 0;
-        for (int s = 0; s < kNumIdxSources; ++s) {
-            if (!range.contains(kIdxSourceLayers[s])) continue;
-            if (s < kNumR2Sources) ++r2_idx; else ++r1_idx;
-        }
-        const size_t comp_b = (r2_kv * kKvFp8TokBytes) / 2ULL + r1_kv * kKvFp8TokBytes;
-        const size_t idx_b  = (r2_idx * 132ULL) / 2ULL + r1_idx * 132ULL;
-        const size_t tot    = comp_b + idx_b;
+        const size_t tot = r2 * ((kKvFp8TokBytes + 132ULL) / 2ULL) + r1 * (kKvFp8TokBytes + 132ULL);
         if (tot > max_stage_bytes) max_stage_bytes = tot;
     }
     return max_stage_bytes;
@@ -489,29 +877,39 @@ size_t Dsv41Arch::kv_bytes_per_block(const EngineConfig& cfg, const ModelManifes
 size_t Dsv41Arch::estimate_non_kv_vram_bytes(const EngineConfig& cfg, const ModelManifest&) const {
     const int tp = std::max(1, cfg.tp_size);
     const int pp = std::max(1, cfg.pp_size);
-    // ~240B total params in MXFP4 (routed) + MXFP8 (attn/shared) + BF16 (embed/lm/mtp):
-    // ~17.5 GiB/GPU at TP8 (PP=1); scales by ~1/PP across stages!
-    const size_t full_sharded = (120ULL * 1024ULL * 1024ULL * 1024ULL) / static_cast<size_t>(tp);
-    const size_t rep_bytes    = 2560ULL * 1024ULL * 1024ULL;
-    if (pp <= 1) return full_sharded + rep_bytes;
 
-    const size_t embed_lm_b   = (static_cast<size_t>(kVocabSize) * kHiddenSize * 2ULL) / static_cast<size_t>(tp);
-    const size_t dspark_b     = cfg.load_spec ? ((6ULL * 1024ULL * 1024ULL * 1024ULL) / static_cast<size_t>(tp)) : 0ULL;
-    const size_t layers_tot_b = (full_sharded > 2ULL * embed_lm_b + dspark_b)
-        ? (full_sharded - 2ULL * embed_lm_b - dspark_b) : full_sharded;
+    // Exact per-layer MXFP4 routed experts: 384 * (2*2304*(2560+160) + 5120*(1152+72)) = 7.2194 GB total
+    const size_t moe_per_layer_b =
+        (static_cast<size_t>(kNumExperts) *
+         (2ULL * kMoeInterSize * (kHiddenSize / 2 + kHiddenSize / 32) +
+          static_cast<size_t>(kHiddenSize) * (kMoeInterSize / 2 + kMoeInterSize / 32))) /
+        static_cast<size_t>(tp);
+    // Dense MXFP8 + BF16 + mHC per layer
+    const size_t dense_per_layer_b =
+        (160ULL * 1024ULL * 1024ULL) / static_cast<size_t>(tp) + (40ULL * 1024ULL * 1024ULL);
+    const size_t per_layer_b = moe_per_layer_b + dense_per_layer_b;
 
-    size_t max_stage_bytes = 0;
+    const size_t embed_lm_b = (static_cast<size_t>(kVocabSize) * kHiddenSize * 2ULL) / static_cast<size_t>(tp);
+    // 3 DSpark layers x 128 experts == 1 target layer of MXFP4 experts + dense + main_proj + markov
+    const size_t dspark_b = cfg.load_spec
+        ? (moe_per_layer_b + 3ULL * dense_per_layer_b + 256ULL * 1024ULL * 1024ULL)
+        : 0ULL;
+
+    // Arena + SWA rings + xGMI + rocBLAS + HIP allocator headroom
+    const size_t overhead_b = 5ULL * 1024ULL * 1024ULL * 1024ULL;
+
+    size_t max_stage_b = 0;
     for (int st = 0; st < pp; ++st) {
         const StageLayerRange range = layer_range_for_stage(kNumTargetLayers, pp, st);
         const bool is_first = (st == 0);
         const bool is_last  = (st == pp - 1);
-        const size_t stage_w = (layers_tot_b * static_cast<size_t>(range.count())) / static_cast<size_t>(kNumTargetLayers)
+        const size_t tot = static_cast<size_t>(range.count()) * per_layer_b
             + ((is_first || (is_last && cfg.load_spec)) ? embed_lm_b : 0ULL)
-            + (is_last ? (embed_lm_b + dspark_b) : 0ULL);
-        const size_t stage_tot = stage_w + rep_bytes;
-        if (stage_tot > max_stage_bytes) max_stage_bytes = stage_tot;
+            + (is_last ? (embed_lm_b + dspark_b) : 0ULL)
+            + overhead_b;
+        if (tot > max_stage_b) max_stage_b = tot;
     }
-    return max_stage_bytes;
+    return max_stage_b;
 }
 
 Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
@@ -525,6 +923,7 @@ Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
     const int sh_inter_l   = kSharedInterSize / tp;
     const int moe_inter_l  = kMoeInterSize / tp;
     const int T            = std::max(max_toks, max_dec_toks);
+    const int T_dec        = std::max(max_dec_toks, 64);
     const int max_tiles    = std::max(256, (T * kTopKExperts + 31) / 32 + kNumExperts);
 
     size_t off = 0;
@@ -544,7 +943,7 @@ Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
     v.mhc_pre_mix   = static_cast<float*>(alloc(static_cast<size_t>(T) * 4 * 4));
     v.mhc_post_mix  = static_cast<float*>(alloc(static_cast<size_t>(T) * 4 * 4));
     v.mhc_comb_mix  = static_cast<float*>(alloc(static_cast<size_t>(T) * 16 * 4));
-    v.mhc_partial   = static_cast<float*>(alloc(16ULL * static_cast<size_t>(T) * 25 * 4));
+    v.mhc_partial   = static_cast<float*>(alloc(16ULL * static_cast<size_t>(T_dec) * 25 * 4));
     v.mhc_done_cnt  = static_cast<uint32_t*>(alloc(16 * sizeof(uint32_t)));
 
     v.q_lora_buf    = alloc(static_cast<size_t>(T) * kQLoraRank * 2);
@@ -552,11 +951,19 @@ Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
     v.kv_lora_buf   = alloc(static_cast<size_t>(T) * kKvLoraRank * 2);
     v.attn_out_buf  = alloc(static_cast<size_t>(T) * static_cast<size_t>(heads_local) * kHeadDim * 2);
     v.o_lora_buf    = alloc(static_cast<size_t>(T) * static_cast<size_t>(o_lora_local) * 2);
-    // Max MXFP8 dequant buffer for large-M prefill: max(wq_b=[heads_local*512, 1536], wo_a=[o_lora_local, heads_local*512])
-    const size_t max_dq_elems = std::max<size_t>(
+    v.wo_a_grp_in   = alloc(static_cast<size_t>(T) * 4096ULL * 2);
+    v.wo_a_grp_out  = alloc(static_cast<size_t>(T) * static_cast<size_t>(kOLoraPerGroup) * 2);
+
+    // Max MXFP8 weight dequant buffer for large-M prefill rocBLAS:
+    //   max(mtp.0.main_proj [5120, 15360], wq_b [heads_local*512, 1280], wo_b [5120, o_lora_local],
+    //       engram.wkv [3200, 6144], sh_w13 [2*sh_inter_l, 5120])
+    const size_t max_dq_elems = std::max<size_t>({
+        static_cast<size_t>(kHiddenSize) * 3ULL * kHiddenSize,
         static_cast<size_t>(heads_local) * kHeadDim * kQLoraRank,
-        std::max<size_t>(static_cast<size_t>(o_lora_local) * static_cast<size_t>(heads_local) * kHeadDim,
-                         static_cast<size_t>(2 * sh_inter_l) * kHiddenSize));
+        static_cast<size_t>(kHiddenSize) * static_cast<size_t>(o_lora_local),
+        3200ULL * kEngramLookupDim,
+        static_cast<size_t>(2 * sh_inter_l) * kHiddenSize
+    });
     v.dequant_w_buf = alloc(max_dq_elems * 2);
 
     v.comp_kv_score = static_cast<float*>(alloc(static_cast<size_t>(T) * 1024 * 4));
@@ -570,38 +977,49 @@ Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
     v.idx_w_in      = static_cast<float*>(alloc(static_cast<size_t>(T) * kIdxHeads * 4));
     v.idx_w_out     = static_cast<float*>(alloc(static_cast<size_t>(T) * kIdxHeads * 4));
 
+    const size_t pref_swa_blks = static_cast<size_t>((T + kSwaWindow + kSwaBlockSize - 1) / kSwaBlockSize + 2);
+    v.pref_swa_kv   = static_cast<uint8_t*>(alloc(pref_swa_blks * kSwaBlockSize * kKvFp8TokBytes));
     v.swa_slots     = static_cast<int64_t*>(alloc(static_cast<size_t>(T) * 8));
     v.swa_ragged    = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * 160 * 4));
     v.swa_indptr    = static_cast<int32_t*>(alloc(static_cast<size_t>(T + 1) * 4));
     v.topk_ragged   = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kSparseTopK * 4));
     v.topk_indptr   = static_cast<int32_t*>(alloc(static_cast<size_t>(T + 1) * 4));
+    v.chunk_indptr  = static_cast<int32_t*>(alloc(static_cast<size_t>(T + 1) * 4));
     v.topk_lens     = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * 4));
 
-    v.attn_part_m   = static_cast<float*>(alloc(static_cast<size_t>(T) * 8 * 20 * 4));
-    v.attn_part_l   = static_cast<float*>(alloc(static_cast<size_t>(T) * 8 * 20 * 4));
-    v.attn_part_acc = static_cast<float*>(alloc(static_cast<size_t>(T) * 8 * 20 * kHeadDim * 4));
-    v.attn_done     = static_cast<uint32_t*>(alloc(static_cast<size_t>(T) * 4));
+    // Sized strictly by T_dec (num_splits > 1 only on T <= 16 -> saves ~1.25 GiB/GPU!)
+    v.attn_part_m   = static_cast<float*>(alloc(static_cast<size_t>(T_dec) * 8 * 20 * 4));
+    v.attn_part_l   = static_cast<float*>(alloc(static_cast<size_t>(T_dec) * 8 * 20 * 4));
+    v.attn_part_acc = static_cast<float*>(alloc(static_cast<size_t>(T_dec) * 8 * 20 * kHeadDim * 4));
+    v.attn_done     = static_cast<uint32_t*>(alloc(static_cast<size_t>(T_dec) * 4));
 
-    v.sh_gate_up    = alloc(static_cast<size_t>(T) * static_cast<size_t>(2 * sh_inter_l) * 2);
-    v.sh_act        = alloc(static_cast<size_t>(T) * static_cast<size_t>(sh_inter_l) * 2);
-    v.sh_out        = alloc(static_cast<size_t>(T) * kHiddenSize * 2);
-    v.moe_out_f32   = static_cast<float*>(alloc(static_cast<size_t>(T) * kHiddenSize * 4));
-    v.moe_inter_bf16= alloc(static_cast<size_t>(T) * kTopKExperts * static_cast<size_t>(moe_inter_l) * 2);
-    v.moe_topk_ids  = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
-    v.moe_topk_w    = static_cast<float*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
-    v.moe_exp_counts= static_cast<int32_t*>(alloc(kNumExperts * 4));
-    v.moe_exp_offs  = static_cast<int32_t*>(alloc((kNumExperts + 1) * 4));
-    v.moe_sorted    = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
-    v.moe_tile_eid  = static_cast<int32_t*>(alloc(static_cast<size_t>(max_tiles) * 4));
-    v.moe_tile_st   = static_cast<int32_t*>(alloc(static_cast<size_t>(max_tiles) * 4));
-    v.moe_tile_cnt  = static_cast<int32_t*>(alloc(static_cast<size_t>(max_tiles) * 4));
-    v.moe_num_tiles = static_cast<int32_t*>(alloc(16 * sizeof(int32_t)));
-    v.moe_max_tiles = max_tiles;
+    v.sh_gate_up     = alloc(static_cast<size_t>(T) * static_cast<size_t>(2 * sh_inter_l) * 2);
+    v.sh_act         = alloc(static_cast<size_t>(T) * static_cast<size_t>(sh_inter_l) * 2);
+    v.sh_out         = alloc(static_cast<size_t>(T) * kHiddenSize * 2);
+    v.moe_out_f32    = static_cast<float*>(alloc(static_cast<size_t>(T) * kHiddenSize * 4));
+    v.moe_inter_bf16 = alloc(static_cast<size_t>(T) * kTopKExperts * static_cast<size_t>(moe_inter_l) * 2);
+    v.moe_topk_ids   = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
+    v.moe_topk_w     = static_cast<float*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
+    v.moe_exp_counts = static_cast<int32_t*>(alloc(kNumExperts * 4));
+    v.moe_exp_offs   = static_cast<int32_t*>(alloc((kNumExperts + 1) * 4));
+    v.moe_sorted     = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
+    v.moe_tile_eid   = static_cast<int32_t*>(alloc(static_cast<size_t>(max_tiles) * 4));
+    v.moe_tile_st    = static_cast<int32_t*>(alloc(static_cast<size_t>(max_tiles) * 4));
+    v.moe_tile_cnt   = static_cast<int32_t*>(alloc(static_cast<size_t>(max_tiles) * 4));
+    v.moe_num_tiles  = static_cast<int32_t*>(alloc(16 * sizeof(int32_t)));
+    v.moe_max_tiles  = max_tiles;
 
-    v.engram_kv_loc = alloc(static_cast<size_t>(T) * 3200 * 2);
-    v.engram_host_d = alloc(static_cast<size_t>(T) * 1280 * 2);
-    v.engram_mask   = static_cast<uint8_t*>(alloc(static_cast<size_t>(T)));
-    v.oob_flag      = static_cast<int32_t*>(alloc(16 * sizeof(int32_t)));
+    v.engram_kv_loc     = alloc(static_cast<size_t>(T) * 3200ULL * 2);
+    v.engram_host_d_l1  = alloc(static_cast<size_t>(T) * kEngramLookupDim * 2);
+    v.engram_host_d_l14 = alloc(static_cast<size_t>(T) * kEngramLookupDim * 2);
+    v.engram_mask       = static_cast<uint8_t*>(alloc(static_cast<size_t>(T)));
+
+    v.dspark_q_ids         = static_cast<int32_t*>(alloc(static_cast<size_t>(T_dec) * 4));
+    v.dspark_q_pos         = static_cast<int64_t*>(alloc(static_cast<size_t>(T_dec) * 8));
+    v.dspark_q_treq        = static_cast<int32_t*>(alloc(static_cast<size_t>(T_dec) * 4));
+    v.dspark_ctx_swa_slots = static_cast<int64_t*>(alloc(static_cast<size_t>(T) * 8));
+
+    v.oob_flag = static_cast<int32_t*>(alloc(16 * sizeof(int32_t)));
 
     v.total_bytes = off;
     return v;
@@ -650,10 +1068,11 @@ bool Dsv41Arch::verify_checkpoint_manifest(const SafetensorsIndex& ckpt,
 }
 
 // ============================================================================
-// Weight Loading (All TP Ranks in Parallel + Optional Level-3 HSACO Modules)
+// Fast Parallel mmap-Backed Weight Loading (TP1/2/4/8 & Hybrid PP x TP)
 // ============================================================================
 
 bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
+    const auto t0 = std::chrono::steady_clock::now();
     tp_size_     = std::max(1, ctx.tp_size);
     pp_size_     = std::max(1, ctx.pp_size);
     total_ranks_ = ctx.total_ranks;
@@ -661,49 +1080,79 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
 
     const int heads_local  = kNumHeads / tp_size_;
     const int o_lora_local = kOLoraRank / tp_size_;
+    const int groups_local = kOGroups / tp_size_;
     const int sh_inter_l   = kSharedInterSize / tp_size_;
     const int moe_inter_l  = kMoeInterSize / tp_size_;
     const int vocab_local  = kVocabSize / tp_size_;
 
-    if (kNumHeads % tp_size_ != 0 || kOLoraRank % tp_size_ != 0 ||
+    if (kNumHeads % tp_size_ != 0 || kOLoraRank % tp_size_ != 0 || kOGroups % tp_size_ != 0 ||
         kSharedInterSize % tp_size_ != 0 || kMoeInterSize % tp_size_ != 0 ||
         kVocabSize % tp_size_ != 0) {
         std::fprintf(stderr, "[sybila][dsv41] ERROR: TP=%d does not evenly divide DSV4.1 dims\n", tp_size_);
         return false;
     }
 
-    // Precompute SWA & Compressed RoPE tables on host
+    // 1. Precompute exact SWA (theta=10000) & YaRN Compressed (theta=160000, factor=16) RoPE tables
     std::vector<float> h_cos_sin_swa, h_cos_sin_comp;
-    build_rope_cos_sin(max_pos_, kRopeDim, kRopeTheta, 1.0, h_cos_sin_swa);
-    build_rope_cos_sin(max_pos_, kRopeDim, kRopeTheta, 1.0, h_cos_sin_comp);
+    build_dsv41_rope_tables(max_pos_, ctx.manifest.dsv41, h_cos_sin_swa, h_cos_sin_comp);
 
-    // Load host-resident Engram embedding tables ONCE (thread-safe under EngramHost::mu_)
+    // 2. Zero-copy mmap Engram setup (strictly gated by ctx.cfg.load_engram! <1 ms, 0 B extra RAM!)
     engram_loaded_ = false;
-    {
-        std::lock_guard<std::mutex> lk(engram_host_.mu_);
-        for (int ei = 0; ei < kNumEngramLayers; ++ei) {
-            std::string ename = "layers." + std::to_string(kEngramLayerIds[ei]) + ".engram.embed";
-            const SafetensorEntry* e = ckpt.find(ename);
-            if (!e) {
-                ename += ".weight";
-                e = ckpt.find(ename);
+    engram_host_.close_all();
+    if (ctx.cfg.load_engram) {
+        engram_host_.init_layout(ctx.manifest.dsv41);
+        std::vector<std::string> map_cands;
+        if (const char* env_m = std::getenv("SYBILA_ENGRAM_MAP"); env_m && *env_m) {
+            map_cands.emplace_back(env_m);
+        }
+        map_cands.push_back(ctx.cfg.model_dir + "/engram_token_map.bin");
+        if (!ctx.cfg.opt_dir.empty()) {
+            map_cands.push_back(ctx.cfg.opt_dir + "/engram_token_map.bin");
+        }
+        map_cands.emplace_back("engram_token_map.bin");
+
+        bool map_ok = false;
+        for (const auto& p : map_cands) {
+            if (std::filesystem::exists(p) && engram_host_.load_token_map_file(p)) {
+                std::fprintf(stderr, "[sybila][dsv41] Engram token map loaded: %s\n", p.c_str());
+                map_ok = true;
+                break;
             }
-            if (e && e->shape.size() == 2) {
-                std::vector<uint8_t> raw;
-                if (ckpt.read_tensor_host(ename, raw)) {
+        }
+        if (map_ok) {
+            bool mmap_ok = true;
+            {
+                std::lock_guard<std::mutex> lk(engram_host_.mu_);
+                for (int ei = 0; ei < kNumEngramLayers; ++ei) {
+                    const std::string base = "layers." + std::to_string(kEngramLayerIds[ei]) + ".engram.embed";
                     auto& tab = engram_host_.tables_[static_cast<size_t>(ei)];
-                    tab.rows = e->shape[0];
-                    tab.dim  = static_cast<int32_t>(e->shape[1]);
-                    tab.embed_bf16.resize(static_cast<size_t>(tab.rows) * static_cast<size_t>(tab.dim));
-                    convert_to_bf16_cpu(raw.data(), e->dtype, tab.embed_bf16.data(), tab.embed_bf16.size());
-                    engram_loaded_ = true;
+                    if (!mmap_tensor_slice(ckpt, base + ".weight", tab.w_fp8) ||
+                        !mmap_tensor_slice(ckpt, base + ".scale",  tab.s_e8m0)) {
+                        mmap_ok = false;
+                        break;
+                    }
                 }
             }
+            if (mmap_ok && engram_host_.ready()) {
+                engram_loaded_ = true;
+                std::fprintf(stderr, "[sybila][dsv41] Engram zero-copy mmap ready (L1=%lld, L14=%lld rows, 0 GiB extra RAM)\n",
+                             static_cast<long long>(engram_host_.tables_[0].w_fp8.rows),
+                             static_cast<long long>(engram_host_.tables_[1].w_fp8.rows));
+            } else {
+                engram_host_.close_all();
+                std::fprintf(stderr, "[sybila][dsv41] WARNING: Engram mmap slices missing; continuing without Engram\n");
+            }
+        } else {
+            std::fprintf(stderr, "[sybila][dsv41] WARNING: engram_token_map.bin not found; continuing without Engram\n");
         }
     }
 
-    const bool has_mtp = ctx.cfg.load_spec && ckpt.has("mtp.0.main_proj.weight");
-    const bool has_markov = has_mtp && ckpt.has("mtp.2.markov_head.head.weight");
+    const bool has_mtp    = ctx.cfg.load_spec && ckpt.has("mtp.0.main_proj.weight") && ckpt.has("mtp.0.attn.wq_a.weight");
+    const bool has_markov = has_mtp && ckpt.has("mtp.2.markov_head.embed.weight") && ckpt.has("mtp.2.markov_head.head.weight");
+
+    // 3. Temporarily mmap all non-Engram safetensors shards for zero-overhead parallel slice reads!
+    ShardMmapPool smap;
+    smap.open(ckpt);
 
     std::atomic<bool> ok{true};
     ctx.parallel_for_ranks([&](int rank) {
@@ -717,9 +1166,18 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         auto& W = weights_[static_cast<size_t>(rank)];
         const hipStream_t st = ctx.main_streams[rank];
 
-        std::vector<uint8_t> raw;
+        std::vector<uint8_t>  raw;
         std::vector<uint16_t> bf16_tmp;
-        std::vector<float> f32_tmp;
+        std::vector<float>    f32_tmp;
+
+        auto read_bytes = [&](const std::string& name, const SafetensorEntry* e,
+                              uint64_t rel_off, uint64_t bytes, void* dst) -> bool {
+            if (const uint8_t* mp = smap.ptr_for(e, rel_off, bytes)) {
+                std::memcpy(dst, mp, static_cast<size_t>(bytes));
+                return true;
+            }
+            return ckpt.read_slice(name, rel_off, bytes, dst);
+        };
 
         auto load_bf16_full = [&](const std::string& name, size_t elems, bool required) -> void* {
             const SafetensorEntry* e = ckpt.find(name);
@@ -730,10 +1188,12 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                 }
                 return nullptr;
             }
-            if (!ckpt.read_tensor_host(name, raw)) { ok.store(false); return nullptr; }
+            const size_t eb = dtype_elem_bytes(e->dtype);
+            raw.resize(elems * eb);
+            if (!read_bytes(name, e, 0, raw.size(), raw.data())) { ok.store(false); return nullptr; }
             void* dst = gpu_alloc(elems * 2, false, rank, name.c_str());
             if (!dst) { ok.store(false); return nullptr; }
-            if (e->dtype == DType::kBF16 && raw.size() >= elems * 2) {
+            if (e->dtype == DType::kBF16) {
                 (void)hipMemcpyAsync(dst, raw.data(), elems * 2, hipMemcpyHostToDevice, st);
             } else {
                 bf16_tmp.resize(elems);
@@ -747,10 +1207,15 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         auto load_f32_full = [&](const std::string& name, size_t elems, bool required) -> float* {
             const SafetensorEntry* e = ckpt.find(name);
             if (!e) {
-                if (required) { ok.store(false); }
+                if (required) {
+                    std::fprintf(stderr, "[sybila][dsv41] rank %d missing '%s'\n", rank, name.c_str());
+                    ok.store(false);
+                }
                 return nullptr;
             }
-            if (!ckpt.read_tensor_host(name, raw)) { ok.store(false); return nullptr; }
+            const size_t eb = dtype_elem_bytes(e->dtype);
+            raw.resize(elems * eb);
+            if (!read_bytes(name, e, 0, raw.size(), raw.data())) { ok.store(false); return nullptr; }
             auto* dst = static_cast<float*>(gpu_alloc(elems * 4, false, rank, name.c_str()));
             if (!dst) { ok.store(false); return nullptr; }
             f32_tmp.resize(elems);
@@ -762,10 +1227,14 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
 
         auto load_bf16_row_shard = [&](const std::string& name, size_t rows_l, size_t cols, size_t row_st) -> void* {
             const SafetensorEntry* e = ckpt.find(name);
-            if (!e) { ok.store(false); return nullptr; }
+            if (!e) {
+                std::fprintf(stderr, "[sybila][dsv41] rank %d missing '%s'\n", rank, name.c_str());
+                ok.store(false);
+                return nullptr;
+            }
             const size_t eb = dtype_elem_bytes(e->dtype);
             raw.resize(rows_l * cols * eb);
-            if (!ckpt.read_slice(name, row_st * cols * eb, rows_l * cols * eb, raw.data())) {
+            if (!read_bytes(name, e, row_st * cols * eb, raw.size(), raw.data())) {
                 ok.store(false);
                 return nullptr;
             }
@@ -783,7 +1252,6 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         };
 
         // Load MXFP8 weight [N_l, K_l] and expand 2D [N/32, K/32] UE8M0 scale -> per-row [N_l, K_l/32]
-        // so sybila_gemm_mxfp8_small_m runs at full speed with zero runtime dequant!
         auto load_mxfp8 = [&](const std::string& base_name,
                               int32_t N_tot, int32_t K_tot,
                               int32_t row_st, int32_t N_l,
@@ -793,7 +1261,10 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             const std::string sn = base_name + ".scale";
             const SafetensorEntry* we = ckpt.find(wn);
             const SafetensorEntry* se = ckpt.find(sn);
-            if (!we || !se) return false;
+            if (!we || !se) {
+                std::fprintf(stderr, "[sybila][dsv41] rank %d missing MXFP8 '%s'\n", rank, base_name.c_str());
+                return false;
+            }
             out.N = N_l;
             out.K = K_l;
             out.block2d = false;
@@ -803,19 +1274,25 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
 
             std::vector<uint8_t> w_host(static_cast<size_t>(N_l) * static_cast<size_t>(K_l));
             if (col_st == 0 && K_l == K_tot) {
-                if (!ckpt.read_slice(wn, static_cast<size_t>(row_st) * static_cast<size_t>(K_tot), w_host.size(), w_host.data()))
+                if (!read_bytes(wn, we, static_cast<uint64_t>(row_st) * static_cast<uint64_t>(K_tot), w_host.size(), w_host.data()))
                     return false;
+            } else if (const uint8_t* mp = smap.ptr_for(we, 0, we->byte_size)) {
+                for (int r = 0; r < N_l; ++r) {
+                    std::memcpy(w_host.data() + static_cast<size_t>(r) * static_cast<size_t>(K_l),
+                                mp + static_cast<size_t>(row_st + r) * static_cast<size_t>(K_tot) + static_cast<size_t>(col_st),
+                                static_cast<size_t>(K_l));
+                }
             } else {
                 if (!ckpt.read_tensor_host(wn, raw)) return false;
                 for (int r = 0; r < N_l; ++r) {
                     std::memcpy(w_host.data() + static_cast<size_t>(r) * static_cast<size_t>(K_l),
-                                raw.data() + (static_cast<size_t>(row_st + r) * static_cast<size_t>(K_tot) + static_cast<size_t>(col_st)),
+                                raw.data() + static_cast<size_t>(row_st + r) * static_cast<size_t>(K_tot) + static_cast<size_t>(col_st),
                                 static_cast<size_t>(K_l));
                 }
             }
 
-            std::vector<uint8_t> s_raw;
-            if (!ckpt.read_tensor_host(sn, s_raw)) return false;
+            std::vector<uint8_t> s_raw(static_cast<size_t>(se->byte_size));
+            if (!read_bytes(sn, se, 0, se->byte_size, s_raw.data())) return false;
             const int32_t kb_tot = K_tot / 32;
             const int32_t kb_l   = K_l / 32;
             const int32_t kb_st  = col_st / 32;
@@ -827,19 +1304,170 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                             s_raw.data() + static_cast<size_t>(src_r) * static_cast<size_t>(kb_tot) + static_cast<size_t>(kb_st),
                             static_cast<size_t>(kb_l));
             }
-            (void)hipMemcpyAsync(out.w, w_host.data(), w_host.size(), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(out.w,     w_host.data(), w_host.size(), hipMemcpyHostToDevice, st);
             (void)hipMemcpyAsync(out.scale, s_host.data(), s_host.size(), hipMemcpyHostToDevice, st);
             (void)hipStreamSynchronize(st);
             return true;
         };
 
-        auto load_mhc = [&](const std::string& pfx, MhcWeights& hc) {
-            hc.fn    = load_f32_full(pfx + "_fn",    24ULL * kMhcTotalDim, false);
-            hc.base  = load_f32_full(pfx + "_base",  24ULL,                false);
-            hc.scale = load_f32_full(pfx + "_scale", 3ULL,                 false);
+        // Load Engram strided 5x640 MXFP8 group [3200, 6144] for virtual TP8 sub-rank sub_r in 0..7
+        auto load_engram_wkv_grp = [&](const std::string& base_name, int sub_r, Mxfp8Weight& out) -> bool {
+            const std::string wn = base_name + ".weight";
+            const std::string sn = base_name + ".scale";
+            const SafetensorEntry* we = ckpt.find(wn);
+            const SafetensorEntry* se = ckpt.find(sn);
+            if (!we || !se) return false;
+            constexpr int32_t kPart = kEngramWidth;      // 640
+            constexpr int32_t kN    = 5 * kPart;         // 3200
+            constexpr int32_t kK    = kEngramLookupDim;  // 6144
+            constexpr int32_t kKb   = kK / 32;           // 192
+            out.N = kN; out.K = kK; out.block2d = false;
+            out.w     = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(kN) * kK, false, rank, "eng_wkv"));
+            out.scale = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(kN) * kKb, false, rank, "eng_wkv_sc"));
+            if (!out.w || !out.scale) return false;
+
+            std::vector<uint8_t> w_host(static_cast<size_t>(kN) * kK);
+            std::vector<uint8_t> s_raw(static_cast<size_t>(se->byte_size));
+            if (!read_bytes(sn, se, 0, se->byte_size, s_raw.data())) return false;
+            const bool is_2d = (se->shape.size() == 2 && se->shape[0] == (5 * kHiddenSize / 32));
+            std::vector<uint8_t> s_host(static_cast<size_t>(kN) * kKb);
+
+            for (int p = 0; p < 5; ++p) {
+                const int src_row0 = p * kHiddenSize + sub_r * kPart;
+                const int dst_row0 = p * kPart;
+                if (!read_bytes(wn, we, static_cast<uint64_t>(src_row0) * kK,
+                                static_cast<uint64_t>(kPart) * kK,
+                                w_host.data() + static_cast<size_t>(dst_row0) * kK)) {
+                    return false;
+                }
+                for (int r = 0; r < kPart; ++r) {
+                    const int sr = is_2d ? ((src_row0 + r) / 32) : (src_row0 + r);
+                    std::memcpy(s_host.data() + static_cast<size_t>(dst_row0 + r) * kKb,
+                                s_raw.data()  + static_cast<size_t>(sr) * kKb,
+                                kKb);
+                }
+            }
+            (void)hipMemcpyAsync(out.w,     w_host.data(), w_host.size(), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(out.scale, s_host.data(), s_host.size(), hipMemcpyHostToDevice, st);
+            (void)hipStreamSynchronize(st);
+            return true;
         };
 
-        // Top-level weights & RoPE tables (stage-sliced!)
+        auto load_mhc = [&](const std::string& pfx, MhcWeights& hc, bool required) {
+            hc.fn    = load_f32_full(pfx + "_fn",    24ULL * kMhcTotalDim, required);
+            hc.base  = load_f32_full(pfx + "_base",  24ULL,                required);
+            hc.scale = load_f32_full(pfx + "_scale", 3ULL,                 required);
+        };
+
+        auto load_mxfp4_experts = [&](const std::string& pfx, int num_exp,
+                                      uint8_t*& w13_fp4, uint8_t*& w13_sc,
+                                      uint8_t*& w2_fp4,  uint8_t*& w2_sc) -> bool {
+            const size_t w13_e_b = static_cast<size_t>(2 * moe_inter_l) * (kHiddenSize / 2);
+            const size_t s13_e_b = static_cast<size_t>(2 * moe_inter_l) * (kHiddenSize / 32);
+            const size_t w2_e_b  = static_cast<size_t>(kHiddenSize) * static_cast<size_t>(moe_inter_l / 2);
+            const size_t s2_e_b  = static_cast<size_t>(kHiddenSize) * static_cast<size_t>(moe_inter_l / 32);
+
+            w13_fp4 = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(num_exp) * w13_e_b, false, rank, "w13_fp4"));
+            w13_sc  = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(num_exp) * s13_e_b, false, rank, "w13_sc"));
+            w2_fp4  = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(num_exp) * w2_e_b,  false, rank, "w2_fp4"));
+            w2_sc   = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(num_exp) * s2_e_b,  false, rank, "w2_sc"));
+            if (!w13_fp4 || !w13_sc || !w2_fp4 || !w2_sc) return false;
+
+            std::vector<uint8_t> h_w13(static_cast<size_t>(num_exp) * w13_e_b, 0);
+            std::vector<uint8_t> h_s13(static_cast<size_t>(num_exp) * s13_e_b, 127);
+            std::vector<uint8_t> h_w2 (static_cast<size_t>(num_exp) * w2_e_b,  0);
+            std::vector<uint8_t> h_s2 (static_cast<size_t>(num_exp) * s2_e_b,  127);
+
+            const size_t half_w13  = w13_e_b / 2;
+            const size_t half_s13  = s13_e_b / 2;
+            const size_t row_w_tot = static_cast<size_t>(kMoeInterSize / 2);
+            const size_t row_w_l   = static_cast<size_t>(moe_inter_l / 2);
+            const size_t row_s_tot = static_cast<size_t>(kMoeInterSize / 32);
+            const size_t row_s_l   = static_cast<size_t>(moe_inter_l / 32);
+
+            for (int e = 0; e < num_exp; ++e) {
+                const std::string ep = pfx + std::to_string(e) + ".";
+                if (const SafetensorEntry* e1 = ckpt.find(ep + "w1.weight")) {
+                    const SafetensorEntry* s1 = ckpt.find(ep + "w1.scale");
+                    (void)read_bytes(ep + "w1.weight", e1, static_cast<uint64_t>(tp_rank) * half_w13, half_w13,
+                                     h_w13.data() + static_cast<size_t>(e) * w13_e_b);
+                    if (s1) {
+                        (void)read_bytes(ep + "w1.scale", s1, static_cast<uint64_t>(tp_rank) * half_s13, half_s13,
+                                         h_s13.data() + static_cast<size_t>(e) * s13_e_b);
+                    }
+                }
+                if (const SafetensorEntry* e3 = ckpt.find(ep + "w3.weight")) {
+                    const SafetensorEntry* s3 = ckpt.find(ep + "w3.scale");
+                    (void)read_bytes(ep + "w3.weight", e3, static_cast<uint64_t>(tp_rank) * half_w13, half_w13,
+                                     h_w13.data() + static_cast<size_t>(e) * w13_e_b + half_w13);
+                    if (s3) {
+                        (void)read_bytes(ep + "w3.scale", s3, static_cast<uint64_t>(tp_rank) * half_s13, half_s13,
+                                         h_s13.data() + static_cast<size_t>(e) * s13_e_b + half_s13);
+                    }
+                }
+                if (const SafetensorEntry* e2 = ckpt.find(ep + "w2.weight")) {
+                    const SafetensorEntry* s2 = ckpt.find(ep + "w2.scale");
+                    const uint8_t* mp_w = smap.ptr_for(e2, 0, e2->byte_size);
+                    const uint8_t* mp_s = s2 ? smap.ptr_for(s2, 0, s2->byte_size) : nullptr;
+                    std::vector<uint8_t> fb_w, fb_s;
+                    if (!mp_w) {
+                        if (ckpt.read_tensor_host(ep + "w2.weight", fb_w)) mp_w = fb_w.data();
+                    }
+                    if (s2 && !mp_s) {
+                        if (ckpt.read_tensor_host(ep + "w2.scale", fb_s)) mp_s = fb_s.data();
+                    }
+                    if (mp_w && mp_s) {
+                        uint8_t* dst_w = h_w2.data() + static_cast<size_t>(e) * w2_e_b;
+                        uint8_t* dst_s = h_s2.data() + static_cast<size_t>(e) * s2_e_b;
+                        const size_t col_w_off = static_cast<size_t>(tp_rank) * row_w_l;
+                        const size_t col_s_off = static_cast<size_t>(tp_rank) * row_s_l;
+                        for (int r = 0; r < kHiddenSize; ++r) {
+                            std::memcpy(dst_w + static_cast<size_t>(r) * row_w_l,
+                                        mp_w  + static_cast<size_t>(r) * row_w_tot + col_w_off, row_w_l);
+                            std::memcpy(dst_s + static_cast<size_t>(r) * row_s_l,
+                                        mp_s  + static_cast<size_t>(r) * row_s_tot + col_s_off, row_s_l);
+                        }
+                    }
+                }
+            }
+            (void)hipMemcpyAsync(w13_fp4, h_w13.data(), h_w13.size(), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(w13_sc,  h_s13.data(), h_s13.size(), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(w2_fp4,  h_w2.data(),  h_w2.size(),  hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(w2_sc,   h_s2.data(),  h_s2.size(),  hipMemcpyHostToDevice, st);
+            (void)hipStreamSynchronize(st);
+            return true;
+        };
+
+        auto load_shared_expert = [&](const std::string& pfx, Mxfp8Weight& sh_w13, Mxfp8Weight& sh_w2) -> bool {
+            Mxfp8Weight w1{}, w3{};
+            const bool ok1 = load_mxfp8(pfx + "w1", kSharedInterSize, kHiddenSize,
+                                        tp_rank * sh_inter_l, sh_inter_l, 0, kHiddenSize, w1);
+            const bool ok3 = load_mxfp8(pfx + "w3", kSharedInterSize, kHiddenSize,
+                                        tp_rank * sh_inter_l, sh_inter_l, 0, kHiddenSize, w3);
+            bool res = false;
+            if (ok1 && ok3) {
+                sh_w13.N = 2 * sh_inter_l;
+                sh_w13.K = kHiddenSize;
+                const size_t wh = static_cast<size_t>(sh_inter_l) * kHiddenSize;
+                const size_t sh = static_cast<size_t>(sh_inter_l) * (kHiddenSize / 32);
+                sh_w13.w     = static_cast<uint8_t*>(gpu_alloc(2 * wh, false, rank, "sh_w13"));
+                sh_w13.scale = static_cast<uint8_t*>(gpu_alloc(2 * sh, false, rank, "sh_s13"));
+                if (sh_w13.w && sh_w13.scale) {
+                    (void)hipMemcpyAsync(sh_w13.w,          w1.w,     wh, hipMemcpyDeviceToDevice, st);
+                    (void)hipMemcpyAsync(sh_w13.w + wh,     w3.w,     wh, hipMemcpyDeviceToDevice, st);
+                    (void)hipMemcpyAsync(sh_w13.scale,      w1.scale, sh, hipMemcpyDeviceToDevice, st);
+                    (void)hipMemcpyAsync(sh_w13.scale + sh, w3.scale, sh, hipMemcpyDeviceToDevice, st);
+                    (void)hipStreamSynchronize(st);
+                    res = true;
+                }
+            }
+            hip_free_ptr(w1.w); hip_free_ptr(w1.scale);
+            hip_free_ptr(w3.w); hip_free_ptr(w3.scale);
+            return res && load_mxfp8(pfx + "w2", kHiddenSize, kSharedInterSize,
+                                     0, kHiddenSize, tp_rank * sh_inter_l, sh_inter_l, sh_w2);
+        };
+
+        // Top-level weights & RoPE tables
         if (is_first || (is_last && has_mtp)) {
             W.embed_w = load_bf16_row_shard("embed.weight", vocab_local, kHiddenSize,
                                             static_cast<size_t>(tp_rank) * static_cast<size_t>(vocab_local));
@@ -852,24 +1480,26 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         W.cos_sin_swa  = static_cast<float*>(gpu_alloc(h_cos_sin_swa.size() * 4, false, rank, "cos_sin_swa"));
         W.cos_sin_comp = static_cast<float*>(gpu_alloc(h_cos_sin_comp.size() * 4, false, rank, "cos_sin_comp"));
         if (W.cos_sin_swa && W.cos_sin_comp) {
-            (void)hipMemcpyAsync(W.cos_sin_swa, h_cos_sin_swa.data(), h_cos_sin_swa.size() * 4, hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(W.cos_sin_swa,  h_cos_sin_swa.data(),  h_cos_sin_swa.size() * 4,  hipMemcpyHostToDevice, st);
             (void)hipMemcpyAsync(W.cos_sin_comp, h_cos_sin_comp.data(), h_cos_sin_comp.size() * 4, hipMemcpyHostToDevice, st);
             (void)hipStreamSynchronize(st);
+        } else {
+            ok.store(false);
         }
 
         // Stage-owned Target layers [range.start .. range.end)
         for (int l = range.start; l < range.end && ok.load(); ++l) {
             auto& L = W.layers[static_cast<size_t>(l)];
             const std::string p = "layers." + std::to_string(l) + ".";
-            L.attn_norm = load_bf16_full(p + "attn_norm.weight", kHiddenSize, true);
-            L.ffn_norm  = load_bf16_full(p + "ffn_norm.weight",  kHiddenSize, true);
-            L.q_norm    = load_bf16_full(p + "attn.q_norm.weight",  kQLoraRank, true);
+            L.attn_norm = load_bf16_full(p + "attn_norm.weight",    kHiddenSize, true);
+            L.ffn_norm  = load_bf16_full(p + "ffn_norm.weight",     kHiddenSize, true);
+            L.q_norm    = load_bf16_full(p + "attn.q_norm.weight",  kQLoraRank,  true);
             L.kv_norm   = load_bf16_full(p + "attn.kv_norm.weight", kKvLoraRank, true);
-            if (ckpt.has(p + "attn.attn_sink")) {
-                std::vector<uint8_t> sr;
-                if (ckpt.read_tensor_host(p + "attn.attn_sink", sr)) {
+            if (const SafetensorEntry* se = ckpt.find(p + "attn.attn_sink")) {
+                raw.resize(static_cast<size_t>(se->byte_size));
+                if (read_bytes(p + "attn.attn_sink", se, 0, se->byte_size, raw.data())) {
                     f32_tmp.resize(kNumHeads);
-                    convert_to_f32_cpu(sr.data(), ckpt.find(p + "attn.attn_sink")->dtype, f32_tmp.data(), kNumHeads);
+                    convert_to_f32_cpu(raw.data(), se->dtype, f32_tmp.data(), kNumHeads);
                     L.attn_sink = static_cast<float*>(gpu_alloc(static_cast<size_t>(heads_local) * 4, false, rank, "attn_sink"));
                     if (L.attn_sink) {
                         (void)hipMemcpyAsync(L.attn_sink, f32_tmp.data() + tp_rank * heads_local,
@@ -878,222 +1508,158 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                 }
             }
 
-            ok.store(ok.load() && load_mxfp8(p + "attn.wq_a", kQLoraRank, kHiddenSize, 0, kQLoraRank, 0, kHiddenSize, L.wq_a));
-            ok.store(ok.load() && load_mxfp8(p + "attn.wkv",  kKvLoraRank, kHiddenSize, 0, kKvLoraRank, 0, kHiddenSize, L.wkv));
-            ok.store(ok.load() && load_mxfp8(p + "attn.wq_b", kNumHeads * kHeadDim, kQLoraRank,
-                                             tp_rank * heads_local * kHeadDim, heads_local * kHeadDim, 0, kQLoraRank, L.wq_b));
-            ok.store(ok.load() && load_mxfp8(p + "attn.wo_a", kOLoraRank, kNumHeads * kHeadDim,
-                                             tp_rank * o_lora_local, o_lora_local,
-                                             tp_rank * heads_local * kHeadDim, heads_local * kHeadDim, L.wo_a));
-            ok.store(ok.load() && load_mxfp8(p + "attn.wo_b", kHiddenSize, kOLoraRank,
-                                             0, kHiddenSize, tp_rank * o_lora_local, o_lora_local, L.wo_b));
+            if (!load_mxfp8(p + "attn.wq_a", kQLoraRank, kHiddenSize, 0, kQLoraRank, 0, kHiddenSize, L.wq_a)) ok.store(false);
+            if (!load_mxfp8(p + "attn.wkv",  kKvLoraRank, kHiddenSize, 0, kKvLoraRank, 0, kHiddenSize, L.wkv)) ok.store(false);
+            if (!load_mxfp8(p + "attn.wq_b", kNumHeads * kHeadDim, kQLoraRank,
+                            tp_rank * heads_local * kHeadDim, heads_local * kHeadDim, 0, kQLoraRank, L.wq_b)) ok.store(false);
+            // Grouped wo_a: tensor is [8192, 4096] = 8 independent groups of [1024, 4096]!
+            L.wo_a_groups = groups_local;
+            for (int g = 0; g < groups_local; ++g) {
+                const int global_g = tp_rank * groups_local + g;
+                if (!load_mxfp8(p + "attn.wo_a", kOLoraRank, 4096,
+                                global_g * kOLoraPerGroup, kOLoraPerGroup, 0, 4096, L.wo_a[static_cast<size_t>(g)])) {
+                    ok.store(false);
+                }
+            }
+            if (!load_mxfp8(p + "attn.wo_b", kHiddenSize, kOLoraRank,
+                            0, kHiddenSize, tp_rank * o_lora_local, o_lora_local, L.wo_b)) ok.store(false);
 
-            load_mhc(p + "hc_attn", L.hc_attn);
-            load_mhc(p + "hc_ffn",  L.hc_ffn);
+            load_mhc(p + "hc_attn", L.hc_attn, true);
+            load_mhc(p + "hc_ffn",  L.hc_ffn,  true);
 
+            // Compressor on KV-source layers (L2, L8, L14 r=2: [wkv;wgate] [1024,5120]; L20 r=1: wkv [512,5120])
             const int kv_si = kv_source_index(l);
             if (kv_si >= 0) {
                 L.has_comp   = true;
                 L.comp.is_r2 = (kv_si < kNumR2Sources);
-                L.comp.wkv   = load_bf16_full(p + "attn.compressor.wkv.weight",  kKvLoraRank * kKvLoraRank, false);
+                const size_t w_elems = static_cast<size_t>(kKvLoraRank) * kHiddenSize;
                 if (L.comp.is_r2) {
-                    L.comp.wgate = load_bf16_full(p + "attn.compressor.wgate.weight", kKvLoraRank * kKvLoraRank, false);
+                    L.comp.wkv_wgate = gpu_alloc(2ULL * w_elems * 2, false, rank, "comp_wkv_wgate");
+                    void* w1 = load_bf16_full(p + "attn.compressor.wkv.weight",   w_elems, true);
+                    void* w2 = load_bf16_full(p + "attn.compressor.wgate.weight", w_elems, true);
+                    if (L.comp.wkv_wgate && w1 && w2) {
+                        (void)hipMemcpyAsync(L.comp.wkv_wgate, w1, w_elems * 2, hipMemcpyDeviceToDevice, st);
+                        (void)hipMemcpyAsync(static_cast<uint8_t*>(L.comp.wkv_wgate) + w_elems * 2, w2, w_elems * 2, hipMemcpyDeviceToDevice, st);
+                        (void)hipStreamSynchronize(st);
+                    } else {
+                        ok.store(false);
+                    }
+                    hip_free_ptr(w1);
+                    hip_free_ptr(w2);
+                } else {
+                    L.comp.wkv_wgate = load_bf16_full(p + "attn.compressor.wkv.weight", w_elems, true);
                 }
                 L.comp.norm = load_bf16_full(p + "attn.compressor.norm.weight", kKvLoraRank, true);
             }
 
+            // Indexer on L2,8,14,20,24,28,32,36 (wq_b is MXFP8 [4096, 1280]; wk/k_norm ONLY on L2,8,14,20!)
             if (idx_source_index(l) >= 0) {
                 L.has_idx = true;
-                L.idx.wq_b         = load_bf16_full(p + "attn.indexer.wq_b.weight", static_cast<size_t>(kIdxHeads * kIdxHeadDim) * kQLoraRank, true);
-                L.idx.weights_proj = load_bf16_full(p + "attn.indexer.weights_proj.weight", static_cast<size_t>(kIdxHeads) * kHiddenSize, true);
-                L.idx.wk           = load_bf16_full(p + "attn.indexer.wk.weight", static_cast<size_t>(kIdxHeadDim) * kKvLoraRank, false);
-                L.idx.k_norm       = load_bf16_full(p + "attn.indexer.k_norm.weight", kIdxHeadDim, false);
-            }
-
-            if (engram_index(l) >= 0 && ckpt.has(p + "engram.q_weight")) {
-                L.has_engram      = true;
-                L.engram.q_weight = load_bf16_full(p + "engram.q_weight", 4ULL * kHiddenSize, true);
-                L.engram.k_weight = load_bf16_full(p + "engram.k_weight", 4ULL * kHiddenSize, true);
-                std::string wkv_name = p + "engram.wkv.weight";
-                const SafetensorEntry* we = ckpt.find(wkv_name);
-                if (!we) {
-                    wkv_name = p + "engram.wkv";
-                    we = ckpt.find(wkv_name);
-                }
-                if (we && we->shape.size() == 2) {
-                    L.engram.embed_dim = static_cast<int32_t>(we->shape[1]);
-                    const size_t rows_l = static_cast<size_t>(we->shape[0]) / static_cast<size_t>(tp_size_);
-                    L.engram.wkv = load_bf16_row_shard(wkv_name, rows_l, static_cast<size_t>(L.engram.embed_dim),
-                                                       static_cast<size_t>(tp_rank) * rows_l);
+                if (!load_mxfp8(p + "attn.indexer.wq_b", kIdxHeads * kIdxHeadDim, kQLoraRank,
+                                0, kIdxHeads * kIdxHeadDim, 0, kQLoraRank, L.idx.wq_b)) ok.store(false);
+                L.idx.weights_proj = load_bf16_full(p + "attn.indexer.weights_proj.weight",
+                                                    static_cast<size_t>(kIdxHeads) * kHiddenSize, true);
+                if (kv_si >= 0) {
+                    L.idx.wk     = load_bf16_full(p + "attn.indexer.wk.weight",
+                                                  static_cast<size_t>(kIdxHeadDim) * kKvLoraRank, true);
+                    L.idx.k_norm = load_bf16_full(p + "attn.indexer.k_norm.weight", kIdxHeadDim, true);
                 }
             }
 
-            // Shared expert: fuse w1 + w3 into sh_w13 [2 * sh_inter_l, 5120] MXFP8
-            {
-                Mxfp8Weight w1{}, w3{};
-                const bool ok1 = load_mxfp8(p + "ffn.shared_experts.w1", kSharedInterSize, kHiddenSize,
-                                            tp_rank * sh_inter_l, sh_inter_l, 0, kHiddenSize, w1);
-                const bool ok3 = load_mxfp8(p + "ffn.shared_experts.w3", kSharedInterSize, kHiddenSize,
-                                            tp_rank * sh_inter_l, sh_inter_l, 0, kHiddenSize, w3);
-                if (ok1 && ok3) {
-                    L.sh_w13.N = 2 * sh_inter_l;
-                    L.sh_w13.K = kHiddenSize;
-                    const size_t w_half = static_cast<size_t>(sh_inter_l) * kHiddenSize;
-                    const size_t s_half = static_cast<size_t>(sh_inter_l) * (kHiddenSize / 32);
-                    L.sh_w13.w     = static_cast<uint8_t*>(gpu_alloc(2 * w_half, false, rank, "sh_w13"));
-                    L.sh_w13.scale = static_cast<uint8_t*>(gpu_alloc(2 * s_half, false, rank, "sh_s13"));
-                    if (L.sh_w13.w && L.sh_w13.scale) {
-                        (void)hipMemcpyAsync(L.sh_w13.w,          w1.w,     w_half, hipMemcpyDeviceToDevice, st);
-                        (void)hipMemcpyAsync(L.sh_w13.w + w_half, w3.w,     w_half, hipMemcpyDeviceToDevice, st);
-                        (void)hipMemcpyAsync(L.sh_w13.scale,          w1.scale, s_half, hipMemcpyDeviceToDevice, st);
-                        (void)hipMemcpyAsync(L.sh_w13.scale + s_half, w3.scale, s_half, hipMemcpyDeviceToDevice, st);
-                        (void)hipStreamSynchronize(st);
+            // Engram GPU weights on L1 & L14 (only when engram_loaded_)
+            if (engram_loaded_ && engram_index(l) >= 0 && ckpt.has(p + "engram.q_weight")) {
+                L.has_engram         = true;
+                L.engram.q_weight    = load_bf16_full(p + "engram.q_weight", 4ULL * kHiddenSize, true);
+                L.engram.k_weight    = load_bf16_full(p + "engram.k_weight", 4ULL * kHiddenSize, true);
+                L.engram.wkv_num_grps = 8 / tp_size_;
+                for (int g = 0; g < L.engram.wkv_num_grps; ++g) {
+                    const int sub_r = g * tp_size_ + tp_rank;
+                    if (!load_engram_wkv_grp(p + "engram.wkv", sub_r, L.engram.wkv_grps[static_cast<size_t>(g)])) {
+                        ok.store(false);
                     }
-                } else {
-                    ok.store(false);
                 }
-                hip_free_ptr(w1.w); hip_free_ptr(w1.scale);
-                hip_free_ptr(w3.w); hip_free_ptr(w3.scale);
-                ok.store(ok.load() && load_mxfp8(p + "ffn.shared_experts.w2", kHiddenSize, kSharedInterSize,
-                                                 0, kHiddenSize, tp_rank * sh_inter_l, sh_inter_l, L.sh_w2));
             }
 
-            // Routed MoE: router + 384 MXFP4 experts (w13=[E, 2*moe_inter_l, 5120/2], w2=[E, 5120, moe_inter_l/2])
+            if (!load_shared_expert(p + "ffn.shared_experts.", L.sh_w13, L.sh_w2)) ok.store(false);
+
             L.router_w    = load_bf16_full(p + "ffn.gate.weight", static_cast<size_t>(kNumExperts) * kHiddenSize, true);
             L.router_bias = load_f32_full(p + "ffn.gate.bias", kNumExperts, false);
+            if (!load_mxfp4_experts(p + "ffn.experts.", kNumExperts,
+                                    L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale)) {
+                ok.store(false);
+            }
+        }
 
-            const size_t w13_e_bytes = static_cast<size_t>(2 * moe_inter_l) * (kHiddenSize / 2);
-            const size_t s13_e_bytes = static_cast<size_t>(2 * moe_inter_l) * (kHiddenSize / 32);
-            const size_t w2_e_bytes  = static_cast<size_t>(kHiddenSize) * static_cast<size_t>(moe_inter_l / 2);
-            const size_t s2_e_bytes  = static_cast<size_t>(kHiddenSize) * static_cast<size_t>(moe_inter_l / 32);
-
-            L.w13_fp4   = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(kNumExperts) * w13_e_bytes, true, rank, "w13_fp4"));
-            L.w13_scale = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(kNumExperts) * s13_e_bytes, true, rank, "w13_sc"));
-            L.w2_fp4    = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(kNumExperts) * w2_e_bytes,  true, rank, "w2_fp4"));
-            L.w2_scale  = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(kNumExperts) * s2_e_bytes,  true, rank, "w2_sc"));
-            if (!L.w13_fp4 || !L.w13_scale || !L.w2_fp4 || !L.w2_scale) { ok.store(false); break; }
-
-            std::vector<uint8_t> h_w13(static_cast<size_t>(kNumExperts) * w13_e_bytes, 0);
-            std::vector<uint8_t> h_s13(static_cast<size_t>(kNumExperts) * s13_e_bytes, 127);
-            std::vector<uint8_t> h_w2 (static_cast<size_t>(kNumExperts) * w2_e_bytes,  0);
-            std::vector<uint8_t> h_s2 (static_cast<size_t>(kNumExperts) * s2_e_bytes,  127);
-
-            const size_t half_w13 = w13_e_bytes / 2;
-            const size_t half_s13 = s13_e_bytes / 2;
-            for (int e = 0; e < kNumExperts; ++e) {
-                const std::string ep = p + "ffn.experts." + std::to_string(e) + ".";
-                if (ckpt.has(ep + "w1.weight")) {
-                    (void)ckpt.read_slice(ep + "w1.weight", static_cast<size_t>(tp_rank) * half_w13, half_w13,
-                                          h_w13.data() + static_cast<size_t>(e) * w13_e_bytes);
-                    (void)ckpt.read_slice(ep + "w1.scale",  static_cast<size_t>(tp_rank) * half_s13, half_s13,
-                                          h_s13.data() + static_cast<size_t>(e) * s13_e_bytes);
-                }
-                if (ckpt.has(ep + "w3.weight")) {
-                    (void)ckpt.read_slice(ep + "w3.weight", static_cast<size_t>(tp_rank) * half_w13, half_w13,
-                                          h_w13.data() + static_cast<size_t>(e) * w13_e_bytes + half_w13);
-                    (void)ckpt.read_slice(ep + "w3.scale",  static_cast<size_t>(tp_rank) * half_s13, half_s13,
-                                          h_s13.data() + static_cast<size_t>(e) * s13_e_bytes + half_s13);
-                }
-                if (ckpt.has(ep + "w2.weight")) {
-                    std::vector<uint8_t> rw, rs;
-                    if (ckpt.read_tensor_host(ep + "w2.weight", rw) && ckpt.read_tensor_host(ep + "w2.scale", rs)) {
-                        const size_t row_w_tot = static_cast<size_t>(kMoeInterSize / 2);
-                        const size_t row_w_l   = static_cast<size_t>(moe_inter_l / 2);
-                        const size_t row_s_tot = static_cast<size_t>(kMoeInterSize / 32);
-                        const size_t row_s_l   = static_cast<size_t>(moe_inter_l / 32);
-                        for (int r = 0; r < kHiddenSize; ++r) {
-                            std::memcpy(h_w2.data() + static_cast<size_t>(e) * w2_e_bytes + static_cast<size_t>(r) * row_w_l,
-                                        rw.data()   + static_cast<size_t>(r) * row_w_tot + static_cast<size_t>(tp_rank) * row_w_l,
-                                        row_w_l);
-                            std::memcpy(h_s2.data() + static_cast<size_t>(e) * s2_e_bytes + static_cast<size_t>(r) * row_s_l,
-                                        rs.data()   + static_cast<size_t>(r) * row_s_tot + static_cast<size_t>(tp_rank) * row_s_l,
-                                        row_s_l);
+        // DSpark 3-layer parallel speculator + Rank-256 Markov head (last stage only!)
+        if (has_mtp && is_last && ok.load()) {
+            if (!load_mxfp8("mtp.0.main_proj", kHiddenSize, 3 * kHiddenSize,
+                            0, kHiddenSize, 0, 3 * kHiddenSize, W.mtp_main_proj)) ok.store(false);
+            W.mtp_main_norm = load_bf16_full("mtp.0.main_norm.weight", kHiddenSize, true);
+            W.mtp_out_norm  = load_bf16_full("mtp.2.norm.weight",      kHiddenSize, true);
+            if (has_markov) {
+                W.markov_embed = load_bf16_full("mtp.2.markov_head.embed.weight",
+                                                static_cast<size_t>(kVocabSize) * kMarkovRank, true);
+                W.markov_head  = load_bf16_row_shard("mtp.2.markov_head.head.weight",
+                                                     vocab_local, kMarkovRank,
+                                                     static_cast<size_t>(tp_rank) * static_cast<size_t>(vocab_local));
+            }
+            for (int dl = 0; dl < kNumDraftLayers && ok.load(); ++dl) {
+                auto& D = W.draft_layers[static_cast<size_t>(dl)];
+                const std::string dp = "mtp." + std::to_string(dl) + ".";
+                D.attn_norm = load_bf16_full(dp + "attn_norm.weight",    kHiddenSize, true);
+                D.ffn_norm  = load_bf16_full(dp + "ffn_norm.weight",     kHiddenSize, true);
+                D.q_norm    = load_bf16_full(dp + "attn.q_norm.weight",  kQLoraRank,  true);
+                D.kv_norm   = load_bf16_full(dp + "attn.kv_norm.weight", kKvLoraRank, true);
+                if (const SafetensorEntry* se = ckpt.find(dp + "attn.attn_sink")) {
+                    raw.resize(static_cast<size_t>(se->byte_size));
+                    if (read_bytes(dp + "attn.attn_sink", se, 0, se->byte_size, raw.data())) {
+                        f32_tmp.resize(kNumHeads);
+                        convert_to_f32_cpu(raw.data(), se->dtype, f32_tmp.data(), kNumHeads);
+                        D.attn_sink = static_cast<float*>(gpu_alloc(static_cast<size_t>(heads_local) * 4, false, rank, "d_sink"));
+                        if (D.attn_sink) {
+                            (void)hipMemcpyAsync(D.attn_sink, f32_tmp.data() + tp_rank * heads_local,
+                                                 static_cast<size_t>(heads_local) * 4, hipMemcpyHostToDevice, st);
                         }
                     }
                 }
-            }
-            (void)hipMemcpyAsync(L.w13_fp4,   h_w13.data(), h_w13.size(), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(L.w13_scale, h_s13.data(), h_s13.size(), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(L.w2_fp4,    h_w2.data(),  h_w2.size(),  hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(L.w2_scale,  h_s2.data(),  h_s2.size(),  hipMemcpyHostToDevice, st);
-            (void)hipStreamSynchronize(st);
-        }
-
-        // Optional DSpark MTP-0..2 + Markov Head (last stage only!)
-        if (has_mtp && is_last && ok.load()) {
-            W.mtp_main_proj = load_bf16_full("mtp.0.main_proj.weight", static_cast<size_t>(kHiddenSize) * 3ULL * kHiddenSize, false);
-            W.mtp_main_norm = load_bf16_full("mtp.0.main_norm.weight", kHiddenSize, false);
-            W.mtp_out_norm  = load_bf16_full("mtp.2.norm.weight",      kHiddenSize, false);
-            if (has_markov) {
-                W.markov_embed = load_bf16_row_shard("mtp.2.markov_head.embed.weight", vocab_local, kHiddenSize,
-                                                     static_cast<size_t>(tp_rank) * static_cast<size_t>(vocab_local));
-                W.markov_head  = load_bf16_row_shard("mtp.2.markov_head.head.weight",  vocab_local, kHiddenSize,
-                                                     static_cast<size_t>(tp_rank) * static_cast<size_t>(vocab_local));
-            }
-            for (int dl = 0; dl < kNumDraftLayers; ++dl) {
-                auto& D = W.draft_layers[static_cast<size_t>(dl)];
-                const std::string dp = "mtp." + std::to_string(dl) + ".";
-                D.attn_norm = load_bf16_full(dp + "attn_norm.weight", kHiddenSize, false);
-                D.ffn_norm  = load_bf16_full(dp + "ffn_norm.weight",  kHiddenSize, false);
-                D.q_norm    = load_bf16_full(dp + "attn.q_norm.weight",  kQLoraRank, false);
-                D.kv_norm   = load_bf16_full(dp + "attn.kv_norm.weight", kKvLoraRank, false);
-                (void)load_mxfp8(dp + "attn.wq_a", kQLoraRank, kHiddenSize, 0, kQLoraRank, 0, kHiddenSize, D.wq_a);
-                (void)load_mxfp8(dp + "attn.wkv",  kKvLoraRank, kHiddenSize, 0, kKvLoraRank, 0, kHiddenSize, D.wkv);
-                (void)load_mxfp8(dp + "attn.wq_b", kNumHeads * kHeadDim, kQLoraRank,
-                                 tp_rank * heads_local * kHeadDim, heads_local * kHeadDim, 0, kQLoraRank, D.wq_b);
-                (void)load_mxfp8(dp + "attn.wo_a", kOLoraRank, kNumHeads * kHeadDim,
-                                 tp_rank * o_lora_local, o_lora_local,
-                                 tp_rank * heads_local * kHeadDim, heads_local * kHeadDim, D.wo_a);
-                (void)load_mxfp8(dp + "attn.wo_b", kHiddenSize, kOLoraRank,
-                                 0, kHiddenSize, tp_rank * o_lora_local, o_lora_local, D.wo_b);
-                Mxfp8Weight dw1{}, dw3{};
-                if (load_mxfp8(dp + "ffn.w1", kSharedInterSize, kHiddenSize, tp_rank * sh_inter_l, sh_inter_l, 0, kHiddenSize, dw1) &&
-                    load_mxfp8(dp + "ffn.w3", kSharedInterSize, kHiddenSize, tp_rank * sh_inter_l, sh_inter_l, 0, kHiddenSize, dw3)) {
-                    D.ffn_w13.N = 2 * sh_inter_l;
-                    D.ffn_w13.K = kHiddenSize;
-                    const size_t wh = static_cast<size_t>(sh_inter_l) * kHiddenSize;
-                    const size_t sh = static_cast<size_t>(sh_inter_l) * (kHiddenSize / 32);
-                    D.ffn_w13.w     = static_cast<uint8_t*>(gpu_alloc(2 * wh, false, rank, "d_w13"));
-                    D.ffn_w13.scale = static_cast<uint8_t*>(gpu_alloc(2 * sh, false, rank, "d_s13"));
-                    if (D.ffn_w13.w && D.ffn_w13.scale) {
-                        (void)hipMemcpyAsync(D.ffn_w13.w,      dw1.w,     wh, hipMemcpyDeviceToDevice, st);
-                        (void)hipMemcpyAsync(D.ffn_w13.w + wh, dw3.w,     wh, hipMemcpyDeviceToDevice, st);
-                        (void)hipMemcpyAsync(D.ffn_w13.scale,      dw1.scale, sh, hipMemcpyDeviceToDevice, st);
-                        (void)hipMemcpyAsync(D.ffn_w13.scale + sh, dw3.scale, sh, hipMemcpyDeviceToDevice, st);
+                if (!load_mxfp8(dp + "attn.wq_a", kQLoraRank, kHiddenSize, 0, kQLoraRank, 0, kHiddenSize, D.wq_a)) ok.store(false);
+                if (!load_mxfp8(dp + "attn.wkv",  kKvLoraRank, kHiddenSize, 0, kKvLoraRank, 0, kHiddenSize, D.wkv)) ok.store(false);
+                if (!load_mxfp8(dp + "attn.wq_b", kNumHeads * kHeadDim, kQLoraRank,
+                                tp_rank * heads_local * kHeadDim, heads_local * kHeadDim, 0, kQLoraRank, D.wq_b)) ok.store(false);
+                D.wo_a_groups = groups_local;
+                for (int g = 0; g < groups_local; ++g) {
+                    const int global_g = tp_rank * groups_local + g;
+                    if (!load_mxfp8(dp + "attn.wo_a", kOLoraRank, 4096,
+                                    global_g * kOLoraPerGroup, kOLoraPerGroup, 0, 4096, D.wo_a[static_cast<size_t>(g)])) {
+                        ok.store(false);
                     }
                 }
-                hip_free_ptr(dw1.w); hip_free_ptr(dw1.scale);
-                hip_free_ptr(dw3.w); hip_free_ptr(dw3.scale);
-                (void)load_mxfp8(dp + "ffn.w2", kHiddenSize, kSharedInterSize,
-                                 0, kHiddenSize, tp_rank * sh_inter_l, sh_inter_l, D.ffn_w2);
-                (void)hipStreamSynchronize(st);
+                if (!load_mxfp8(dp + "attn.wo_b", kHiddenSize, kOLoraRank,
+                                0, kHiddenSize, tp_rank * o_lora_local, o_lora_local, D.wo_b)) ok.store(false);
+
+                load_mhc(dp + "hc_attn", D.hc_attn, true);
+                load_mhc(dp + "hc_ffn",  D.hc_ffn,  true);
+
+                if (!load_shared_expert(dp + "ffn.shared_experts.", D.sh_w13, D.sh_w2)) ok.store(false);
+                D.router_w    = load_bf16_full(dp + "ffn.gate.weight", static_cast<size_t>(kDraftExperts) * kHiddenSize, true);
+                D.router_bias = load_f32_full(dp + "ffn.gate.bias", kDraftExperts, false);
+                if (!load_mxfp4_experts(dp + "ffn.experts.", kDraftExperts,
+                                        D.w13_fp4, D.w13_scale, D.w2_fp4, D.w2_scale)) {
+                    ok.store(false);
+                }
             }
         }
 
-        // Self-contained Level-3 HSACO fast-path module discovery (auto-discovers
-        // <bin_dir>/hsaco/<arch>/ or $SYBILA_HSACO_DIR or explicit --opt-dir; never required!)
+        // Optional Level-3 HSACO discovery
         if (ctx.cfg.enable_hsaco) {
             const std::string arch_name = sybila_kernel_active_backend();
             const std::string hdir = sybila::hsaco::resolve_hsaco_dir(arch_name, ctx.cfg.opt_dir);
             if (!hdir.empty()) {
                 W.hsaco.resolved_dir = hdir;
-                const std::filesystem::path p_fp8 = std::filesystem::path(hdir) / "dsv41_mxfp8_bundle.hsaco";
-                const std::filesystem::path p_bf  = std::filesystem::path(hdir) / "dsv41_bf16_bundle.hsaco";
-                if (std::filesystem::exists(p_fp8) &&
-                    hipModuleLoad(&W.hsaco.mod_mxfp8, p_fp8.c_str()) == hipSuccess) {
-                    W.hsaco.active = true;
-                }
-                if (std::filesystem::exists(p_bf) &&
-                    hipModuleLoad(&W.hsaco.mod_bf16, p_bf.c_str()) == hipSuccess) {
-                    W.hsaco.active = true;
-                }
-                if (!W.hsaco.active) {
-                    auto reg = std::make_unique<sybila::hsaco::HsacoRegistry>();
-                    const size_t n_loaded = reg->load_all_in_dir(hdir);
-                    if (n_loaded > 0) {
-                        W.hsaco.registry = std::move(reg);
-                        W.hsaco.active   = true;
-                    }
+                auto reg = std::make_unique<sybila::hsaco::HsacoRegistry>();
+                if (reg->load_all_in_dir(hdir) > 0) {
+                    W.hsaco.registry = std::move(reg);
+                    W.hsaco.active   = true;
                 }
             }
         }
@@ -1107,6 +1673,10 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     weights_loaded_ = true;
     dspark_loaded_  = has_mtp;
     markov_loaded_  = has_markov;
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr,
+        "[sybila][dsv41] Weights loaded in %.2fs: PP=%d x TP=%d dspark=%d markov=%d engram=%d\n",
+        dt, pp_size_, tp_size_, dspark_loaded_ ? 1 : 0, markov_loaded_ ? 1 : 0, engram_loaded_ ? 1 : 0);
     return true;
 }
 
@@ -1124,11 +1694,27 @@ bool Dsv41Arch::alloc_state_pools(GpuContext& ctx,
     total_ranks_ = ctx.total_ranks;
     const bool alloc_draft = dspark_loaded_ || ctx.cfg.load_spec;
 
+    // Pinned host staging buffers for zero-sync HIPGraph-safe Engram H2D (ring-slotted for PP waves!)
+    if (engram_loaded_) {
+        const int ring = (pp_size_ > 1) ? std::max(4, pp_size_ * 2) : 2;
+        const int cap  = (pp_size_ > 1)
+            ? std::max(ctx.arena[0].max_dec_toks, 256)
+            : std::max(ctx.arena[0].max_toks, 1);
+        (void)hipSetDevice(ctx.cfg.device_ids[0]);
+        if (hipHostMalloc(&engram_pin_l1_,   static_cast<size_t>(ring) * static_cast<size_t>(cap) * kEngramLookupDim * 2) == hipSuccess &&
+            hipHostMalloc(&engram_pin_l14_,  static_cast<size_t>(ring) * static_cast<size_t>(cap) * kEngramLookupDim * 2) == hipSuccess &&
+            hipHostMalloc(&engram_pin_mask_, static_cast<size_t>(ring) * 2ULL * static_cast<size_t>(cap)) == hipSuccess) {
+            engram_pin_cap_     = cap;
+            engram_pin_ring_    = ring;
+            engram_pin_idx_l1_  = 0;
+            engram_pin_idx_l14_ = 0;
+        }
+    }
+
     std::atomic<bool> ok{true};
     ctx.parallel_for_ranks([&](int rank) {
-        const int stage     = ctx.stage_of(rank);
-        const bool is_first = ctx.is_first_stage(rank);
-        const bool is_last  = ctx.is_last_stage(rank);
+        const int stage    = ctx.stage_of(rank);
+        const bool is_last = ctx.is_last_stage(rank);
         const StageLayerRange range = layer_range_for_stage(kNumTargetLayers, pp_size_, stage);
 
         (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
@@ -1139,15 +1725,20 @@ bool Dsv41Arch::alloc_state_pools(GpuContext& ctx,
         P.max_blocks         = max_blocks;
         P.max_blocks_per_req = max_blocks_per_req;
         P.prefix_cache_slots = prefix_cache_slots;
-        P.swa_ring_blocks    = 8;
+        P.swa_ring_blocks    = 8; // 256 slots/req >= 128 + K + slack
 
         scratch_[static_cast<size_t>(rank)] =
             plan_scratch(ar.arch_scratch, ctx.tp_size, ar.max_toks, ar.max_dec_toks);
 
-        P.block_table    = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(max_reqs) * static_cast<size_t>(max_blocks_per_req) * 4, true, rank, "bt"));
-        P.committed_slot = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(max_reqs) * 4, true, rank, "cslot"));
-        P.req_seq_lens   = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(max_reqs) * 4, true, rank, "seqlens"));
-        if (!P.block_table || !P.committed_slot || !P.req_seq_lens) { ok.store(false); return; }
+        const size_t bt_bytes = static_cast<size_t>(max_reqs) * static_cast<size_t>(max_blocks_per_req) * 4;
+        P.block_table       = static_cast<int32_t*>(gpu_alloc(bt_bytes, true, rank, "bt"));
+        P.batch_block_table = static_cast<int32_t*>(gpu_alloc(bt_bytes, true, rank, "batch_bt"));
+        P.committed_slot    = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(max_reqs) * 4, true, rank, "cslot"));
+        P.req_seq_lens      = static_cast<int32_t*>(gpu_alloc(static_cast<size_t>(max_reqs) * 4, true, rank, "seqlens"));
+        if (!P.block_table || !P.batch_block_table || !P.committed_slot || !P.req_seq_lens) {
+            ok.store(false);
+            return;
+        }
 
         const size_t swa_layer_bytes = static_cast<size_t>(max_reqs) * static_cast<size_t>(P.swa_ring_blocks) *
                                        static_cast<size_t>(kSwaBlockSize) * kKvFp8TokBytes;
@@ -1163,23 +1754,22 @@ bool Dsv41Arch::alloc_state_pools(GpuContext& ctx,
             }
         }
 
+        // ONLY 4 KV-source & 4 Index-K caches (L2, L8, L14 r=2 @ bs=32; L20 r=1 @ bs=64)!
+        // L24..36 read L20's idx_kv_val[3] / idx_kv_sc[3]!
         for (int s = 0; s < kNumKvSources; ++s) {
             if (!range.contains(kKvSourceLayers[s])) continue;
             const int bs = (s < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize;
-            const size_t bytes = static_cast<size_t>(max_blocks) * static_cast<size_t>(bs) * kKvFp8TokBytes;
-            P.comp_kv[static_cast<size_t>(s)] = static_cast<uint8_t*>(gpu_alloc(bytes, true, rank, "comp_kv"));
-            if (!P.comp_kv[static_cast<size_t>(s)]) { ok.store(false); return; }
-        }
-
-        for (int s = 0; s < kNumIdxSources; ++s) {
-            if (!range.contains(kIdxSourceLayers[s])) continue;
-            const int bs = (s < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize;
+            P.comp_kv[static_cast<size_t>(s)] = static_cast<uint8_t*>(gpu_alloc(
+                static_cast<size_t>(max_blocks) * static_cast<size_t>(bs) * kKvFp8TokBytes, true, rank, "comp_kv"));
             P.idx_kv_val[static_cast<size_t>(s)] = static_cast<uint8_t*>(gpu_alloc(
                 static_cast<size_t>(max_blocks) * static_cast<size_t>(bs) * kIdxHeadDim, true, rank, "idx_val"));
             P.idx_kv_sc[static_cast<size_t>(s)]  = static_cast<float*>(gpu_alloc(
                 static_cast<size_t>(max_blocks) * static_cast<size_t>(bs) * sizeof(float), true, rank, "idx_sc"));
-            if (!P.idx_kv_val[static_cast<size_t>(s)] || !P.idx_kv_sc[static_cast<size_t>(s)]) {
-                ok.store(false); return;
+            if (!P.comp_kv[static_cast<size_t>(s)] ||
+                !P.idx_kv_val[static_cast<size_t>(s)] ||
+                !P.idx_kv_sc[static_cast<size_t>(s)]) {
+                ok.store(false);
+                return;
             }
         }
 
@@ -1191,7 +1781,8 @@ bool Dsv41Arch::alloc_state_pools(GpuContext& ctx,
             P.r2_tail_kv[static_cast<size_t>(s)]    = static_cast<float*>(gpu_alloc(r2_tail_bytes, true, rank, "r2_tail_kv"));
             P.r2_tail_score[static_cast<size_t>(s)] = static_cast<float*>(gpu_alloc(r2_tail_bytes, true, rank, "r2_tail_sc"));
             if (!P.r2_tail_kv[static_cast<size_t>(s)] || !P.r2_tail_score[static_cast<size_t>(s)]) {
-                ok.store(false); return;
+                ok.store(false);
+                return;
             }
         }
 
@@ -1203,21 +1794,21 @@ bool Dsv41Arch::alloc_state_pools(GpuContext& ctx,
             if (!P.pc_r2_tail_kv || !P.pc_r2_tail_score) { ok.store(false); return; }
         }
 
-        if (range.contains(kEngramLayerIds[0]) || range.contains(kEngramLayerIds[1])) {
+        const bool stage_has_engram = engram_loaded_ &&
+            (range.contains(kEngramLayerIds[0]) || range.contains(kEngramLayerIds[1]));
+        if (stage_has_engram) {
             P.engram_send_buf   = gpu_alloc_fg(static_cast<size_t>(ar.max_toks) * kEngramSendStride * 2, true, rank, "eng_send");
             P.engram_gather_buf = gpu_alloc_fg(8ULL * static_cast<size_t>(ar.max_toks) * kEngramSendStride * 2, true, rank, "eng_gath");
             if (!P.engram_send_buf || !P.engram_gather_buf) { ok.store(false); return; }
         }
 
-        if (pp_size_ > 1 && !is_first) {
+        // mHC zero/eye helpers (used for post-Engram collapse & PP stage entry!)
+        if (stage_has_engram || (pp_size_ > 1 && stage > 0)) {
             const size_t mt = static_cast<size_t>(std::max(ar.max_toks, 1));
-            P.pp_pre_mix_in = static_cast<float*>(gpu_alloc_fg(mt * 4ULL * sizeof(float), true, rank, "pp_pre_mix"));
-            P.mhc_zero_x    = gpu_alloc(mt * kHiddenSize * 2ULL, true, rank, "mhc_zero_x");
-            P.mhc_zero4     = static_cast<float*>(gpu_alloc(mt * 4ULL * sizeof(float), true, rank, "mhc_zero4"));
-            P.mhc_eye16     = static_cast<float*>(gpu_alloc(mt * 16ULL * sizeof(float), false, rank, "mhc_eye16"));
-            if (!P.pp_pre_mix_in || !P.mhc_zero_x || !P.mhc_zero4 || !P.mhc_eye16) {
-                ok.store(false); return;
-            }
+            P.mhc_zero_x = gpu_alloc(mt * kHiddenSize * 2ULL, true, rank, "mhc_zero_x");
+            P.mhc_zero4  = static_cast<float*>(gpu_alloc(mt * 4ULL * sizeof(float), true, rank, "mhc_zero4"));
+            P.mhc_eye16  = static_cast<float*>(gpu_alloc(mt * 16ULL * sizeof(float), false, rank, "mhc_eye16"));
+            if (!P.mhc_zero_x || !P.mhc_zero4 || !P.mhc_eye16) { ok.store(false); return; }
             std::vector<float> h_eye(mt * 16ULL, 0.0f);
             for (size_t t = 0; t < mt; ++t) {
                 h_eye[t * 16ULL + 0]  = 1.0f;
@@ -1239,6 +1830,15 @@ bool Dsv41Arch::alloc_state_pools(GpuContext& ctx,
 }
 
 void Dsv41Arch::free_resources(GpuContext& ctx) {
+    if (engram_pin_l1_)   { (void)hipHostFree(engram_pin_l1_);   engram_pin_l1_   = nullptr; }
+    if (engram_pin_l14_)  { (void)hipHostFree(engram_pin_l14_);  engram_pin_l14_  = nullptr; }
+    if (engram_pin_mask_) { (void)hipHostFree(engram_pin_mask_); engram_pin_mask_ = nullptr; }
+    engram_pin_cap_     = 0;
+    engram_pin_ring_    = 1;
+    engram_pin_idx_l1_  = 0;
+    engram_pin_idx_l14_ = 0;
+    engram_host_.close_all();
+
     ctx.parallel_for_ranks([&](int rank) {
         (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
         auto& W = weights_[static_cast<size_t>(rank)];
@@ -1251,7 +1851,7 @@ void Dsv41Arch::free_resources(GpuContext& ctx) {
         hip_free_ptr(W.lm_head_w);
         hip_free_ptr(W.cos_sin_swa);
         hip_free_ptr(W.cos_sin_comp);
-        hip_free_ptr(W.mtp_main_proj);
+        free_fp8(W.mtp_main_proj);
         hip_free_ptr(W.mtp_main_norm);
         hip_free_ptr(W.mtp_out_norm);
         hip_free_ptr(W.markov_embed);
@@ -1261,13 +1861,16 @@ void Dsv41Arch::free_resources(GpuContext& ctx) {
             hip_free_ptr(L.attn_norm); hip_free_ptr(L.ffn_norm);
             hip_free_ptr(L.q_norm);    hip_free_ptr(L.kv_norm);
             hip_free_ptr(L.attn_sink);
-            free_fp8(L.wq_a); free_fp8(L.wkv); free_fp8(L.wq_b); free_fp8(L.wo_a); free_fp8(L.wo_b);
+            free_fp8(L.wq_a); free_fp8(L.wkv); free_fp8(L.wq_b);
+            for (auto& wg : L.wo_a) free_fp8(wg);
+            free_fp8(L.wo_b);
             hip_free_ptr(L.hc_attn.fn); hip_free_ptr(L.hc_attn.base); hip_free_ptr(L.hc_attn.scale);
             hip_free_ptr(L.hc_ffn.fn);  hip_free_ptr(L.hc_ffn.base);  hip_free_ptr(L.hc_ffn.scale);
-            hip_free_ptr(L.comp.wkv); hip_free_ptr(L.comp.wgate); hip_free_ptr(L.comp.norm);
-            hip_free_ptr(L.idx.wq_b); hip_free_ptr(L.idx.weights_proj);
-            hip_free_ptr(L.idx.wk);   hip_free_ptr(L.idx.k_norm);
-            hip_free_ptr(L.engram.wkv); hip_free_ptr(L.engram.q_weight); hip_free_ptr(L.engram.k_weight);
+            hip_free_ptr(L.comp.wkv_wgate); hip_free_ptr(L.comp.norm);
+            free_fp8(L.idx.wq_b); hip_free_ptr(L.idx.weights_proj);
+            hip_free_ptr(L.idx.wk); hip_free_ptr(L.idx.k_norm);
+            for (auto& eg : L.engram.wkv_grps) free_fp8(eg);
+            hip_free_ptr(L.engram.q_weight); hip_free_ptr(L.engram.k_weight);
             free_fp8(L.sh_w13); free_fp8(L.sh_w2);
             hip_free_ptr(L.router_w); hip_free_ptr(L.router_bias);
             hip_free_ptr(L.w13_fp4);  hip_free_ptr(L.w13_scale);
@@ -1277,8 +1880,15 @@ void Dsv41Arch::free_resources(GpuContext& ctx) {
             hip_free_ptr(D.attn_norm); hip_free_ptr(D.ffn_norm);
             hip_free_ptr(D.q_norm);    hip_free_ptr(D.kv_norm);
             hip_free_ptr(D.attn_sink);
-            free_fp8(D.wq_a); free_fp8(D.wkv); free_fp8(D.wq_b); free_fp8(D.wo_a); free_fp8(D.wo_b);
-            free_fp8(D.ffn_w13); free_fp8(D.ffn_w2);
+            free_fp8(D.wq_a); free_fp8(D.wkv); free_fp8(D.wq_b);
+            for (auto& wg : D.wo_a) free_fp8(wg);
+            free_fp8(D.wo_b);
+            hip_free_ptr(D.hc_attn.fn); hip_free_ptr(D.hc_attn.base); hip_free_ptr(D.hc_attn.scale);
+            hip_free_ptr(D.hc_ffn.fn);  hip_free_ptr(D.hc_ffn.base);  hip_free_ptr(D.hc_ffn.scale);
+            free_fp8(D.sh_w13); free_fp8(D.sh_w2);
+            hip_free_ptr(D.router_w); hip_free_ptr(D.router_bias);
+            hip_free_ptr(D.w13_fp4);  hip_free_ptr(D.w13_scale);
+            hip_free_ptr(D.w2_fp4);   hip_free_ptr(D.w2_scale);
         }
         if (W.hsaco.registry)  { W.hsaco.registry->unload_all(); W.hsaco.registry.reset(); }
         if (W.hsaco.mod_mxfp8) { (void)hipModuleUnload(W.hsaco.mod_mxfp8); W.hsaco.mod_mxfp8 = nullptr; }
@@ -1286,6 +1896,7 @@ void Dsv41Arch::free_resources(GpuContext& ctx) {
         W = RankWeights{};
 
         hip_free_ptr(P.block_table);
+        hip_free_ptr(P.batch_block_table);
         hip_free_ptr(P.committed_slot);
         hip_free_ptr(P.req_seq_lens);
         for (auto*& p : P.swa_kv)        hip_free_ptr(p);
@@ -1298,7 +1909,6 @@ void Dsv41Arch::free_resources(GpuContext& ctx) {
         hip_free_ptr(P.pc_r2_tail_score);
         hip_free_ptr(P.engram_send_buf);
         hip_free_ptr(P.engram_gather_buf);
-        hip_free_ptr(P.pp_pre_mix_in);
         hip_free_ptr(P.mhc_zero_x);
         hip_free_ptr(P.mhc_zero4);
         hip_free_ptr(P.mhc_eye16);
@@ -1308,6 +1918,7 @@ void Dsv41Arch::free_resources(GpuContext& ctx) {
     weights_loaded_ = false;
     dspark_loaded_  = false;
     markov_loaded_  = false;
+    engram_loaded_  = false;
     pp_size_        = 1;
     total_ranks_    = 1;
 }
@@ -1315,10 +1926,109 @@ void Dsv41Arch::free_resources(GpuContext& ctx) {
 int32_t* Dsv41Arch::block_table_dev(int rank) const { return pools_[static_cast<size_t>(rank)].block_table; }
 int32_t* Dsv41Arch::committed_slot_dev(int rank) const { return pools_[static_cast<size_t>(rank)].committed_slot; }
 int32_t* Dsv41Arch::req_seq_lens_dev(int rank) const { return pools_[static_cast<size_t>(rank)].req_seq_lens; }
-void* Dsv41Arch::final_hidden_for_spec_dev(int rank) const { return scratch_[static_cast<size_t>(rank)].final_h_spec; }
+void* Dsv41Arch::final_hidden_for_spec_dev(int rank) const { return scratch_[static_cast<size_t>(rank)].aux_staging; }
 
 // ============================================================================
-// MXFP8 Linear Helper (Small-M Direct MXFP8 Decode, Large-M Dequant + rocBLAS)
+// HIPGraph-Safe Host Pre-Step Engram Staging (Zero Stream Sync inside Graph!)
+// ============================================================================
+
+void Dsv41Arch::prepare_host_step(GpuContext& ctx,
+                                  const int32_t* input_ids,
+                                  const int64_t* positions,
+                                  const int32_t* tok_req_slots,
+                                  int num_tokens,
+                                  bool use_dec_streams,
+                                  int target_stage) {
+    if (!engram_loaded_ || num_tokens <= 0 || !input_ids) return;
+
+    bool need_l1  = true;
+    bool need_l14 = true;
+    if (target_stage >= 0) {
+        const StageLayerRange range = layer_range_for_stage(kNumTargetLayers, pp_size_, target_stage);
+        need_l1  = range.contains(kEngramLayerIds[0]);
+        need_l14 = range.contains(kEngramLayerIds[1]);
+        if (!need_l1 && !need_l14) return;
+    }
+
+    const bool use_pinned = (engram_pin_l1_ != nullptr && engram_pin_l14_ != nullptr &&
+                             engram_pin_mask_ != nullptr && num_tokens <= engram_pin_cap_ &&
+                             engram_pin_ring_ >= 1);
+    std::vector<uint16_t> fb_l1, fb_l14;
+    std::vector<uint8_t>  fb_mask_l1, fb_mask_l14;
+    uint16_t* buf_l1   = nullptr;
+    uint16_t* buf_l14  = nullptr;
+    uint8_t*  msk_l1   = nullptr;
+    uint8_t*  msk_l14  = nullptr;
+
+    if (use_pinned) {
+        const size_t emb_stride = static_cast<size_t>(engram_pin_cap_) * kEngramLookupDim;
+        const size_t msk_stride = static_cast<size_t>(engram_pin_cap_);
+        const size_t ring_sz    = static_cast<size_t>(engram_pin_ring_);
+        if (need_l1) {
+            const int slot = engram_pin_idx_l1_ % engram_pin_ring_;
+            engram_pin_idx_l1_ = (slot + 1) % engram_pin_ring_;
+            buf_l1 = engram_pin_l1_ + static_cast<size_t>(slot) * emb_stride;
+            msk_l1 = engram_pin_mask_ + static_cast<size_t>(slot) * msk_stride;
+        }
+        if (need_l14) {
+            const int slot = engram_pin_idx_l14_ % engram_pin_ring_;
+            engram_pin_idx_l14_ = (slot + 1) % engram_pin_ring_;
+            buf_l14 = engram_pin_l14_ + static_cast<size_t>(slot) * emb_stride;
+            msk_l14 = engram_pin_mask_ + (ring_sz + static_cast<size_t>(slot)) * msk_stride;
+        }
+    } else {
+        if (need_l1) {
+            fb_l1.resize(static_cast<size_t>(num_tokens) * kEngramLookupDim);
+            fb_mask_l1.resize(static_cast<size_t>(num_tokens));
+            buf_l1 = fb_l1.data();
+            msk_l1 = fb_mask_l1.data();
+        }
+        if (need_l14) {
+            fb_l14.resize(static_cast<size_t>(num_tokens) * kEngramLookupDim);
+            fb_mask_l14.resize(static_cast<size_t>(num_tokens));
+            buf_l14 = fb_l14.data();
+            msk_l14 = fb_mask_l14.data();
+        }
+    }
+
+    if (need_l1) {
+        engram_host_.gather_layer_host(0, input_ids, positions, tok_req_slots, num_tokens, buf_l1, msk_l1);
+    }
+    if (need_l14) {
+        engram_host_.gather_layer_host(1, input_ids, positions, tok_req_slots, num_tokens, buf_l14, msk_l14);
+    }
+
+    const size_t emb_bytes = static_cast<size_t>(num_tokens) * kEngramLookupDim * sizeof(uint16_t);
+    const size_t msk_bytes = static_cast<size_t>(num_tokens);
+    auto upload_rank = [&](int rank) {
+        const StageLayerRange range = layer_range_for_stage(kNumTargetLayers, pp_size_, ctx.stage_of(rank));
+        const bool owns_l1  = need_l1  && range.contains(kEngramLayerIds[0]);
+        const bool owns_l14 = need_l14 && range.contains(kEngramLayerIds[1]);
+        if (!owns_l1 && !owns_l14) return;
+        const auto& sc = scratch_[static_cast<size_t>(rank)];
+        const hipStream_t st =
+            (use_dec_streams && ctx.track_a_streams_ready && ctx.main_dec_streams[rank])
+                ? ctx.main_dec_streams[rank]
+                : ctx.main_streams[rank];
+        if (owns_l1) {
+            (void)hipMemcpyAsync(sc.engram_host_d_l1, buf_l1, emb_bytes, hipMemcpyHostToDevice, st);
+        }
+        if (owns_l14) {
+            (void)hipMemcpyAsync(sc.engram_host_d_l14, buf_l14, emb_bytes, hipMemcpyHostToDevice, st);
+        }
+        const uint8_t* msk_src = owns_l1 ? msk_l1 : msk_l14;
+        (void)hipMemcpyAsync(sc.engram_mask, msk_src, msk_bytes, hipMemcpyHostToDevice, st);
+        if (!use_pinned) (void)hipStreamSynchronize(st);
+    };
+    if (target_stage >= 0) {
+        ctx.parallel_for_stage(target_stage, upload_rank);
+    } else {
+        ctx.parallel_for_ranks(upload_rank);
+    }
+}
+
+// ============================================================================
+// MXFP8 Linear & Grouped wo_a Helpers
 // ============================================================================
 
 void Dsv41Arch::run_mxfp8_linear(
@@ -1337,6 +2047,39 @@ void Dsv41Arch::run_mxfp8_linear(
         auto& sc = scratch_[static_cast<size_t>(rank)];
         sybila_dequant_mxfp8_to_bf16(w.w, w.scale, sc.dequant_w_buf, w.N, w.K, w.block2d ? 1 : 0, stream);
         ctx.rocblas[rank].gemm_bf16_nt(x_bf16, sc.dequant_w_buf, out_bf16, M, w.N, w.K, /*out_f32=*/false);
+    }
+}
+
+void Dsv41Arch::run_grouped_wo_a(
+    GpuContext& ctx, int rank,
+    const void* attn_out_bf16,
+    const std::array<Mxfp8Weight, kOGroups>& wo_a_grps,
+    int groups_local, void* o_lora_out_bf16,
+    int T, hipStream_t stream
+) const {
+    if (groups_local <= 1) {
+        run_mxfp8_linear(ctx, rank, attn_out_bf16, wo_a_grps[0], o_lora_out_bf16, T, stream);
+        return;
+    }
+    if (T == 1) {
+        for (int g = 0; g < groups_local; ++g) {
+            const uint8_t* src = static_cast<const uint8_t*>(attn_out_bf16) + static_cast<size_t>(g) * 4096ULL * 2;
+            uint8_t*       dst = static_cast<uint8_t*>(o_lora_out_bf16) + static_cast<size_t>(g) * kOLoraPerGroup * 2;
+            run_mxfp8_linear(ctx, rank, src, wo_a_grps[static_cast<size_t>(g)], dst, 1, stream);
+        }
+        return;
+    }
+    const auto& sc = scratch_[static_cast<size_t>(rank)];
+    const size_t in_pitch  = static_cast<size_t>(groups_local) * 4096ULL * 2;
+    const size_t out_pitch = static_cast<size_t>(groups_local) * kOLoraPerGroup * 2;
+    for (int g = 0; g < groups_local; ++g) {
+        const uint8_t* src = static_cast<const uint8_t*>(attn_out_bf16) + static_cast<size_t>(g) * 4096ULL * 2;
+        uint8_t*       dst = static_cast<uint8_t*>(o_lora_out_bf16) + static_cast<size_t>(g) * kOLoraPerGroup * 2;
+        (void)hipMemcpy2DAsync(sc.wo_a_grp_in, 4096ULL * 2, src, in_pitch, 4096ULL * 2,
+                               static_cast<size_t>(T), hipMemcpyDeviceToDevice, stream);
+        run_mxfp8_linear(ctx, rank, sc.wo_a_grp_in, wo_a_grps[static_cast<size_t>(g)], sc.wo_a_grp_out, T, stream);
+        (void)hipMemcpy2DAsync(dst, out_pitch, sc.wo_a_grp_out, kOLoraPerGroup * 2, kOLoraPerGroup * 2,
+                               static_cast<size_t>(T), hipMemcpyDeviceToDevice, stream);
     }
 }
 
@@ -1374,6 +2117,8 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
     const int vocab_local  = kVocabSize / tp;
     const int vocab_start  = tp_rank * vocab_local;
     const int vocab_end    = vocab_start + vocab_local;
+    const int ring_slots   = P.swa_ring_blocks * kSwaBlockSize; // 256
+    const int64_t swa_blk_stride = static_cast<int64_t>(kSwaBlockSize) * kKvFp8TokBytes;
 
     const bool do_prof = (ctx.cfg.profile_stages && args.prof != nullptr &&
                           rank == ctx.last_stage_root() && !args.graph_capture_mode);
@@ -1384,7 +2129,56 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
     void* res_cur = sc.residual_4h_a;
     void* res_nxt = sc.residual_4h_b;
 
-    // 1. Stage Entry: Stage 0 embeds + 4-stream mHC broadcast; stages 1..PP-1 collapse pp_in w/ prev ffn_pre!
+    // Precompute SWA metadata ONCE for all layers owned by this stage!
+    const bool use_linear_swa = (args.prefill_mode != 0 && T > kSwaWindow);
+    const int64_t chunk_start_pos = use_linear_swa
+        ? std::max<int64_t>(0, static_cast<int64_t>(args.max_ctx_len) - static_cast<int64_t>(T)) : 0LL;
+    const int32_t lin_pre_len = use_linear_swa
+        ? static_cast<int32_t>(std::min<int64_t>(chunk_start_pos, static_cast<int64_t>(kSwaWindow - 1))) : -1;
+    sybila_mla_swa_ring_meta(
+        ar.step_positions, ar.step_tok_req_slot,
+        sc.swa_slots, sc.swa_ragged, sc.swa_indptr, sc.topk_lens,
+        T, ring_slots, kSwaWindow, lin_pre_len, /*noncausal_qlen=*/0, /*block_cap=*/0, stream);
+
+    // Helper: run Engram in-place on res_cur for layer l (L1 or L14; 100% HIPGraph-safe!)
+    auto run_engram_layer = [&](int layer_id) {
+        const auto& EL = W.layers[static_cast<size_t>(layer_id)];
+        if (!engram_loaded_ || !EL.has_engram || !EL.engram.q_weight || !P.engram_send_buf || !P.engram_gather_buf) {
+            return;
+        }
+        const void* eng_emb = (layer_id == kEngramLayerIds[0]) ? sc.engram_host_d_l1 : sc.engram_host_d_l14;
+        for (int g = 0; g < EL.engram.wkv_num_grps; ++g) {
+            const int sub_r = g * tp + tp_rank;
+            run_mxfp8_linear(ctx, rank, eng_emb, EL.engram.wkv_grps[static_cast<size_t>(g)], sc.engram_kv_loc, T, stream);
+            sybila_engram_gate_local(res_cur, sc.engram_kv_loc, EL.engram.q_weight, EL.engram.k_weight,
+                                     P.engram_send_buf, T, sub_r, stream);
+            uint8_t* g_dst = static_cast<uint8_t*>(P.engram_gather_buf) +
+                             static_cast<size_t>(g) * static_cast<size_t>(tp) * static_cast<size_t>(T) *
+                             static_cast<size_t>(kEngramSendStride) * 2ULL;
+            if (tp > 1) {
+                sybila_xgmi_allgather(xp, P.engram_send_buf, g_dst, T, kEngramSendStride, /*gather_dim=*/0, sq, stream);
+            } else {
+                (void)hipMemcpyAsync(g_dst, P.engram_send_buf,
+                                     static_cast<size_t>(T) * kEngramSendStride * 2ULL,
+                                     hipMemcpyDeviceToDevice, stream);
+            }
+        }
+        sybila_engram_gate_finish(res_cur, P.engram_gather_buf, sc.engram_mask, T, kRmsEps, stream);
+        timer.mark(StageTag::Engram);
+    };
+
+    // Helper: run mHC Sinkhorn prenorm (20 iterations, exact DSV4.1 eps/post_mult!)
+    auto run_mhc_prenorm = [&](const MhcWeights& hc) {
+        if (hc.fn != nullptr && hc.base != nullptr && hc.scale != nullptr) {
+            sybila_mhc_prenorm_sinkhorn(
+                res_cur, hc.fn, hc.scale, hc.base,
+                sc.mhc_partial, sc.mhc_done_cnt,
+                sc.mhc_pre_mix, sc.mhc_post_mix, sc.mhc_comb_mix,
+                T, kMhcTotalDim, /*g_sp=*/16, kRmsEps, kHcEps, kHcEps, 2.0f, kSinkhornIters, stream);
+        }
+    };
+
+    // 1. Stage Entry
     if (is_first) {
         sybila_vocab_parallel_embed_bf16(
             ar.step_input_ids, W.embed_w, sc.x_sub_out,
@@ -1392,21 +2186,56 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         sybila_xgmi_allreduce(xp, sc.x_sub_out, /*in_is_f32=*/0, nullptr, 0,
                               sc.x_norm, T, kHiddenSize, sq, stream);
 
-        const void* entry_norm = (range.count() > 0) ? W.layers[0].attn_norm
-                                                     : (is_last ? W.final_norm_w : nullptr);
-        sybila_mhc_broadcast_and_rmsnorm(
-            sc.x_norm, entry_norm, res_cur, entry_norm ? sc.x_norm : nullptr,
-            sc.mhc_pre_mix, T, kHiddenSize, kRmsEps, stream);
-    } else {
         const void* entry_norm = (range.count() > 0)
             ? W.layers[static_cast<size_t>(range.start)].attn_norm
             : (is_last ? W.final_norm_w : nullptr);
-        sybila_xgmi_ar_mhc_combine_norm(
-            nullptr, P.mhc_zero_x, /*in_is_f32=*/0, nullptr,
-            pp_in, P.mhc_zero4, P.mhc_eye16,
-            entry_norm ? P.pp_pre_mix_in : nullptr, entry_norm,
-            res_cur, entry_norm ? sc.x_norm : nullptr, nullptr, 0,
-            T, kHiddenSize, kRmsEps, nullptr, stream);
+        sybila_mhc_broadcast_and_rmsnorm(
+            sc.x_norm, entry_norm, res_cur, entry_norm ? sc.x_norm : nullptr,
+            sc.mhc_pre_mix, T, kHiddenSize, kRmsEps, stream);
+        if (range.count() > 0) {
+            run_mhc_prenorm(W.layers[static_cast<size_t>(range.start)].hc_attn);
+        }
+    } else {
+        // Unpack WAR-safe PP handoff from pp_in:
+        //   [0 .. T*40960): residual_4h
+        //   +T*40960: ffn_pre [T, 4] FP32
+        //   +T*40976: topk_ragged [T * 512] int32
+        //   +T*43024: topk_indptr [T + 1] int32
+        const auto* pp_bytes = static_cast<const uint8_t*>(pp_in);
+        const float* pp_pre_mix = reinterpret_cast<const float*>(pp_bytes + static_cast<size_t>(T) * kMhcTotalDim * 2ULL);
+        (void)hipMemcpyAsync(sc.topk_ragged, pp_bytes + static_cast<size_t>(T) * 40976ULL,
+                             static_cast<size_t>(T) * kSparseTopK * sizeof(int32_t), hipMemcpyDeviceToDevice, stream);
+        (void)hipMemcpyAsync(sc.topk_indptr, pp_bytes + static_cast<size_t>(T) * 43024ULL,
+                             static_cast<size_t>(T + 1) * sizeof(int32_t), hipMemcpyDeviceToDevice, stream);
+
+        const void* entry_norm = (range.count() > 0)
+            ? W.layers[static_cast<size_t>(range.start)].attn_norm
+            : (is_last ? W.final_norm_w : nullptr);
+
+        const bool entry_is_engram = (range.count() > 0) && engram_loaded_ &&
+                                     (engram_index(range.start) >= 0);
+        if (entry_is_engram) {
+            (void)hipMemcpyAsync(res_cur, pp_in, static_cast<size_t>(T) * kMhcTotalDim * 2ULL,
+                                 hipMemcpyDeviceToDevice, stream);
+            run_engram_layer(range.start);
+            sybila_xgmi_ar_mhc_combine_norm(
+                nullptr, P.mhc_zero_x, 0, nullptr,
+                res_cur, P.mhc_zero4, P.mhc_eye16,
+                entry_norm ? pp_pre_mix : nullptr, entry_norm,
+                res_nxt, entry_norm ? sc.x_norm : nullptr, nullptr, 0,
+                T, kHiddenSize, kRmsEps, nullptr, stream);
+            std::swap(res_cur, res_nxt);
+        } else {
+            sybila_xgmi_ar_mhc_combine_norm(
+                nullptr, P.mhc_zero_x, 0, nullptr,
+                pp_in, P.mhc_zero4, P.mhc_eye16,
+                entry_norm ? pp_pre_mix : nullptr, entry_norm,
+                res_cur, entry_norm ? sc.x_norm : nullptr, nullptr, 0,
+                T, kHiddenSize, kRmsEps, nullptr, stream);
+        }
+        if (range.count() > 0) {
+            run_mhc_prenorm(W.layers[static_cast<size_t>(range.start)].hc_attn);
+        }
     }
     timer.mark(StageTag::Embed);
 
@@ -1414,49 +2243,9 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
     for (int l = range.start; l < range.end; ++l) {
         const auto& L = W.layers[static_cast<size_t>(l)];
         const bool is_stage_tail = (l + 1 == range.end);
+        const float* layer_rope  = uses_comp_rope(l) ? W.cos_sin_comp : W.cos_sin_swa;
 
-        // 2a. Optional Engram Gated Memory at L1 & L14 (skipped cleanly if not loaded or graph-capture host-off)
-        const int ei = engram_index(l);
-        if (ei >= 0 && L.has_engram && L.engram.wkv != nullptr && engram_loaded_ && !args.graph_capture_mode) {
-            std::vector<int32_t> h_ids(static_cast<size_t>(T));
-            std::vector<int32_t> h_req(static_cast<size_t>(T));
-            (void)hipMemcpyAsync(h_ids.data(), ar.step_input_ids, static_cast<size_t>(T) * 4, hipMemcpyDeviceToHost, stream);
-            (void)hipMemcpyAsync(h_req.data(), ar.step_tok_req_slot, static_cast<size_t>(T) * 4, hipMemcpyDeviceToHost, stream);
-            (void)hipStreamSynchronize(stream);
-
-            std::vector<uint16_t> h_eng(static_cast<size_t>(T) * static_cast<size_t>(std::max(1, L.engram.embed_dim)));
-            std::vector<uint8_t>  h_msk(static_cast<size_t>(T), 1u);
-            engram_host_.gather_layer_host(ei, h_ids.data(), h_req.data(), T, h_eng.data(), h_msk.data());
-            (void)hipMemcpyAsync(sc.engram_host_d, h_eng.data(), h_eng.size() * 2, hipMemcpyHostToDevice, stream);
-            (void)hipMemcpyAsync(sc.engram_mask, h_msk.data(), h_msk.size(), hipMemcpyHostToDevice, stream);
-
-            if (tp == 8) {
-                if (T <= 16) {
-                    sybila_gemm_bf16_small_m(sc.engram_host_d, L.engram.wkv, sc.engram_kv_loc,
-                                             T, 3200, L.engram.embed_dim, 0, 1, stream);
-                } else {
-                    ctx.rocblas[rank].gemm_bf16_nt(sc.engram_host_d, L.engram.wkv, sc.engram_kv_loc,
-                                                   T, 3200, L.engram.embed_dim, false);
-                }
-                sybila_engram_gate_local(res_cur, sc.engram_kv_loc, L.engram.q_weight, L.engram.k_weight,
-                                         P.engram_send_buf, T, tp_rank, stream);
-                sybila_xgmi_allgather(xp, P.engram_send_buf, P.engram_gather_buf,
-                                      T, kEngramSendStride, /*gather_dim=*/0, sq, stream);
-                sybila_engram_gate_finish(res_cur, P.engram_gather_buf, sc.engram_mask, T, kRmsEps, stream);
-            }
-            timer.mark(StageTag::Engram);
-        }
-
-        // 2b. mHC Attn Sinkhorn mix coefficients
-        if (L.hc_attn.fn != nullptr && L.hc_attn.base != nullptr && L.hc_attn.scale != nullptr) {
-            sybila_mhc_prenorm_sinkhorn(
-                res_cur, L.hc_attn.fn, L.hc_attn.scale, L.hc_attn.base,
-                sc.mhc_partial, sc.mhc_done_cnt,
-                sc.mhc_pre_mix, sc.mhc_post_mix, sc.mhc_comb_mix,
-                T, kMhcTotalDim, /*g_sp=*/4, kRmsEps, 1.0e-6f, 1.0e-6f, 2.0f, 4, stream);
-        }
-
-        // 2c. MLA Attention Projections (wq_a + q_norm + wq_b, wkv + kv_norm)
+        // 2a. MLA Attention Projections (wq_a + q_norm + wq_b, wkv + kv_norm)
         run_mxfp8_linear(ctx, rank, sc.x_norm, L.wq_a, sc.q_lora_buf, T, stream);
         sybila_rmsnorm_bf16(sc.q_lora_buf, L.q_norm, sc.q_lora_buf, T, kQLoraRank, kRmsEps, stream);
         run_mxfp8_linear(ctx, rank, sc.q_lora_buf, L.wq_b, sc.q_full_buf, T, stream);
@@ -1464,33 +2253,35 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         run_mxfp8_linear(ctx, rank, sc.x_norm, L.wkv, sc.kv_lora_buf, T, stream);
         sybila_rmsnorm_bf16(sc.kv_lora_buf, L.kv_norm, sc.kv_lora_buf, T, kKvLoraRank, kRmsEps, stream);
 
-        // SWA KV insert + Q-RoPE on all heads_local (loop in 8-head chunks for TP1/2/4/8 compatibility!)
-        const int64_t swa_blk_stride = static_cast<int64_t>(kSwaBlockSize) * kKvFp8TokBytes;
-        for (int hg = 0; hg < heads_local; hg += 8) {
-            uint16_t* q_grp = static_cast<uint16_t*>(sc.q_full_buf) +
-                              static_cast<size_t>(hg) * kHeadDim;
-            // Insert KV on first head-group only (KV is MQA shared across heads)
-            sybila_mla_qrope_swa_insert(
-                q_grp, (hg == 0) ? sc.kv_lora_buf : nullptr,
-                (hg == 0) ? P.swa_kv[static_cast<size_t>(l)] : nullptr,
-                ar.step_kv_slots, ar.step_positions, W.cos_sin_swa,
-                T, kSwaBlockSize, swa_blk_stride, kRopeDim, stream);
+        // SWA KV insert + Q-RoPE on ALL heads_local (1 single launch for TP1/2/4/8!)
+        void* layer_swa_cache = use_linear_swa ? static_cast<void*>(sc.pref_swa_kv)
+                                               : static_cast<void*>(P.swa_kv[static_cast<size_t>(l)]);
+        const int swa_num_rows = use_linear_swa
+            ? (lin_pre_len + T)
+            : (P.max_reqs * ring_slots);
+        if (use_linear_swa && lin_pre_len > 0) {
+            sybila_mla_swa_ring_copy(
+                P.swa_kv[static_cast<size_t>(l)], sc.pref_swa_kv,
+                args.single_prefill_req_slot, chunk_start_pos - lin_pre_len, lin_pre_len, /*lin_offset=*/0,
+                ring_slots, kSwaBlockSize, swa_blk_stride, /*ring_to_linear=*/1, stream);
         }
+        sybila_mla_qrope_swa_insert_nh(
+            sc.q_full_buf, sc.kv_lora_buf, layer_swa_cache,
+            sc.swa_slots, ar.step_positions, layer_rope,
+            T, heads_local, kSwaBlockSize, swa_blk_stride, kRopeDim, stream);
 
-        // 2d. KV-Source Layer Compression (L2/L8/L14 r=2; L20 r=1) + Indexer K insert
+        // 2b. KV-Source Layer Compression (L2, L8, L14 r=2; L20 r=1) + Indexer K insert
         const int kv_si = kv_source_index(l);
         if (kv_si >= 0 && L.has_comp) {
             const int comp_bs = L.comp.is_r2 ? kCompR2BlockSize : kCompR1BlockSize;
             const int64_t comp_stride0 = static_cast<int64_t>(comp_bs) * kKvFp8TokBytes;
             if (L.comp.is_r2) {
-                if (L.comp.wkv && L.comp.wgate) {
-                    if (T <= 16) {
-                        sybila_gemm_bf16_small_m(sc.kv_lora_buf, L.comp.wkv,   sc.comp_kv_score, T, 512, 512, 1, 1, stream);
-                        sybila_gemm_bf16_small_m(sc.kv_lora_buf, L.comp.wgate, sc.comp_kv_score + static_cast<size_t>(T) * 512, T, 512, 512, 1, 1, stream);
-                    } else {
-                        ctx.rocblas[rank].gemm_bf16_nt(sc.kv_lora_buf, L.comp.wkv,   sc.comp_kv_score, T, 512, 512, true);
-                        ctx.rocblas[rank].gemm_bf16_nt(sc.kv_lora_buf, L.comp.wgate, sc.comp_kv_score + static_cast<size_t>(T) * 512, T, 512, 512, true);
-                    }
+                if (T <= 16) {
+                    sybila_gemm_bf16_small_m(sc.x_norm, L.comp.wkv_wgate, sc.comp_kv_score,
+                                             T, 1024, kHiddenSize, /*out_is_f32=*/1, /*nt=*/1, stream);
+                } else {
+                    ctx.rocblas[rank].gemm_bf16_nt(sc.x_norm, L.comp.wkv_wgate, sc.comp_kv_score,
+                                                   T, 1024, kHiddenSize, /*out_f32=*/true);
                 }
                 sybila_mla_compressor_r2_pool_kv_insert(
                     sc.comp_kv_score, L.comp.norm, ar.step_tok_req_slot, ar.step_positions,
@@ -1500,113 +2291,182 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                     P.max_blocks_per_req, comp_stride0, kRopeDim, comp_bs, T,
                     /*save_all_even=*/(args.prefill_mode == 0 ? 1 : 0), kRmsEps, stream);
             } else {
+                // L20 r=1: x_norm [T, 5120] @ wkv [512, 5120]^T -> comp_kv_score (as BF16 [T, 512])
+                if (T <= 16) {
+                    sybila_gemm_bf16_small_m(sc.x_norm, L.comp.wkv_wgate, sc.comp_kv_score,
+                                             T, kKvLoraRank, kHiddenSize, /*out_is_f32=*/0, /*nt=*/1, stream);
+                } else {
+                    ctx.rocblas[rank].gemm_bf16_nt(sc.x_norm, L.comp.wkv_wgate, sc.comp_kv_score,
+                                                   T, kKvLoraRank, kHiddenSize, /*out_f32=*/false);
+                }
                 sybila_mla_l20_comp_norm_kv_insert(
-                    sc.kv_lora_buf, L.comp.norm, ar.step_positions, ar.step_tok_req_slot,
+                    sc.comp_kv_score, L.comp.norm, ar.step_positions, ar.step_tok_req_slot,
                     P.block_table, sc.comp_latent, sc.comp_slots,
                     P.comp_kv[static_cast<size_t>(kv_si)], W.cos_sin_comp,
                     P.max_blocks_per_req, comp_stride0, kRopeDim, comp_bs, T, kRmsEps, stream);
             }
 
-            const int idx_si = idx_source_index(l);
-            if (idx_si >= 0 && L.has_idx && L.idx.wk && L.idx.k_norm) {
+            // Indexer K insert (L2, L8, L14, L20 ONLY -> stored in idx_kv_{val,sc}[kv_si]!)
+            if (L.has_idx && L.idx.wk && L.idx.k_norm) {
                 sybila_mla_idx_wk_norm_rope_store(
                     sc.comp_latent, L.idx.wk, L.idx.k_norm,
                     L.comp.is_r2 ? sc.comp_pos : ar.step_positions,
                     sc.comp_slots, W.cos_sin_comp,
-                    P.idx_kv_val[static_cast<size_t>(idx_si)],
-                    P.idx_kv_sc[static_cast<size_t>(idx_si)],
+                    P.idx_kv_val[static_cast<size_t>(kv_si)],
+                    P.idx_kv_sc[static_cast<size_t>(kv_si)],
                     T, comp_bs, static_cast<int64_t>(comp_bs) * kIdxHeadDim,
                     comp_bs, kRopeDim, kRmsEps, stream);
             }
         }
 
-        // 2e. Index-Source TopK-512 Selection (using audited max_end CTA-max indexer!)
+        // 2c. Index-Source TopK-512 Selection (L2, 8, 14, 20, 24, 28, 32, 36)
         const int idx_si = idx_source_index(l);
         if (idx_si >= 0 && L.has_idx) {
-            const int comp_bs = (idx_si < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize;
-            const int ratio   = (idx_si < kNumR2Sources) ? 2 : 1;
-            if (T <= 16) {
-                sybila_gemm_bf16_small_m(sc.q_lora_buf, L.idx.wq_b,         sc.idx_q_bf16, T, kIdxHeads * kIdxHeadDim, kQLoraRank, 0, 1, stream);
-                sybila_gemm_bf16_small_m(sc.x_norm,     L.idx.weights_proj, sc.idx_w_in,   T, kIdxHeads, kHiddenSize, 1, 1, stream);
-            } else {
-                ctx.rocblas[rank].gemm_bf16_nt(sc.q_lora_buf, L.idx.wq_b,         sc.idx_q_bf16, T, kIdxHeads * kIdxHeadDim, kQLoraRank, false);
-                ctx.rocblas[rank].gemm_bf16_nt(sc.x_norm,     L.idx.weights_proj, sc.idx_w_in,   T, kIdxHeads, kHiddenSize, true);
-            }
-            sybila_mla_idx_q_rope_quant(
-                sc.idx_q_bf16, sc.idx_w_in, ar.step_positions, W.cos_sin_comp,
-                sc.idx_q_fp8, sc.idx_w_out, sc.comp_row_lens, ratio, T, kRopeDim, stream);
-
+            const int c_kv_si = consumer_kv_src(l); // L24..36 -> 3 (L20's idx_kv!)
+            const int comp_bs = (c_kv_si < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize;
+            const int ratio   = (c_kv_si < kNumR2Sources) ? 2 : 1;
             const int comp_max_len = std::max(1, (args.max_ctx_len + ratio - 1) / ratio);
+
             if (comp_max_len <= kSparseTopK) {
+                // 100% bit-exact dense bypass when compressed context <= 512!
                 sybila_mla_dense_topk_pack(
                     sc.topk_ragged, sc.topk_indptr, sc.topk_lens,
                     ar.step_positions, nullptr, ar.step_tok_req_slot, P.block_table,
                     P.max_blocks_per_req, comp_bs, ratio, T, kSparseTopK, stream);
             } else {
-                const int eff_nn = (args.qlen_uniform > 0) ? args.qlen_uniform : T;
+                const int kv_owner_rank = ctx.global_rank(stage_of_dsv41_layer(kKvSourceLayers[c_kv_si], pp), tp_rank);
+                const auto& owner_kv    = pools_[static_cast<size_t>(kv_owner_rank)];
+
+                run_mxfp8_linear(ctx, rank, sc.q_lora_buf, L.idx.wq_b, sc.idx_q_bf16, T, stream);
+                if (T <= 16) {
+                    sybila_gemm_bf16_small_m(sc.x_norm, L.idx.weights_proj, sc.idx_w_in,
+                                             T, kIdxHeads, kHiddenSize, /*out_is_f32=*/1, /*nt=*/1, stream);
+                } else {
+                    ctx.rocblas[rank].gemm_bf16_nt(sc.x_norm, L.idx.weights_proj, sc.idx_w_in,
+                                                   T, kIdxHeads, kHiddenSize, /*out_f32=*/true);
+                }
+                sybila_mla_idx_q_rope_quant(
+                    sc.idx_q_bf16, sc.idx_w_in, ar.step_positions, W.cos_sin_comp,
+                    sc.idx_q_fp8, sc.idx_w_out, sc.comp_row_lens, ratio, T, kRopeDim, stream);
+
                 const int64_t row_stride = static_cast<int64_t>(align_up(static_cast<size_t>(comp_max_len), 16));
-                const int max_rows_fit = static_cast<int>(ar.indexer_scratch_bytes /
-                                         (static_cast<size_t>(row_stride) * sizeof(float)));
-                if (max_rows_fit >= T) {
-                    auto* idx_logits = static_cast<float*>(ar.indexer_scratch);
+                const int max_rows_fit = std::max(1, static_cast<int>(
+                    ar.indexer_scratch_bytes / (static_cast<size_t>(row_stride) * sizeof(float))));
+                auto* idx_logits = static_cast<float*>(ar.indexer_scratch);
+
+                if (args.prefill_mode == 0 && max_rows_fit >= T) {
+                    // Decode / verify (100% HIPGraph-safe, handles arbitrary ar.step_req_slots!)
+                    const int eff_nn    = (args.qlen_uniform > 0) ? args.qlen_uniform : T;
+                    const int copy_cols = std::min(P.max_blocks_per_req, (comp_max_len + comp_bs - 1) / comp_bs + 2);
+                    sybila_mla_gather_batch_bt(
+                        P.block_table, ar.step_req_slots, P.batch_block_table,
+                        args.num_reqs, P.max_blocks_per_req, copy_cols, stream);
                     sybila_mla_decode_indexer_logits(
-                        sc.idx_q_fp8, P.idx_kv_val[static_cast<size_t>(idx_si)],
-                        P.idx_kv_sc[static_cast<size_t>(idx_si)], sc.idx_w_out,
-                        sc.comp_row_lens, P.block_table, idx_logits, sc.oob_flag,
+                        sc.idx_q_fp8,
+                        owner_kv.idx_kv_val[static_cast<size_t>(c_kv_si)],
+                        owner_kv.idx_kv_sc[static_cast<size_t>(c_kv_si)],
+                        sc.idx_w_out, sc.comp_row_lens, P.batch_block_table,
+                        idx_logits, sc.oob_flag,
                         static_cast<int64_t>(eff_nn) * kIdxHeads * kIdxHeadDim,
                         static_cast<int64_t>(kIdxHeads) * kIdxHeadDim,
                         kIdxHeadDim,
                         static_cast<int64_t>(comp_bs) * kIdxHeadDim,
                         comp_bs, P.max_blocks_per_req, row_stride,
                         T, eff_nn, comp_bs, P.max_blocks_per_req, comp_max_len,
-                        P.max_blocks, /*ctx_per_row=*/1, stream);
+                        owner_kv.max_blocks, /*ctx_per_row=*/1, stream);
                     sybila_mla_topk_512_decode_and_pack(
-                        idx_logits, sc.comp_row_lens, nullptr, ar.step_tok_req_slot,
-                        P.block_table, sc.topk_ragged, sc.topk_indptr, sc.topk_lens,
-                        row_stride, P.max_blocks_per_req, comp_bs, T, 1, stream);
-                } else {
-                    sybila_mla_dense_topk_pack(
+                        idx_logits, sc.comp_row_lens, nullptr, ar.step_tok_req_slot, P.block_table,
                         sc.topk_ragged, sc.topk_indptr, sc.topk_lens,
-                        ar.step_positions, nullptr, ar.step_tok_req_slot, P.block_table,
-                        P.max_blocks_per_req, comp_bs, ratio, T, kSparseTopK, stream);
+                        row_stride, P.max_blocks_per_req, comp_bs, T, /*next_n=*/1, stream);
+                } else {
+                    // Eager prefill (single request at args.single_prefill_req_slot): chunk cleanly to fit 32 MiB!
+                    const int32_t* req_bt = P.block_table +
+                        static_cast<size_t>(args.single_prefill_req_slot) * static_cast<size_t>(P.max_blocks_per_req);
+                    if (max_rows_fit >= T) {
+                        sybila_mla_decode_indexer_logits(
+                            sc.idx_q_fp8,
+                            owner_kv.idx_kv_val[static_cast<size_t>(c_kv_si)],
+                            owner_kv.idx_kv_sc[static_cast<size_t>(c_kv_si)],
+                            sc.idx_w_out, sc.comp_row_lens, req_bt,
+                            idx_logits, sc.oob_flag,
+                            static_cast<int64_t>(T) * kIdxHeads * kIdxHeadDim,
+                            static_cast<int64_t>(kIdxHeads) * kIdxHeadDim,
+                            kIdxHeadDim,
+                            static_cast<int64_t>(comp_bs) * kIdxHeadDim,
+                            comp_bs, P.max_blocks_per_req, row_stride,
+                            T, T, comp_bs, P.max_blocks_per_req, comp_max_len,
+                            owner_kv.max_blocks, /*ctx_per_row=*/1, stream);
+                        sybila_mla_topk_512_decode_and_pack(
+                            idx_logits, sc.comp_row_lens, nullptr, ar.step_tok_req_slot, P.block_table,
+                            sc.topk_ragged, sc.topk_indptr, sc.topk_lens,
+                            row_stride, P.max_blocks_per_req, comp_bs, T, /*next_n=*/1, stream);
+                    } else {
+                        std::vector<int32_t> h_indptr(static_cast<size_t>(T + 1), 0);
+                        std::vector<int32_t> h_cptr;
+                        int32_t running_off = 0;
+                        for (int q0 = 0; q0 < T; q0 += max_rows_fit) {
+                            const int qc = std::min(max_rows_fit, T - q0);
+                            sybila_mla_decode_indexer_logits(
+                                sc.idx_q_fp8 + static_cast<size_t>(q0) * kIdxHeads * kIdxHeadDim,
+                                owner_kv.idx_kv_val[static_cast<size_t>(c_kv_si)],
+                                owner_kv.idx_kv_sc[static_cast<size_t>(c_kv_si)],
+                                sc.idx_w_out + static_cast<size_t>(q0) * kIdxHeads,
+                                sc.comp_row_lens + q0, req_bt,
+                                idx_logits, sc.oob_flag,
+                                static_cast<int64_t>(qc) * kIdxHeads * kIdxHeadDim,
+                                static_cast<int64_t>(kIdxHeads) * kIdxHeadDim,
+                                kIdxHeadDim,
+                                static_cast<int64_t>(comp_bs) * kIdxHeadDim,
+                                comp_bs, P.max_blocks_per_req, row_stride,
+                                qc, qc, comp_bs, P.max_blocks_per_req, comp_max_len,
+                                owner_kv.max_blocks, /*ctx_per_row=*/1, stream);
+                            sybila_mla_topk_512_decode_and_pack(
+                                idx_logits, sc.comp_row_lens + q0, nullptr,
+                                ar.step_tok_req_slot + q0, P.block_table,
+                                sc.topk_ragged + running_off, sc.chunk_indptr, sc.topk_lens + q0,
+                                row_stride, P.max_blocks_per_req, comp_bs, qc, /*next_n=*/1, stream);
+                            h_cptr.resize(static_cast<size_t>(qc + 1));
+                            (void)hipMemcpyAsync(h_cptr.data(), sc.chunk_indptr,
+                                                 static_cast<size_t>(qc + 1) * sizeof(int32_t),
+                                                 hipMemcpyDeviceToHost, stream);
+                            (void)hipStreamSynchronize(stream);
+                            for (int i = 1; i <= qc; ++i) {
+                                h_indptr[static_cast<size_t>(q0 + i)] = running_off + h_cptr[static_cast<size_t>(i)];
+                            }
+                            running_off += h_cptr[static_cast<size_t>(qc)];
+                        }
+                        (void)hipMemcpyAsync(sc.topk_indptr, h_indptr.data(),
+                                             h_indptr.size() * sizeof(int32_t),
+                                             hipMemcpyHostToDevice, stream);
+                        (void)hipStreamSynchronize(stream);
+                    }
                 }
             }
         }
 
-        // 2f. MLA Sparse Attention Decode (SWA + optional compressed KV, audited num_splits==1 WAR fix!)
-        // On PP=4/8, layers consuming a KV/Idx source from an earlier stage read directly over UVA P2P!
-        const int c_kv_si  = consumer_kv_src(l);
-        const int c_idx_si = consumer_idx_src(l);
+        // 2d. MLA Sparse + SWA Attention (num_splits > 1 only on T <= 16 decode!)
+        const int c_kv_si = consumer_kv_src(l);
         const bool has_extra = (c_kv_si >= 0);
-        const int extra_bs = (has_extra && c_kv_si < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize;
-        const int num_splits = (T <= 2 && has_extra) ? 8 : ((T <= 16 && has_extra) ? 4 : 1);
+        const int extra_bs = has_extra ? ((c_kv_si < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize) : 0;
+        const int kv_owner_rank = has_extra
+            ? ctx.global_rank(stage_of_dsv41_layer(kKvSourceLayers[c_kv_si], pp), tp_rank) : rank;
+        const auto& owner_kv_pool = pools_[static_cast<size_t>(kv_owner_rank)];
 
-        const int owner_kv_rank = (has_extra && pp > 1)
-            ? ctx.global_rank(stage_of_dsv41_layer(kKvSourceLayers[c_kv_si], pp), tp_rank)
-            : rank;
-        const int owner_idx_rank = (c_idx_si >= 0 && pp > 1)
-            ? ctx.global_rank(stage_of_dsv41_layer(kIdxSourceLayers[c_idx_si], pp), tp_rank)
-            : rank;
-        const auto& owner_kv_pool = pools_[static_cast<size_t>(owner_kv_rank)];
-        const auto& owner_idx_sc  = scratch_[static_cast<size_t>(owner_idx_rank)];
-
-        // Pack SWA ragged indices for this layer's SWA window
-        sybila_mla_dense_topk_pack(
-            sc.swa_ragged, sc.swa_indptr, sc.topk_lens,
-            ar.step_positions, nullptr, ar.step_tok_req_slot, P.block_table,
-            P.max_blocks_per_req, kSwaBlockSize, /*ratio=*/1, T, kSwaWindow, stream);
+        const int num_splits = (args.prefill_mode == 0 && T <= 16)
+            ? (has_extra ? (T <= 4 ? 16 : (T <= 8 ? 8 : 4)) : (T <= 8 ? 4 : 2))
+            : 1;
 
         for (int hg = 0; hg < heads_local; hg += 8) {
-            const uint16_t* q_grp = static_cast<const uint16_t*>(sc.q_full_buf) + static_cast<size_t>(hg) * kHeadDim;
-            uint16_t*       o_grp = static_cast<uint16_t*>(sc.attn_out_buf) + static_cast<size_t>(hg) * kHeadDim;
+            const uint16_t* q_grp = static_cast<const uint16_t*>(sc.q_full_buf)  + static_cast<size_t>(hg) * kHeadDim;
+            uint16_t*       o_grp = static_cast<uint16_t*>(sc.attn_out_buf)      + static_cast<size_t>(hg) * kHeadDim;
             sybila_mla_sparse_attn_decode(
                 q_grp,
-                P.swa_kv[static_cast<size_t>(l)], sc.swa_ragged, sc.swa_indptr,
+                layer_swa_cache, sc.swa_ragged, sc.swa_indptr,
                 has_extra ? owner_kv_pool.comp_kv[static_cast<size_t>(c_kv_si)] : nullptr,
-                has_extra ? owner_idx_sc.topk_ragged : nullptr,
-                has_extra ? owner_idx_sc.topk_indptr : nullptr,
+                has_extra ? sc.topk_ragged : nullptr,
+                has_extra ? sc.topk_indptr : nullptr,
                 L.attn_sink ? (L.attn_sink + hg) : nullptr,
-                ar.step_positions, W.cos_sin_swa,
+                ar.step_positions, layer_rope,
                 sc.attn_part_m, sc.attn_part_l, sc.attn_part_acc,
                 (num_splits >= 2) ? sc.attn_done : nullptr,
                 o_grp,
@@ -1615,40 +2475,42 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                 has_extra ? static_cast<int64_t>(extra_bs) * kKvFp8TokBytes : 0,
                 static_cast<int64_t>(heads_local) * kHeadDim, kHeadDim,
                 kRopeDim, T,
-                P.max_reqs * P.swa_ring_blocks * kSwaBlockSize,
+                swa_num_rows,
                 has_extra ? (owner_kv_pool.max_blocks * extra_bs) : 0,
                 kSwaBlockSize, extra_bs, kAttnScale, num_splits,
                 has_extra ? 1 : 0, L.attn_sink ? 1 : 0, /*fuse_inv_rope=*/1, stream);
         }
 
-        // 2g. MLA Output Projection (wo_a -> wo_b) + Fused xGMI AR + mHC Combine + FFN RMSNorm
-        run_mxfp8_linear(ctx, rank, sc.attn_out_buf, L.wo_a, sc.o_lora_buf, T, stream);
+        // Persist trailing <=128 SWA tokens back into circular ring after linear prefill!
+        if (use_linear_swa) {
+            const int32_t keep = std::min(T, kSwaWindow);
+            sybila_mla_swa_ring_copy(
+                P.swa_kv[static_cast<size_t>(l)], sc.pref_swa_kv,
+                args.single_prefill_req_slot, chunk_start_pos + T - keep, keep, lin_pre_len + T - keep,
+                ring_slots, kSwaBlockSize, swa_blk_stride, /*ring_to_linear=*/0, stream);
+        }
+
+        // 2e. Grouped MLA Output Projection (wo_a -> wo_b)
+        run_grouped_wo_a(ctx, rank, sc.attn_out_buf, L.wo_a, L.wo_a_groups, sc.o_lora_buf, T, stream);
         run_mxfp8_linear(ctx, rank, sc.o_lora_buf,   L.wo_b, sc.x_sub_out,  T, stream);
         timer.mark(StageTag::Attn);
 
-        // Compute FFN mHC Sinkhorn coefficients right before FFN combine
+        // 2f. Seam 1: Fused xGMI AR + mHC Post + Collapse (using hc_attn's pre_mix) + ffn_norm -> hc_ffn prenorm!
         sybila_xgmi_ar_mhc_combine_norm(
             xp, sc.x_sub_out, /*in_is_f32=*/0, nullptr,
             res_cur, sc.mhc_post_mix, sc.mhc_comb_mix, sc.mhc_pre_mix, L.ffn_norm,
             res_nxt, sc.x_norm, nullptr, 0,
             T, kHiddenSize, kRmsEps, sq, stream);
         std::swap(res_cur, res_nxt);
+        run_mhc_prenorm(L.hc_ffn);
         timer.mark(StageTag::MhcAr);
 
-        if (L.hc_ffn.fn != nullptr && L.hc_ffn.base != nullptr && L.hc_ffn.scale != nullptr) {
-            sybila_mhc_prenorm_sinkhorn(
-                res_cur, L.hc_ffn.fn, L.hc_ffn.scale, L.hc_ffn.base,
-                sc.mhc_partial, sc.mhc_done_cnt,
-                sc.mhc_pre_mix, sc.mhc_post_mix, sc.mhc_comb_mix,
-                T, kMhcTotalDim, /*g_sp=*/4, kRmsEps, 1.0e-6f, 1.0e-6f, 2.0f, 4, stream);
-        }
-
-        // 2h. Shared Expert (MXFP8 + MANDATORY swiglu_limit = 10.0f!)
+        // 2g. Shared Expert (MXFP8 + MANDATORY swiglu_limit = 10.0f!)
         run_mxfp8_linear(ctx, rank, sc.x_norm, L.sh_w13, sc.sh_gate_up, T, stream);
         sybila_swiglu_bf16(sc.sh_gate_up, sc.sh_act, T, sh_inter_l, kSwigluLimit, stream);
         run_mxfp8_linear(ctx, rank, sc.sh_act, L.sh_w2, sc.sh_out, T, stream);
 
-        // 2i. 384-Expert MXFP4 Routed MoE (SQRTSOFTPLUS_BIAS, routed_scale=1.5, swiglu_limit=10.0f!)
+        // 2h. 384-Expert MXFP4 Routed MoE (SQRTSOFTPLUS_BIAS, routed_scale=1.5, swiglu_limit=10.0f!)
         sybila_moe_router_topk(
             sc.x_norm, L.router_w, L.router_bias,
             sc.moe_topk_ids, sc.moe_topk_w,
@@ -1683,59 +2545,78 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         }
         timer.mark(StageTag::Moe);
 
-        // 2j. Fused xGMI AR (MoE + Shared Expert) + mHC Post + Optional Aux Capture + Next Attn Norm
-        const int aux_slot = aux_capture_slot(l);
-        const void* next_norm = nullptr;
-        if (!is_stage_tail) {
-            next_norm = W.layers[static_cast<size_t>(l + 1)].attn_norm;
-        } else if (is_last) {
-            next_norm = W.final_norm_w;
+        // 2i. Seam 2: Fused xGMI AR (MoE + Shared) + mHC Post + Optional Engram / Aux Capture / Next Attn Norm
+        const int aux_slot = aux_capture_slot_after_layer(l);
+        const bool next_is_engram = (!is_stage_tail) && engram_loaded_ && (engram_index(l + 1) >= 0);
+
+        if (is_stage_tail && !is_last) {
+            // Non-final PP stage tail: post_only directly into pp_out, then pack ffn_pre + topk!
+            void* ffn_res_dst = (pp_out != nullptr) ? pp_out : res_nxt;
+            sybila_xgmi_ar_mhc_combine_norm(
+                xp, sc.moe_out_f32, /*in_is_f32=*/1, sc.sh_out,
+                res_cur, sc.mhc_post_mix, sc.mhc_comb_mix,
+                /*pre_mix=*/nullptr, /*norm_w=*/nullptr,
+                ffn_res_dst, /*out_normed=*/nullptr, nullptr, 0,
+                T, kHiddenSize, kRmsEps, sq, stream);
+            if (pp_out != nullptr) {
+                auto* pp_bytes = static_cast<uint8_t*>(pp_out);
+                (void)hipMemcpyAsync(pp_bytes + static_cast<size_t>(T) * kMhcTotalDim * 2ULL,
+                                     sc.mhc_pre_mix, static_cast<size_t>(T) * 4 * sizeof(float),
+                                     hipMemcpyDeviceToDevice, stream);
+                (void)hipMemcpyAsync(pp_bytes + static_cast<size_t>(T) * 40976ULL,
+                                     sc.topk_ragged, static_cast<size_t>(T) * kSparseTopK * sizeof(int32_t),
+                                     hipMemcpyDeviceToDevice, stream);
+                (void)hipMemcpyAsync(pp_bytes + static_cast<size_t>(T) * 43024ULL,
+                                     sc.topk_indptr, static_cast<size_t>(T + 1) * sizeof(int32_t),
+                                     hipMemcpyDeviceToDevice, stream);
+            }
+            timer.mark(StageTag::MhcAr);
+            timer.finalize(args.prof);
+            return;
         }
-        // On non-final stage tail, write updated 4-stream mHC directly into pp_out!
-        const bool direct_pp_out = (is_stage_tail && !is_last && pp_out != nullptr);
-        void* ffn_res_dst = direct_pp_out ? pp_out : res_nxt;
-        sybila_xgmi_ar_mhc_combine_norm(
-            xp, sc.moe_out_f32, /*in_is_f32=*/1, sc.sh_out,
-            res_cur, sc.mhc_post_mix, sc.mhc_comb_mix,
-            next_norm ? sc.mhc_pre_mix : nullptr, next_norm,
-            ffn_res_dst, next_norm ? sc.x_norm : nullptr,
-            (aux_slot >= 0 && args.capture_h_for_spec) ? sc.aux_staging : nullptr,
-            (aux_slot >= 0) ? aux_slot : 0,
-            T, kHiddenSize, kRmsEps, sq, stream);
-        if (direct_pp_out) {
-            res_cur = ffn_res_dst;
-        } else {
+
+        if (next_is_engram) {
+            // Post-only -> Engram in-place on res_cur -> collapse with ffn_pre + next attn_norm -> next hc_attn!
+            sybila_xgmi_ar_mhc_combine_norm(
+                xp, sc.moe_out_f32, /*in_is_f32=*/1, sc.sh_out,
+                res_cur, sc.mhc_post_mix, sc.mhc_comb_mix,
+                /*pre_mix=*/nullptr, /*norm_w=*/nullptr,
+                res_nxt, /*out_normed=*/nullptr, nullptr, 0,
+                T, kHiddenSize, kRmsEps, sq, stream);
             std::swap(res_cur, res_nxt);
+
+            run_engram_layer(l + 1);
+
+            const void* next_norm = W.layers[static_cast<size_t>(l + 1)].attn_norm;
+            sybila_xgmi_ar_mhc_combine_norm(
+                nullptr, P.mhc_zero_x, 0, nullptr,
+                res_cur, P.mhc_zero4, P.mhc_eye16,
+                sc.mhc_pre_mix, next_norm,
+                res_nxt, sc.x_norm, nullptr, 0,
+                T, kHiddenSize, kRmsEps, nullptr, stream);
+            std::swap(res_cur, res_nxt);
+            run_mhc_prenorm(W.layers[static_cast<size_t>(l + 1)].hc_attn);
+        } else {
+            const void* next_norm = (!is_stage_tail)
+                ? W.layers[static_cast<size_t>(l + 1)].attn_norm
+                : W.final_norm_w;
+            sybila_xgmi_ar_mhc_combine_norm(
+                xp, sc.moe_out_f32, /*in_is_f32=*/1, sc.sh_out,
+                res_cur, sc.mhc_post_mix, sc.mhc_comb_mix,
+                sc.mhc_pre_mix, next_norm,
+                res_nxt, sc.x_norm,
+                (aux_slot >= 0 && args.capture_h_for_spec) ? sc.aux_staging : nullptr,
+                (aux_slot >= 0) ? aux_slot : 0,
+                T, kHiddenSize, kRmsEps, sq, stream);
+            std::swap(res_cur, res_nxt);
+            if (!is_stage_tail) {
+                run_mhc_prenorm(W.layers[static_cast<size_t>(l + 1)].hc_attn);
+            }
         }
         timer.mark(StageTag::MhcAr);
     }
 
-    if (!is_last) {
-        if (pp_out != nullptr && res_cur != pp_out) {
-            (void)hipMemcpyAsync(
-                pp_out, res_cur,
-                static_cast<size_t>(T) * kMhcTotalDim * sizeof(uint16_t),
-                hipMemcpyDeviceToDevice, stream);
-        }
-        // Hand off exact ffn_pre [T, 4] FP32 (T*8 BF16 raw bits) via HIPGraph-safe UVA P2P copy!
-        const int dst_rank = ctx.global_rank(stage + 1, tp_rank);
-        if (pools_[static_cast<size_t>(dst_rank)].pp_pre_mix_in != nullptr) {
-            sybila_uva_p2p_copy_bf16(
-                sc.mhc_pre_mix,
-                pools_[static_cast<size_t>(dst_rank)].pp_pre_mix_in,
-                static_cast<int64_t>(T) * 8LL, stream);
-        }
-        timer.finalize(args.prof);
-        return;
-    }
-
-    // Save final hidden for DSpark / speculative verification
-    if (args.capture_h_for_spec) {
-        (void)hipMemcpyAsync(sc.final_h_spec, sc.x_norm,
-                             static_cast<size_t>(T) * kHiddenSize * 2, hipMemcpyDeviceToDevice, stream);
-    }
-
-    // 3. LM Head (vocab-sharded across TP ranks -> fused greedy argmax or FP32 local_logits_f32)
+    // 3. LM Head (vocab-sharded across last-stage TP ranks -> fused greedy argmax or FP32 local_logits_f32)
     if (args.run_lm_head) {
         const int lm_n = (args.lm_head_num_toks > 0) ? args.lm_head_num_toks : T;
         const uint16_t* lm_x = static_cast<const uint16_t*>(sc.x_norm) +
@@ -1755,11 +2636,21 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
 }
 
 // ============================================================================
-// DSpark 3-Layer Draft Forward Pass (forward_mtp_rank)
+// DSpark 3-Layer Parallel Speculator + Rank-256 Markov Head (forward_mtp_rank)
+//
+// Protocol (100% HIPGraph-safe on decode!):
+//   - Prefill chunk (args.is_prefill == true):
+//       1) Trims context-KV write to trailing T_ctx = min(T, 128) tokens from sc.aux_staging
+//       2) Projects aux_staging -> mtp.0.main_proj + mtp.0.main_norm -> inserts SWA KV into L40..42
+//       3) If select_mtp_k > 0 && next_ids_dev != nullptr: proposes K parallel drafts into preds_out_dev!
+//   - Decode verify tail (args.is_prefill == false):
+//       1) Inserts accepted context tokens (q_off < num_accepted[r]) into L40..42 SWA KV
+//       2) Runs 3L DSpark SWA Capped-Noise (block_cap=5) + mHC + 128-expert MXFP4 MoE (topk=3)
+//       3) Runs lm_head -> Rank-256 Markov head for K steps (greedy OR stochastic with draft_probs_f32!)
 // ============================================================================
 
 void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs& args) {
-    if (!dspark_loaded_ || !ctx.is_last_stage(rank) || args.num_tokens <= 0) return;
+    if (!dspark_loaded_ || !ctx.is_last_stage(rank)) return;
 
     const auto& W  = weights_[static_cast<size_t>(rank)];
     auto&       P  = pools_[static_cast<size_t>(rank)];
@@ -1767,119 +2658,274 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
     auto&       ar = ctx.arena[rank];
     const auto* xp = &ctx.xgmi_peers[rank];
     uint64_t*   sq = ctx.xgmi[rank].seq_cnt;
-    const hipStream_t stream = ctx.main_streams[rank];
+    const hipStream_t stream =
+        (ctx.cfg.enable_track_a_cumask && ctx.track_a_streams_ready &&
+         !args.is_prefill && ctx.main_dec_streams[rank])
+            ? ctx.main_dec_streams[rank]
+            : ctx.main_streams[rank];
 
-    const int T           = args.num_tokens;
-    const int tp          = std::max(1, ctx.tp_size);
-    const int tp_rank     = ctx.tp_rank_of(rank);
-    const int heads_local = kNumHeads / tp;
-    const int sh_inter_l  = kSharedInterSize / tp;
-    const int vocab_local = kVocabSize / tp;
-    const int vocab_start = tp_rank * vocab_local;
-    const int vocab_end   = vocab_start + vocab_local;
+    const int B            = args.num_reqs;
+    const int K            = args.select_mtp_k;
+    const int tp           = std::max(1, ctx.tp_size);
+    const int tp_rank      = ctx.tp_rank_of(rank);
+    const int root         = ctx.last_stage_root();
+    const bool is_root     = (rank == root);
+    const int heads_local  = kNumHeads / tp;
+    const int sh_inter_l   = kSharedInterSize / tp;
+    const int moe_inter_l  = kMoeInterSize / tp;
+    const int vocab_local  = kVocabSize / tp;
+    const int vocab_start  = tp_rank * vocab_local;
+    const int vocab_end    = vocab_start + vocab_local;
+    const int ring_slots   = P.swa_ring_blocks * kSwaBlockSize; // 256
+    const int64_t swa_blk_stride = static_cast<int64_t>(kSwaBlockSize) * kKvFp8TokBytes;
 
-    // 1. Embed draft tokens + AllReduce + fuse with target hidden state (h_in_dev)
-    sybila_vocab_parallel_embed_bf16(
-        args.next_ids_dev, W.embed_w, sc.x_sub_out,
-        T, kHiddenSize, vocab_start, vocab_end, stream);
-    sybila_xgmi_allreduce(xp, sc.x_sub_out, 0, nullptr, 0, sc.x_norm, T, kHiddenSize, sq, stream);
+    // 1. Prepare accepted context SWA slots & draft query inputs on GPU
+    int T_ctx = args.num_tokens;
+    int ctx_off = 0;
+    if (args.is_prefill && T_ctx > kSwaWindow) {
+        ctx_off = T_ctx - kSwaWindow;
+        T_ctx   = kSwaWindow;
+    }
+    const bool do_draft = (B > 0 && K > 0 && args.next_ids_dev != nullptr);
+    const int target_qlen = (!args.is_prefill && B > 0) ? (args.num_tokens / B) : 0;
 
-    void* res_x = sc.residual_4h_a; // single-stream [T, 5120] BF16 for DSpark layers
-    if (args.h_in_dev != nullptr) {
-        sybila_residual_add_rmsnorm_bf16(
-            sc.x_norm, nullptr, args.h_in_dev, W.draft_layers[0].attn_norm,
-            res_x, sc.x_norm, T, kHiddenSize, kRmsEps, stream);
-    } else {
-        (void)hipMemcpyAsync(res_x, sc.x_norm, static_cast<size_t>(T) * kHiddenSize * 2, hipMemcpyDeviceToDevice, stream);
-        if (W.draft_layers[0].attn_norm) {
-            sybila_rmsnorm_bf16(res_x, W.draft_layers[0].attn_norm, sc.x_norm, T, kHiddenSize, kRmsEps, stream);
+    const int64_t* tgt_pos  = (args.positions_dev    != nullptr ? args.positions_dev    : ar.step_positions)    + ctx_off;
+    const int32_t* tgt_treq = (args.tok_req_slot_dev != nullptr ? args.tok_req_slot_dev : ar.step_tok_req_slot) + ctx_off;
+    const void*    ctx_aux  = static_cast<const uint8_t*>(sc.aux_staging) +
+                              static_cast<size_t>(ctx_off) * 3ULL * kHiddenSize * 2ULL;
+
+    sybila_dspark_prepare_inputs(
+        do_draft ? args.next_ids_dev : nullptr,
+        ar.step_req_slots,
+        P.req_seq_lens,
+        (T_ctx > 0) ? tgt_pos  : nullptr,
+        (T_ctx > 0) ? tgt_treq : nullptr,
+        (!args.is_prefill) ? ar.num_accepted : nullptr,
+        do_draft ? sc.dspark_q_ids  : nullptr,
+        do_draft ? sc.dspark_q_pos  : nullptr,
+        do_draft ? sc.dspark_q_treq : nullptr,
+        (T_ctx > 0) ? sc.dspark_ctx_swa_slots : nullptr,
+        do_draft ? B : 0, T_ctx, target_qlen, do_draft ? K : 0,
+        ring_slots, kNoiseTokenId, max_pos_, args.is_prefill ? 1 : 0, stream);
+
+    // 2. Context-KV Insert into all 3 DSpark SWA layers (L40..42) from target aux_staging [T_ctx, 15360]
+    if (T_ctx > 0 && W.mtp_main_proj.w != nullptr && W.mtp_main_norm != nullptr) {
+        run_mxfp8_linear(ctx, rank, ctx_aux, W.mtp_main_proj, sc.x_sub_out, T_ctx, stream);
+        sybila_rmsnorm_bf16(sc.x_sub_out, W.mtp_main_norm, sc.x_norm, T_ctx, kHiddenSize, kRmsEps, stream);
+        for (int dl = 0; dl < kNumDraftLayers; ++dl) {
+            const auto& D = W.draft_layers[static_cast<size_t>(dl)];
+            run_mxfp8_linear(ctx, rank, sc.x_norm, D.wkv, sc.kv_lora_buf, T_ctx, stream);
+            sybila_rmsnorm_bf16(sc.kv_lora_buf, D.kv_norm, sc.kv_lora_buf, T_ctx, kKvLoraRank, kRmsEps, stream);
+            sybila_mla_qrope_swa_insert_nh(
+                /*q_bf16=*/nullptr, sc.kv_lora_buf, P.swa_kv[static_cast<size_t>(kNumTargetLayers + dl)],
+                sc.dspark_ctx_swa_slots, tgt_pos, W.cos_sin_swa,
+                T_ctx, heads_local, kSwaBlockSize, swa_blk_stride, kRopeDim, stream);
         }
     }
 
-    // 2. 3 DSpark SWA Draft Layers (L40..42)
-    const int64_t swa_blk_stride = static_cast<int64_t>(kSwaBlockSize) * kKvFp8TokBytes;
+    if (!do_draft) return;
+
+    // 3. Build non-causal Capped-Noise SWA metadata (block_cap = 5) for T_q = B * K draft tokens
+    const int T_q = B * K;
+    sybila_mla_swa_ring_meta(
+        sc.dspark_q_pos, sc.dspark_q_treq,
+        sc.swa_slots, sc.swa_ragged, sc.swa_indptr, sc.topk_lens,
+        T_q, ring_slots, kSwaWindow, /*linear_pre_len=*/-1,
+        /*noncausal_qlen=*/K, /*block_cap=*/kDraftBlockCap, stream);
+
+    // 4. Draft Entry: Embed [anchor, NOISE...] -> AR -> mHC broadcast + L40 attn_norm + L40 hc_attn
+    void* res_cur = sc.residual_4h_a;
+    void* res_nxt = sc.residual_4h_b;
+    auto run_mhc_q = [&](const MhcWeights& hc) {
+        if (hc.fn != nullptr && hc.base != nullptr && hc.scale != nullptr) {
+            sybila_mhc_prenorm_sinkhorn(
+                res_cur, hc.fn, hc.scale, hc.base,
+                sc.mhc_partial, sc.mhc_done_cnt,
+                sc.mhc_pre_mix, sc.mhc_post_mix, sc.mhc_comb_mix,
+                T_q, kMhcTotalDim, /*g_sp=*/16, kRmsEps, kHcEps, kHcEps, 2.0f, kSinkhornIters, stream);
+        }
+    };
+
+    sybila_vocab_parallel_embed_bf16(
+        sc.dspark_q_ids, W.embed_w, sc.x_sub_out,
+        T_q, kHiddenSize, vocab_start, vocab_end, stream);
+    sybila_xgmi_allreduce(xp, sc.x_sub_out, 0, nullptr, 0, sc.x_norm, T_q, kHiddenSize, sq, stream);
+    sybila_mhc_broadcast_and_rmsnorm(
+        sc.x_norm, W.draft_layers[0].attn_norm, res_cur, sc.x_norm,
+        sc.mhc_pre_mix, T_q, kHiddenSize, kRmsEps, stream);
+    run_mhc_q(W.draft_layers[0].hc_attn);
+
+    // 5. 3 DSpark SWA + mHC + 128-Expert MXFP4 MoE Layers (L40, L41, L42)
+    const int swa_num_rows = P.max_reqs * ring_slots;
+    const int swa_splits   = (T_q <= 8) ? 4 : ((T_q <= 16) ? 2 : 1);
+
     for (int dl = 0; dl < kNumDraftLayers; ++dl) {
         const auto& D = W.draft_layers[static_cast<size_t>(dl)];
         const int swa_idx = kNumTargetLayers + dl;
 
-        run_mxfp8_linear(ctx, rank, sc.x_norm, D.wq_a, sc.q_lora_buf, T, stream);
-        if (D.q_norm) sybila_rmsnorm_bf16(sc.q_lora_buf, D.q_norm, sc.q_lora_buf, T, kQLoraRank, kRmsEps, stream);
-        run_mxfp8_linear(ctx, rank, sc.q_lora_buf, D.wq_b, sc.q_full_buf, T, stream);
+        run_mxfp8_linear(ctx, rank, sc.x_norm, D.wq_a, sc.q_lora_buf, T_q, stream);
+        sybila_rmsnorm_bf16(sc.q_lora_buf, D.q_norm, sc.q_lora_buf, T_q, kQLoraRank, kRmsEps, stream);
+        run_mxfp8_linear(ctx, rank, sc.q_lora_buf, D.wq_b, sc.q_full_buf, T_q, stream);
 
-        run_mxfp8_linear(ctx, rank, sc.x_norm, D.wkv, sc.kv_lora_buf, T, stream);
-        if (D.kv_norm) sybila_rmsnorm_bf16(sc.kv_lora_buf, D.kv_norm, sc.kv_lora_buf, T, kKvLoraRank, kRmsEps, stream);
+        run_mxfp8_linear(ctx, rank, sc.x_norm, D.wkv, sc.kv_lora_buf, T_q, stream);
+        sybila_rmsnorm_bf16(sc.kv_lora_buf, D.kv_norm, sc.kv_lora_buf, T_q, kKvLoraRank, kRmsEps, stream);
 
-        for (int hg = 0; hg < heads_local; hg += 8) {
-            uint16_t* q_grp = static_cast<uint16_t*>(sc.q_full_buf) + static_cast<size_t>(hg) * kHeadDim;
-            sybila_mla_qrope_swa_insert(
-                q_grp, (hg == 0) ? sc.kv_lora_buf : nullptr,
-                (hg == 0) ? P.swa_kv[static_cast<size_t>(swa_idx)] : nullptr,
-                args.kv_slots_dev, args.positions_dev, W.cos_sin_swa,
-                T, kSwaBlockSize, swa_blk_stride, kRopeDim, stream);
-        }
-
-        sybila_mla_dense_topk_pack(
-            sc.swa_ragged, sc.swa_indptr, sc.topk_lens,
-            args.positions_dev, nullptr, args.tok_req_slot_dev, P.block_table,
-            P.max_blocks_per_req, kSwaBlockSize, /*ratio=*/1, T, kSwaWindow, stream);
+        sybila_mla_qrope_swa_insert_nh(
+            sc.q_full_buf, sc.kv_lora_buf, P.swa_kv[static_cast<size_t>(swa_idx)],
+            sc.swa_slots, sc.dspark_q_pos, W.cos_sin_swa,
+            T_q, heads_local, kSwaBlockSize, swa_blk_stride, kRopeDim, stream);
 
         for (int hg = 0; hg < heads_local; hg += 8) {
             const uint16_t* q_grp = static_cast<const uint16_t*>(sc.q_full_buf) + static_cast<size_t>(hg) * kHeadDim;
-            uint16_t*       o_grp = static_cast<uint16_t*>(sc.attn_out_buf) + static_cast<size_t>(hg) * kHeadDim;
+            uint16_t*       o_grp = static_cast<uint16_t*>(sc.attn_out_buf)     + static_cast<size_t>(hg) * kHeadDim;
             sybila_mla_sparse_attn_decode(
                 q_grp, P.swa_kv[static_cast<size_t>(swa_idx)], sc.swa_ragged, sc.swa_indptr,
                 nullptr, nullptr, nullptr, D.attn_sink ? (D.attn_sink + hg) : nullptr,
-                args.positions_dev, W.cos_sin_swa,
-                sc.attn_part_m, sc.attn_part_l, sc.attn_part_acc, nullptr, o_grp,
+                sc.dspark_q_pos, W.cos_sin_swa,
+                sc.attn_part_m, sc.attn_part_l, sc.attn_part_acc,
+                (swa_splits >= 2) ? sc.attn_done : nullptr, o_grp,
                 static_cast<int64_t>(heads_local) * kHeadDim, kHeadDim,
                 swa_blk_stride, 0,
                 static_cast<int64_t>(heads_local) * kHeadDim, kHeadDim,
-                kRopeDim, T, P.max_reqs * P.swa_ring_blocks * kSwaBlockSize, 0,
-                kSwaBlockSize, 0, kAttnScale, /*num_splits=*/1,
+                kRopeDim, T_q, swa_num_rows, 0,
+                kSwaBlockSize, 0, kAttnScale, swa_splits,
                 /*has_extra=*/0, D.attn_sink ? 1 : 0, /*fuse_inv_rope=*/1, stream);
         }
 
-        run_mxfp8_linear(ctx, rank, sc.attn_out_buf, D.wo_a, sc.o_lora_buf, T, stream);
-        run_mxfp8_linear(ctx, rank, sc.o_lora_buf,   D.wo_b, sc.x_sub_out,  T, stream);
-        sybila_xgmi_allreduce(xp, sc.x_sub_out, 0, nullptr, 0, sc.x_sub_out, T, kHiddenSize, sq, stream);
-        sybila_residual_add_rmsnorm_bf16(
-            sc.x_sub_out, nullptr, res_x, D.ffn_norm, res_x, sc.x_norm, T, kHiddenSize, kRmsEps, stream);
+        run_grouped_wo_a(ctx, rank, sc.attn_out_buf, D.wo_a, D.wo_a_groups, sc.o_lora_buf, T_q, stream);
+        run_mxfp8_linear(ctx, rank, sc.o_lora_buf,   D.wo_b, sc.x_sub_out,  T_q, stream);
 
-        // Draft FFN with swiglu_limit = 10.0f
-        run_mxfp8_linear(ctx, rank, sc.x_norm, D.ffn_w13, sc.sh_gate_up, T, stream);
-        sybila_swiglu_bf16(sc.sh_gate_up, sc.sh_act, T, sh_inter_l, kSwigluLimit, stream);
-        run_mxfp8_linear(ctx, rank, sc.sh_act, D.ffn_w2, sc.x_sub_out, T, stream);
-        sybila_xgmi_allreduce(xp, sc.x_sub_out, 0, nullptr, 0, sc.x_sub_out, T, kHiddenSize, sq, stream);
+        // Seam 1: AR + mHC + ffn_norm -> hc_ffn prenorm
+        sybila_xgmi_ar_mhc_combine_norm(
+            xp, sc.x_sub_out, 0, nullptr,
+            res_cur, sc.mhc_post_mix, sc.mhc_comb_mix, sc.mhc_pre_mix, D.ffn_norm,
+            res_nxt, sc.x_norm, nullptr, 0,
+            T_q, kHiddenSize, kRmsEps, sq, stream);
+        std::swap(res_cur, res_nxt);
+        run_mhc_q(D.hc_ffn);
 
-        const void* next_norm = (dl + 1 < kNumDraftLayers) ? W.draft_layers[static_cast<size_t>(dl + 1)].attn_norm
-                                                           : (W.mtp_out_norm ? W.mtp_out_norm : W.final_norm_w);
-        sybila_residual_add_rmsnorm_bf16(
-            sc.x_sub_out, nullptr, res_x, next_norm, res_x, sc.x_norm, T, kHiddenSize, kRmsEps, stream);
+        // Shared Expert (MXFP8, swiglu_limit=10.0f)
+        run_mxfp8_linear(ctx, rank, sc.x_norm, D.sh_w13, sc.sh_gate_up, T_q, stream);
+        sybila_swiglu_bf16(sc.sh_gate_up, sc.sh_act, T_q, sh_inter_l, kSwigluLimit, stream);
+        run_mxfp8_linear(ctx, rank, sc.sh_act, D.sh_w2, sc.sh_out, T_q, stream);
+
+        // 128-Expert MXFP4 Routed MoE (topk=3, SQRTSOFTPLUS_BIAS, routed_scale=1.5, swiglu_limit=10.0f!)
+        sybila_moe_router_topk(
+            sc.x_norm, D.router_w, D.router_bias,
+            sc.moe_topk_ids, sc.moe_topk_w,
+            T_q, kHiddenSize, kDraftExperts, kDraftTopK,
+            SYBILA_ROUTER_SQRTSOFTPLUS_BIAS, /*norm_topk_prob=*/1, kRoutedScale, stream);
+
+        if (T_q <= 64) {
+            sybila_moe_mxfp4_w1(
+                sc.x_norm, D.w13_fp4, D.w13_scale, sc.moe_topk_ids, sc.moe_inter_bf16,
+                T_q, kHiddenSize, moe_inter_l, kDraftTopK,
+                SYBILA_MOE_ACT_SWIGLU_CLAMPED, kSwigluLimit, stream);
+            sybila_moe_mxfp4_w2_reduce(
+                sc.moe_inter_bf16, D.w2_fp4, D.w2_scale, sc.moe_topk_ids, sc.moe_topk_w,
+                sc.moe_out_f32, T_q, kHiddenSize, moe_inter_l, kDraftTopK, stream);
+        } else {
+            sybila_moe_plan_groups(
+                sc.moe_topk_ids, T_q, kDraftTopK, kDraftExperts,
+                sc.moe_exp_counts, sc.moe_exp_offs, sc.moe_sorted,
+                sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt,
+                sc.moe_num_tiles, /*tile_m=*/32, stream);
+            const int max_tiles = std::min(sc.moe_max_tiles, (T_q * kDraftTopK + 31) / 32 + kDraftExperts);
+            sybila_moe_mxfp4_grouped_w1(
+                sc.x_norm, D.w13_fp4, D.w13_scale, sc.moe_sorted,
+                sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_num_tiles, max_tiles,
+                sc.moe_inter_bf16, kHiddenSize, moe_inter_l, kDraftTopK,
+                SYBILA_MOE_ACT_SWIGLU_CLAMPED, kSwigluLimit, stream);
+            (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T_q) * kHiddenSize * sizeof(float), stream);
+            sybila_moe_mxfp4_grouped_w2_reduce(
+                sc.moe_inter_bf16, D.w2_fp4, D.w2_scale, sc.moe_sorted, sc.moe_topk_w,
+                sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_num_tiles, max_tiles,
+                sc.moe_out_f32, kHiddenSize, moe_inter_l, kDraftTopK, stream);
+        }
+
+        // Seam 2: AR + mHC + next draft attn_norm (or mtp.2.norm on dl == 2)
+        const void* next_norm = (dl + 1 < kNumDraftLayers)
+            ? W.draft_layers[static_cast<size_t>(dl + 1)].attn_norm
+            : (W.mtp_out_norm ? W.mtp_out_norm : W.final_norm_w);
+        sybila_xgmi_ar_mhc_combine_norm(
+            xp, sc.moe_out_f32, 1, sc.sh_out,
+            res_cur, sc.mhc_post_mix, sc.mhc_comb_mix, sc.mhc_pre_mix, next_norm,
+            res_nxt, sc.x_norm, nullptr, 0,
+            T_q, kHiddenSize, kRmsEps, sq, stream);
+        std::swap(res_cur, res_nxt);
+        if (dl + 1 < kNumDraftLayers) {
+            run_mhc_q(W.draft_layers[static_cast<size_t>(dl + 1)].hc_attn);
+        }
     }
 
-    if (args.h_out_dev != nullptr) {
-        (void)hipMemcpyAsync(args.h_out_dev, res_x,
-                             static_cast<size_t>(T) * kHiddenSize * 2, hipMemcpyDeviceToDevice, stream);
-    }
+    // 6. Base Draft LM-Head [B*K, vocab_local] FP32 -> Rank-256 Markov Head -> draft_tokens [B, K]
+    int32_t* drafts_out = (args.preds_out_dev != nullptr) ? args.preds_out_dev : ar.draft_tokens;
+    const void* mk_e = markov_loaded_ ? W.markov_embed : nullptr;
+    const void* mk_h = markov_loaded_ ? W.markov_head  : nullptr;
 
-    // 3. Draft LM Head (with explicit select_nacc_rows support for BOTH greedy & stochastic MTP!)
-    const void* head_w = (markov_loaded_ && W.markov_head != nullptr) ? W.markov_head : W.lm_head_w;
-    const void* lm_in  = sc.x_norm;
-    int lm_rows        = T;
-    if (args.select_nacc_rows && !args.is_prefill && args.num_reqs > 0) {
-        sybila_gather_selected_rows_bf16(
-            sc.x_norm, ar.num_accepted, sc.x_sub_out,
-            args.num_reqs, args.select_mtp_k, kHiddenSize, stream);
-        lm_in   = sc.x_sub_out;
-        lm_rows = args.num_reqs;
-    }
-
-    if (args.output_full_logits) {
-        sybila_lm_head_logits_f32(lm_in, head_w, ar.local_logits_f32, lm_rows, kHiddenSize, vocab_local, stream);
-    } else if (args.preds_out_dev != nullptr) {
-        sybila_lm_head_greedy_argmax_f32(lm_in, head_w, ar.lm_row_best,
-                                         lm_rows, kHiddenSize, vocab_local, vocab_start, stream);
-        sybila_xgmi_argmax_reduce(xp, ar.lm_row_best, args.preds_out_dev, lm_rows, sq, stream);
+    if (!args.output_full_logits) {
+        // Greedy path: base logits at ar.local_logits_f32[0 .. B*K)
+        sybila_lm_head_logits_f32(sc.x_norm, W.lm_head_w, ar.local_logits_f32,
+                                  T_q, kHiddenSize, vocab_local, stream);
+        for (int s = 0; s < K; ++s) {
+            const int32_t* prev_ptr = (s == 0) ? args.next_ids_dev : ar.mtp_step_preds;
+            sybila_dspark_markov_step(
+                ar.local_logits_f32, mk_e, mk_h,
+                prev_ptr, drafts_out, ar.lm_row_best,
+                B, K, s, kVocabSize, vocab_local, vocab_start, kMarkovRank,
+                /*commit_prev_to_drafts=*/(s > 0 ? 1 : 0),
+                /*write_logits_only=*/0, stream);
+            sybila_xgmi_argmax_reduce(xp, ar.lm_row_best, ar.mtp_step_preds, B, sq, stream);
+        }
+        // Commit final step K-1 winner from ar.mtp_step_preds -> drafts_out[:, K-1]
+        sybila_dspark_markov_step(
+            nullptr, nullptr, nullptr, ar.mtp_step_preds, drafts_out, nullptr,
+            B, K, K, kVocabSize, vocab_local, vocab_start, kMarkovRank,
+            /*commit_prev_to_drafts=*/1, /*write_logits_only=*/0, stream);
+    } else {
+        // Stochastic path (0 extra VRAM!):
+        //   base_logits at local_logits_f32 + B*vocab_local; step s biased logits copied to [0 .. B)
+        //   so sybila_gather_logits_f32(&ctx.logits_peers, ar.full_logits_f32, B) works seamlessly!
+        float* base_logits = ar.local_logits_f32 + static_cast<size_t>(B) * static_cast<size_t>(vocab_local);
+        sybila_lm_head_logits_f32(sc.x_norm, W.lm_head_w, base_logits,
+                                  T_q, kHiddenSize, vocab_local, stream);
+        const int32_t* prev_ptr = args.next_ids_dev;
+        const size_t row_bytes  = static_cast<size_t>(vocab_local) * sizeof(float);
+        for (int s = 0; s < K; ++s) {
+            sybila_dspark_markov_step(
+                base_logits, mk_e, mk_h,
+                prev_ptr, drafts_out, nullptr,
+                B, K, s, kVocabSize, vocab_local, vocab_start, kMarkovRank,
+                /*commit_prev_to_drafts=*/(s > 0 ? 1 : 0),
+                /*write_logits_only=*/1, stream);
+            (void)hipMemcpy2DAsync(
+                ar.local_logits_f32, row_bytes,
+                base_logits + static_cast<size_t>(s) * static_cast<size_t>(vocab_local),
+                static_cast<size_t>(K) * row_bytes,
+                row_bytes, static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream);
+            sybila_xgmi_barrier(xp, stream);
+            if (is_root) {
+                sybila_gather_logits_f32(&ctx.logits_peers, ar.full_logits_f32, B, stream);
+                sybila_apply_penalties_and_filter_probs(
+                    ar.full_logits_f32, ar.sampling_argmax,
+                    ar.prompt_seen_bits, ar.gen_token_counts,
+                    ar.sampling_descs, ar.step_req_slots,
+                    (s > 0) ? drafts_out : nullptr, (s > 0) ? K : 0, 0, s,
+                    B, 1, kVocabSize, stream);
+                sybila_sample_and_record_tokens(
+                    ar.full_logits_f32, ar.sampling_argmax,
+                    ar.sampling_descs, ar.step_req_slots,
+                    ar.sampling_draft_preds, ar.draft_probs_f32,
+                    /*draft_step_k=*/s, kMaxSpecK, /*gen_token_counts=*/nullptr,
+                    static_cast<uint32_t>(100 + s), B, kVocabSize, stream);
+            }
+            sybila_xgmi_barrier(xp, stream);
+            prev_ptr = ctx.arena[root].sampling_draft_preds;
+        }
+        sybila_dspark_markov_step(
+            nullptr, nullptr, nullptr, prev_ptr, drafts_out, nullptr,
+            B, K, K, kVocabSize, vocab_local, vocab_start, kMarkovRank,
+            /*commit_prev_to_drafts=*/1, /*write_logits_only=*/0, stream);
     }
 }
 
@@ -1918,17 +2964,15 @@ void Dsv41Arch::copy_kv_block_rank(GpuContext&, int rank,
         src_phys_block >= P.max_blocks || dst_phys_block >= P.max_blocks) return;
 
     for (int s = 0; s < kNumKvSources; ++s) {
-        if (!P.comp_kv[static_cast<size_t>(s)]) continue;
         const size_t bs = static_cast<size_t>((s < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize);
-        const size_t blk_bytes = bs * kKvFp8TokBytes;
-        (void)hipMemcpyAsync(P.comp_kv[static_cast<size_t>(s)] + static_cast<size_t>(dst_phys_block) * blk_bytes,
-                             P.comp_kv[static_cast<size_t>(s)] + static_cast<size_t>(src_phys_block) * blk_bytes,
-                             blk_bytes, hipMemcpyDeviceToDevice, stream);
-    }
-    for (int s = 0; s < kNumIdxSources; ++s) {
-        const size_t bs = static_cast<size_t>((s < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize);
-        const size_t v_bytes = bs * kIdxHeadDim;
-        const size_t s_bytes = bs * sizeof(float);
+        const size_t kv_bytes = bs * kKvFp8TokBytes;
+        const size_t v_bytes  = bs * kIdxHeadDim;
+        const size_t s_bytes  = bs * sizeof(float);
+        if (P.comp_kv[static_cast<size_t>(s)]) {
+            (void)hipMemcpyAsync(P.comp_kv[static_cast<size_t>(s)] + static_cast<size_t>(dst_phys_block) * kv_bytes,
+                                 P.comp_kv[static_cast<size_t>(s)] + static_cast<size_t>(src_phys_block) * kv_bytes,
+                                 kv_bytes, hipMemcpyDeviceToDevice, stream);
+        }
         if (P.idx_kv_val[static_cast<size_t>(s)]) {
             (void)hipMemcpyAsync(P.idx_kv_val[static_cast<size_t>(s)] + static_cast<size_t>(dst_phys_block) * v_bytes,
                                  P.idx_kv_val[static_cast<size_t>(s)] + static_cast<size_t>(src_phys_block) * v_bytes,
@@ -2004,20 +3048,18 @@ void Dsv41Arch::get_block_offload_slices(int rank,
     const auto& P = pools_[static_cast<size_t>(rank)];
     if (phys_block < 0 || phys_block >= P.max_blocks) return;
 
-    ptrs.reserve(kNumKvSources + 2 * kNumIdxSources);
-    sizes.reserve(kNumKvSources + 2 * kNumIdxSources);
+    ptrs.reserve(3 * kNumKvSources);
+    sizes.reserve(3 * kNumKvSources);
 
     for (int s = 0; s < kNumKvSources; ++s) {
-        if (!P.comp_kv[static_cast<size_t>(s)]) continue;
-        const size_t bs = static_cast<size_t>((s < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize);
-        const size_t blk_bytes = bs * kKvFp8TokBytes;
-        ptrs.push_back(P.comp_kv[static_cast<size_t>(s)] + static_cast<size_t>(phys_block) * blk_bytes);
-        sizes.push_back(blk_bytes);
-    }
-    for (int s = 0; s < kNumIdxSources; ++s) {
-        const size_t bs = static_cast<size_t>((s < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize);
-        const size_t v_bytes = bs * kIdxHeadDim;
-        const size_t s_bytes = bs * sizeof(float);
+        const size_t bs       = static_cast<size_t>((s < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize);
+        const size_t kv_bytes = bs * kKvFp8TokBytes;
+        const size_t v_bytes  = bs * kIdxHeadDim;
+        const size_t s_bytes  = bs * sizeof(float);
+        if (P.comp_kv[static_cast<size_t>(s)]) {
+            ptrs.push_back(P.comp_kv[static_cast<size_t>(s)] + static_cast<size_t>(phys_block) * kv_bytes);
+            sizes.push_back(kv_bytes);
+        }
         if (P.idx_kv_val[static_cast<size_t>(s)]) {
             ptrs.push_back(P.idx_kv_val[static_cast<size_t>(s)] + static_cast<size_t>(phys_block) * v_bytes);
             sizes.push_back(v_bytes);

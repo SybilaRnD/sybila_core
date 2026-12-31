@@ -215,7 +215,7 @@ __global__ void mla_compressor_r2_pool_kv_insert_kernel(
         int64_t slot = -1LL;
         if (blk_num >= 0 && blk_num < bt_stride && block_table != nullptr) {
             const int32_t phys_blk = block_table[int64_t(r) * bt_stride + blk_num];
-            if (phys_blk > 0) slot = int64_t(phys_blk) * block_size + blk_rem;
+            if (phys_blk >= 0) slot = int64_t(phys_blk) * block_size + blk_rem;
         }
         out_comp_slots[t] = slot;
         s_slot            = slot;
@@ -297,7 +297,7 @@ __global__ void mla_l20_comp_norm_slot_kv_insert_kernel(
             const int32_t rem     = int32_t(pos - blk_idx * block_size);
             if (blk_idx >= 0 && blk_idx < bt_stride) {
                 const int32_t phys = t1_block_table[int64_t(r) * bt_stride + blk_idx];
-                if (phys > 0) slot = int64_t(phys) * block_size + rem;
+                if (phys >= 0) slot = int64_t(phys) * block_size + rem;
             }
         }
         out_comp_slots[t] = slot;
@@ -1174,6 +1174,345 @@ __global__ void mla_qrope_and_swa_insert_kernel(
     }
 }
 
+__global__ void mla_qrope_and_swa_insert_nh_kernel(
+    uint16_t*       __restrict__ q_ptr,
+    const uint16_t* __restrict__ kv_ptr,
+    uint8_t*        __restrict__ swa_cache,
+    const int64_t*  __restrict__ swa_slots,
+    const int64_t*  __restrict__ positions,
+    const float*    __restrict__ cos_sin,
+    int32_t heads_local,
+    int32_t block_size,
+    int64_t blk_stride,
+    int64_t cs_stride
+) {
+    const int t   = int(blockIdx.x);
+    const int sub = int(blockIdx.y);
+    const int tid = int(threadIdx.x); // 0..63
+
+    __shared__ float s_buf[64];
+    __shared__ float s_wave[core::kWavesPerBlock<64>];
+
+    int64_t pos = positions[t];
+    if (pos < 0) pos = 0;
+    const int pair = tid >> 1;
+    float c = 0.0f, s = 0.0f;
+    if ((q_ptr != nullptr && sub < heads_local) || sub == 7) {
+        c = cos_sin[pos * cs_stride + pair];
+        s = cos_sin[pos * cs_stride + 32 + pair];
+    }
+
+    if (q_ptr != nullptr && sub < heads_local) {
+        uint16_t* qh = q_ptr + (int64_t(t) * heads_local + sub) * 512 + 448;
+        const float x = core::bf16_to_f32(qh[tid]);
+        s_buf[tid] = x;
+        __syncthreads();
+        const float part = s_buf[tid ^ 1];
+        const float y    = (tid & 1) ? (x * c + part * s) : (x * c - part * s);
+        qh[tid]          = core::f32_to_bf16_rne(y);
+        __syncthreads();
+    }
+
+    if (sub < 8 && kv_ptr != nullptr && swa_cache != nullptr && swa_slots != nullptr) {
+        const int64_t slot_idx = swa_slots[t];
+        if (slot_idx >= 0) {
+            const int64_t blk_idx    = slot_idx / block_size;
+            const int     pos_in_blk = int(slot_idx - blk_idx * block_size);
+            uint8_t* blk_ptr  = swa_cache + blk_idx * blk_stride;
+            uint8_t* tok_data = blk_ptr + int64_t(pos_in_blk) * 576;
+            uint8_t* tok_sc   = blk_ptr + int64_t(block_size) * 576 + int64_t(pos_in_blk) * 8;
+
+            const float xv = core::bf16_to_f32(kv_ptr[int64_t(t) * 512 + sub * 64 + tid]);
+            if (sub < 7) {
+                const float am     = fmaxf(core::block_max_f32<64>(fabsf(xv), s_wave), 1.0e-4f);
+                const int   enc_i  = encode_ue8m0_ceil(am * (1.0f / 448.0f), 0);
+                const float inv_sc = __builtin_bit_cast(float, uint32_t(254 - enc_i) << 23);
+                const float scaled = fminf(fmaxf(xv * inv_sc, -448.0f), 448.0f);
+                tok_data[sub * 64 + tid] = core::f32_to_fp8_e4m3fn_rne(scaled);
+                if (tid == 0) tok_sc[sub] = uint8_t(enc_i);
+            } else {
+                s_buf[tid] = xv;
+                __syncthreads();
+                const float part = s_buf[tid ^ 1];
+                const float yv   = (tid & 1) ? (xv * c + part * s) : (xv * c - part * s);
+                reinterpret_cast<uint16_t*>(tok_data + 448)[tid] = core::f32_to_bf16_rne(yv);
+                if (tid == 0) tok_sc[7] = 0;
+            }
+        }
+    }
+}
+
+__global__ void mla_swa_ring_meta_indptr_kernel(
+    const int64_t* __restrict__ positions,
+    const int32_t* __restrict__ token_to_req,
+    int64_t*       __restrict__ out_swa_slots,
+    int32_t*       __restrict__ out_indptr,
+    int32_t*       __restrict__ out_lens,
+    int32_t num_tokens, int32_t ring_slots, int32_t window_size,
+    int32_t linear_pre_len, int32_t noncausal_qlen, int32_t block_cap
+) {
+    if (threadIdx.x != 0) return;
+    int32_t acc = 0;
+    out_indptr[0] = 0;
+    const int64_t base_pos = (linear_pre_len >= 0 && num_tokens > 0)
+        ? (positions[0] - int64_t(linear_pre_len)) : 0LL;
+    const int32_t safe_cap = (block_cap > 0) ? block_cap : 1;
+
+    for (int32_t t = 0; t < num_tokens; ++t) {
+        const int64_t pos = positions[t];
+        const int32_t req = token_to_req ? token_to_req[t] : 0;
+        int64_t slot = -1LL;
+        int32_t rlen = 0;
+        if (pos >= 0 && req >= 0) {
+            if (linear_pre_len >= 0) {
+                slot = int64_t(linear_pre_len + t);
+                int64_t start = pos - int64_t(window_size - 1);
+                if (start < base_pos) start = base_pos;
+                if (start < 0) start = 0;
+                rlen = int32_t(pos - start + 1);
+            } else if (noncausal_qlen > 0) {
+                slot = int64_t(req) * ring_slots + (pos % ring_slots);
+                const int32_t q_off = t % noncausal_qlen;
+                int64_t prefix_len = pos - int64_t(q_off);
+                if (prefix_len < 0) prefix_len = 0;
+                int32_t vis_q = (q_off < safe_cap) ? safe_cap : (q_off + 1);
+                if (vis_q > noncausal_qlen) vis_q = noncausal_qlen;
+                const int64_t start = (prefix_len > window_size) ? (prefix_len - window_size) : 0LL;
+                const int64_t end   = prefix_len + int64_t(vis_q);
+                rlen = int32_t(end - start);
+                if (rlen < 0) rlen = 0;
+            } else {
+                slot = int64_t(req) * ring_slots + (pos % ring_slots);
+                const int64_t start = (pos >= window_size - 1) ? (pos - (window_size - 1)) : 0LL;
+                rlen = int32_t(pos - start + 1);
+            }
+        }
+        if (out_swa_slots != nullptr) out_swa_slots[t] = slot;
+        if (out_lens != nullptr)      out_lens[t]      = rlen;
+        acc += rlen;
+        out_indptr[t + 1] = acc;
+    }
+}
+
+__global__ void mla_swa_ring_meta_fill_kernel(
+    const int64_t* __restrict__ positions,
+    const int32_t* __restrict__ token_to_req,
+    const int32_t* __restrict__ indptr,
+    int32_t*       __restrict__ ragged,
+    int32_t ring_slots, int32_t window_size,
+    int32_t linear_pre_len, int32_t noncausal_qlen
+) {
+    const int t   = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int base = indptr[t];
+    const int rlen = indptr[t + 1] - base;
+    if (rlen <= 0) return;
+
+    const int64_t pos = positions[t];
+    const int32_t req = token_to_req ? token_to_req[t] : 0;
+    if (linear_pre_len >= 0) {
+        const int64_t base_pos = positions[0] - int64_t(linear_pre_len);
+        int64_t start = pos - int64_t(window_size - 1);
+        if (start < base_pos) start = base_pos;
+        if (start < 0) start = 0;
+        const int32_t off0 = int32_t(start - base_pos);
+        for (int col = tid; col < rlen; col += 64) ragged[base + col] = off0 + col;
+    } else if (noncausal_qlen > 0) {
+        const int32_t q_off = t % noncausal_qlen;
+        int64_t prefix_len = pos - int64_t(q_off);
+        if (prefix_len < 0) prefix_len = 0;
+        const int64_t start = (prefix_len > window_size) ? (prefix_len - window_size) : 0LL;
+        const int32_t rbase = req * ring_slots;
+        for (int col = tid; col < rlen; col += 64) ragged[base + col] = rbase + int32_t((start + col) % ring_slots);
+    } else {
+        const int64_t start = (pos >= window_size - 1) ? (pos - (window_size - 1)) : 0LL;
+        const int32_t rbase = req * ring_slots;
+        for (int col = tid; col < rlen; col += 64) ragged[base + col] = rbase + int32_t((start + col) % ring_slots);
+    }
+}
+
+__global__ void mla_swa_ring_copy_kernel(
+    uint8_t* __restrict__ ring_cache,
+    uint8_t* __restrict__ lin_cache,
+    int32_t req_slot, int64_t start_pos, int32_t lin_offset,
+    int32_t ring_slots, int32_t block_size, int64_t blk_stride,
+    int32_t ring_to_linear
+) {
+    const int i   = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int64_t p = start_pos + i;
+    if (p < 0 || req_slot < 0) return;
+
+    const int64_t r_slot = int64_t(req_slot) * ring_slots + (p % ring_slots);
+    const int64_t l_slot = int64_t(lin_offset + i);
+    const int64_t r_blk = r_slot / block_size;
+    const int32_t r_pos = int32_t(r_slot - r_blk * block_size);
+    const int64_t l_blk = l_slot / block_size;
+    const int32_t l_pos = int32_t(l_slot - l_blk * block_size);
+
+    uint8_t* r_bp = ring_cache + r_blk * blk_stride;
+    uint8_t* l_bp = lin_cache  + l_blk * blk_stride;
+    uint32_t* r_d = reinterpret_cast<uint32_t*>(r_bp + int64_t(r_pos) * 576);
+    uint32_t* l_d = reinterpret_cast<uint32_t*>(l_bp + int64_t(l_pos) * 576);
+    uint32_t* r_s = reinterpret_cast<uint32_t*>(r_bp + int64_t(block_size) * 576 + int64_t(r_pos) * 8);
+    uint32_t* l_s = reinterpret_cast<uint32_t*>(l_bp + int64_t(block_size) * 576 + int64_t(l_pos) * 8);
+
+    if (ring_to_linear) {
+        for (int k = tid; k < 144; k += 64) l_d[k] = r_d[k];
+        if (tid < 2) l_s[tid] = r_s[tid];
+    } else {
+        for (int k = tid; k < 144; k += 64) r_d[k] = l_d[k];
+        if (tid < 2) r_s[tid] = l_s[tid];
+    }
+}
+
+__global__ void mla_dspark_prepare_inputs_kernel(
+    const int32_t* __restrict__ next_anchor_ids,
+    const int32_t* __restrict__ req_slots,
+    const int32_t* __restrict__ req_seq_lens,
+    const int64_t* __restrict__ target_positions,
+    const int32_t* __restrict__ target_tok_req_slot,
+    const int32_t* __restrict__ target_num_accepted,
+    int32_t*       __restrict__ out_draft_ids,
+    int64_t*       __restrict__ out_draft_positions,
+    int32_t*       __restrict__ out_draft_tok_req_slot,
+    int64_t*       __restrict__ out_ctx_swa_slots,
+    int32_t num_reqs, int32_t target_num_tokens, int32_t target_qlen,
+    int32_t spec_k, int32_t ring_slots, int32_t noise_token_id,
+    int32_t max_pos, int32_t is_prefill
+) {
+    const int idx = int(blockIdx.x) * 64 + int(threadIdx.x);
+    if (out_ctx_swa_slots != nullptr && idx < target_num_tokens) {
+        int64_t slot = -1LL;
+        const int32_t req = target_tok_req_slot ? target_tok_req_slot[idx] : 0;
+        const int64_t pos = target_positions ? target_positions[idx] : -1LL;
+        if (req >= 0 && pos >= 0) {
+            bool keep = true;
+            if (!is_prefill && target_qlen > 0 && target_num_accepted != nullptr) {
+                const int r     = idx / target_qlen;
+                const int q_off = idx - r * target_qlen;
+                keep = (q_off < target_num_accepted[r]);
+            }
+            if (keep) slot = int64_t(req) * ring_slots + (pos % ring_slots);
+        }
+        out_ctx_swa_slots[idx] = slot;
+    }
+    const int total_q = num_reqs * spec_k;
+    if (out_draft_ids != nullptr && idx < total_q) {
+        const int r = idx / spec_k;
+        const int q_off = idx - r * spec_k;
+        const int32_t req = req_slots ? req_slots[r] : r;
+        out_draft_ids[idx] = (q_off == 0) ? next_anchor_ids[r] : noise_token_id;
+        int64_t p = int64_t(req_seq_lens[req]) + int64_t(q_off);
+        if (max_pos > 0 && p >= max_pos) p = max_pos - 1;
+        out_draft_positions[idx]    = p;
+        out_draft_tok_req_slot[idx] = req;
+    }
+}
+
+__device__ __forceinline__ uint64_t pack_logit_id_u64_gen(float v, uint32_t global_id) {
+    if (isnan(v)) return 0ull;
+    if (v == 0.0f) v = 0.0f;
+    uint32_t u = __builtin_bit_cast(uint32_t, v);
+    uint32_t ord = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    return (static_cast<uint64_t>(ord) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - global_id);
+}
+
+__global__ void mla_dspark_markov_commit_only_kernel(
+    const int32_t* __restrict__ prev_tokens,
+    int32_t*       __restrict__ draft_tokens,
+    int32_t num_reqs, int32_t spec_k, int32_t commit_col
+) {
+    const int r = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (r < num_reqs && commit_col >= 0 && commit_col < spec_k) {
+        draft_tokens[r * spec_k + commit_col] = prev_tokens[r];
+    }
+}
+
+__global__ void mla_dspark_markov_step_kernel(
+    float*          __restrict__ local_logits_f32,
+    const uint16_t* __restrict__ markov_embed_bf16,
+    const uint16_t* __restrict__ markov_head_bf16,
+    const int32_t*  __restrict__ prev_tokens,
+    int32_t*        __restrict__ draft_tokens,
+    uint64_t*       __restrict__ row_best_u64,
+    int32_t num_reqs, int32_t spec_k, int32_t step_idx,
+    int32_t vocab_size, int32_t vocab_local, int32_t vocab_offset,
+    int32_t markov_rank, int32_t commit_prev_to_drafts, int32_t write_logits_only
+) {
+    const int r    = int(blockIdx.x);
+    const int blk  = int(blockIdx.y);
+    const int nblk = int(gridDim.y);
+    const int tid  = int(threadIdx.x);
+    if (r >= num_reqs) return;
+
+    __shared__ float s_w1[256];
+    __shared__ uint64_t s_best[256];
+
+    int32_t prev_tok = prev_tokens[r];
+    if (commit_prev_to_drafts && step_idx > 0 && blk == 0 && tid == 0 && draft_tokens != nullptr) {
+        draft_tokens[r * spec_k + (step_idx - 1)] = prev_tok;
+    }
+    if (prev_tok < 0 || prev_tok >= vocab_size) prev_tok = 0;
+
+    const bool has_markov = (markov_embed_bf16 != nullptr && markov_head_bf16 != nullptr && markov_rank > 0 && markov_rank <= 256);
+    if (has_markov && tid < markov_rank) {
+        s_w1[tid] = core::bf16_to_f32(markov_embed_bf16[int64_t(prev_tok) * markov_rank + tid]);
+    }
+    __syncthreads();
+
+    float* row_logits = local_logits_f32 + int64_t(r * spec_k + step_idx) * vocab_local;
+    uint64_t best = 0ull;
+    for (int v = blk * 256 + tid; v < vocab_local; v += nblk * 256) {
+        float sc = row_logits[v];
+        if (has_markov) {
+            const uint16_t* w2_row = markov_head_bf16 + int64_t(v) * markov_rank;
+            float dot = 0.0f;
+            for (int k = 0; k < markov_rank; ++k) dot = fmaf(core::bf16_to_f32(w2_row[k]), s_w1[k], dot);
+            const float bias = core::bf16_to_f32(core::f32_to_bf16_rne(dot));
+            sc = core::bf16_to_f32(core::f32_to_bf16_rne(sc + bias));
+        }
+        if (write_logits_only) {
+            row_logits[v] = sc;
+        } else {
+            const uint64_t cand = pack_logit_id_u64_gen(sc, uint32_t(vocab_offset + v));
+            if (cand > best) best = cand;
+        }
+    }
+
+    if (!write_logits_only && row_best_u64 != nullptr) {
+        s_best[tid] = best;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off && s_best[tid + off] > s_best[tid]) s_best[tid] = s_best[tid + off];
+            __syncthreads();
+        }
+        if (tid == 0 && s_best[0] > 0ull) {
+            atomicMax(reinterpret_cast<unsigned long long*>(&row_best_u64[r]),
+                      static_cast<unsigned long long>(s_best[0]));
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void mla_gather_batch_bt_kernel(
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ req_slots,
+    int32_t*       __restrict__ out_batch_bt,
+    int32_t bt_stride, int32_t copy_cols
+) {
+    const int r   = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int32_t req = req_slots ? req_slots[r] : r;
+    int32_t* dst = out_batch_bt + int64_t(r) * bt_stride;
+    if (req < 0 || block_table == nullptr) {
+        for (int c = tid; c < copy_cols; c += 256) dst[c] = -1;
+        return;
+    }
+    const int32_t* src = block_table + int64_t(req) * bt_stride;
+    for (int c = tid; c < copy_cols; c += 256) dst[c] = src[c];
+}
+
 } // namespace detail_mla
 
 void sybila_mla_compressor_r2_pool_kv_insert(
@@ -1509,6 +1848,172 @@ void sybila_mla_qrope_swa_insert(
             reinterpret_cast<uint8_t*>(swa_cache),
             swa_slots, positions, cos_sin,
             block_size, blk_stride, cs_stride);
+}
+
+void sybila_mla_qrope_swa_insert_nh(
+    void*          q_bf16,
+    const void*    kv_bf16,
+    void*          swa_cache,
+    const int64_t* swa_slots,
+    const int64_t* positions,
+    const float*   cos_sin,
+    int32_t        num_tokens,
+    int32_t        heads_local,
+    int32_t        block_size,
+    int64_t        blk_stride,
+    int64_t        cs_stride,
+    hipStream_t    stream
+) {
+    if (num_tokens <= 0 || block_size <= 0) return;
+    const int32_t gy = (q_bf16 != nullptr && heads_local > 8) ? heads_local : 8;
+    detail_mla::mla_qrope_and_swa_insert_nh_kernel
+        <<<dim3(static_cast<unsigned>(num_tokens), static_cast<unsigned>(gy)), dim3(64u), 0, stream>>>(
+            reinterpret_cast<uint16_t*>(q_bf16),
+            reinterpret_cast<const uint16_t*>(kv_bf16),
+            reinterpret_cast<uint8_t*>(swa_cache),
+            swa_slots, positions, cos_sin,
+            heads_local, block_size, blk_stride, cs_stride);
+}
+
+void sybila_mla_swa_ring_meta(
+    const int64_t* positions,
+    const int32_t* token_to_req,
+    int64_t*       out_swa_slots,
+    int32_t*       out_ragged,
+    int32_t*       out_indptr,
+    int32_t*       out_lens,
+    int32_t        num_tokens,
+    int32_t        ring_slots,
+    int32_t        window_size,
+    int32_t        linear_pre_len,
+    int32_t        noncausal_qlen,
+    int32_t        block_cap,
+    hipStream_t    stream
+) {
+    if (num_tokens <= 0 || ring_slots <= 0 || window_size <= 0) return;
+    detail_mla::mla_swa_ring_meta_indptr_kernel<<<dim3(1u), dim3(1u), 0, stream>>>(
+        positions, token_to_req, out_swa_slots, out_indptr, out_lens,
+        num_tokens, ring_slots, window_size, linear_pre_len, noncausal_qlen, block_cap);
+    if (out_ragged != nullptr) {
+        detail_mla::mla_swa_ring_meta_fill_kernel
+            <<<dim3(static_cast<unsigned>(num_tokens)), dim3(64u), 0, stream>>>(
+                positions, token_to_req, out_indptr, out_ragged,
+                ring_slots, window_size, linear_pre_len, noncausal_qlen);
+    }
+}
+
+void sybila_mla_swa_ring_copy(
+    void*          ring_cache,
+    void*          lin_cache,
+    int32_t        req_slot,
+    int64_t        start_pos,
+    int32_t        count,
+    int32_t        lin_offset,
+    int32_t        ring_slots,
+    int32_t        block_size,
+    int64_t        blk_stride,
+    int32_t        ring_to_linear,
+    hipStream_t    stream
+) {
+    if (count <= 0 || ring_slots <= 0 || block_size <= 0) return;
+    detail_mla::mla_swa_ring_copy_kernel
+        <<<dim3(static_cast<unsigned>(count)), dim3(64u), 0, stream>>>(
+            reinterpret_cast<uint8_t*>(ring_cache),
+            reinterpret_cast<uint8_t*>(lin_cache),
+            req_slot, start_pos, lin_offset, ring_slots, block_size, blk_stride, ring_to_linear);
+}
+
+void sybila_dspark_prepare_inputs(
+    const int32_t* next_anchor_ids,
+    const int32_t* req_slots,
+    const int32_t* req_seq_lens,
+    const int64_t* target_positions,
+    const int32_t* target_tok_req_slot,
+    const int32_t* target_num_accepted,
+    int32_t*       out_draft_ids,
+    int64_t*       out_draft_positions,
+    int32_t*       out_draft_tok_req_slot,
+    int64_t*       out_ctx_swa_slots,
+    int32_t        num_reqs,
+    int32_t        target_num_tokens,
+    int32_t        target_qlen,
+    int32_t        spec_k,
+    int32_t        ring_slots,
+    int32_t        noise_token_id,
+    int32_t        max_pos,
+    int32_t        is_prefill,
+    hipStream_t    stream
+) {
+    const int32_t total_q = (num_reqs > 0 && spec_k > 0) ? (num_reqs * spec_k) : 0;
+    const int32_t n = (target_num_tokens > total_q) ? target_num_tokens : total_q;
+    if (n <= 0 || ring_slots <= 0) return;
+    const unsigned grid = static_cast<unsigned>((n + 63) / 64);
+    detail_mla::mla_dspark_prepare_inputs_kernel<<<dim3(grid), dim3(64u), 0, stream>>>(
+        next_anchor_ids, req_slots, req_seq_lens,
+        target_positions, target_tok_req_slot, target_num_accepted,
+        out_draft_ids, out_draft_positions, out_draft_tok_req_slot, out_ctx_swa_slots,
+        num_reqs, target_num_tokens, target_qlen, spec_k, ring_slots,
+        noise_token_id, max_pos, is_prefill);
+}
+
+void sybila_dspark_markov_step(
+    float*         local_logits_f32,
+    const void*    markov_embed_bf16,
+    const void*    markov_head_bf16,
+    const int32_t* prev_tokens,
+    int32_t*       draft_tokens,
+    uint64_t*      row_best_u64,
+    int32_t        num_reqs,
+    int32_t        spec_k,
+    int32_t        step_idx,
+    int32_t        vocab_size,
+    int32_t        vocab_local,
+    int32_t        vocab_offset,
+    int32_t        markov_rank,
+    int32_t        commit_prev_to_drafts,
+    int32_t        write_logits_only,
+    hipStream_t    stream
+) {
+    if (num_reqs <= 0 || spec_k <= 0) return;
+    if (step_idx >= spec_k) {
+        if (commit_prev_to_drafts && draft_tokens != nullptr && prev_tokens != nullptr) {
+            const unsigned gr = static_cast<unsigned>((num_reqs + 255) / 256);
+            detail_mla::mla_dspark_markov_commit_only_kernel<<<dim3(gr), dim3(256u), 0, stream>>>(
+                prev_tokens, draft_tokens, num_reqs, spec_k, spec_k - 1);
+        }
+        return;
+    }
+    if (vocab_local <= 0 || local_logits_f32 == nullptr) return;
+    if (!write_logits_only && row_best_u64 != nullptr) {
+        (void)hipMemsetAsync(row_best_u64, 0, static_cast<size_t>(num_reqs) * sizeof(uint64_t), stream);
+    }
+    int32_t gy = (vocab_local + 255) / 256;
+    if (gy > 64) gy = 64;
+    if (gy < 1)  gy = 1;
+    detail_mla::mla_dspark_markov_step_kernel
+        <<<dim3(static_cast<unsigned>(num_reqs), static_cast<unsigned>(gy)), dim3(256u), 0, stream>>>(
+            local_logits_f32,
+            reinterpret_cast<const uint16_t*>(markov_embed_bf16),
+            reinterpret_cast<const uint16_t*>(markov_head_bf16),
+            prev_tokens, draft_tokens, row_best_u64,
+            num_reqs, spec_k, step_idx, vocab_size, vocab_local, vocab_offset,
+            markov_rank, commit_prev_to_drafts, write_logits_only);
+}
+
+void sybila_mla_gather_batch_bt(
+    const int32_t* block_table,
+    const int32_t* req_slots,
+    int32_t*       out_batch_bt,
+    int32_t        num_reqs,
+    int32_t        bt_stride,
+    int32_t        copy_cols,
+    hipStream_t    stream
+) {
+    if (num_reqs <= 0 || bt_stride <= 0 || copy_cols <= 0 || out_batch_bt == nullptr) return;
+    const int32_t cols = (copy_cols < bt_stride) ? copy_cols : bt_stride;
+    detail_mla::mla_gather_batch_bt_kernel
+        <<<dim3(static_cast<unsigned>(num_reqs)), dim3(256u), 0, stream>>>(
+            block_table, req_slots, out_batch_bt, bt_stride, cols);
 }
 
 } // namespace sybila::kernels::generic

@@ -691,6 +691,22 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
                                  hipMemcpyDeviceToDevice, stream);
             std::swap(ar.mtp_cur_h, ar.mtp_h_b);
         }
+    } else if (spec_k > 0 && caps.spec_mode == SpecMode::kDspark && arch_->is_spec_loaded()) {
+        // DSpark 3-layer parallel draft + Rank-256 Markov head (100% HIPGraph-safe!)
+        MtpForwardArgs dargs{};
+        dargs.num_reqs           = num_reqs;
+        dargs.num_tokens         = num_tokens;
+        dargs.next_ids_dev       = ar.next_anchor_ids;
+        dargs.h_in_dev           = arch_->final_hidden_for_spec_dev(rank);
+        dargs.positions_dev      = ar.step_positions;
+        dargs.tok_req_slot_dev   = ar.step_tok_req_slot;
+        dargs.max_ctx_len        = max_step_ctx;
+        dargs.preds_out_dev      = ar.draft_tokens;
+        dargs.output_full_logits = stochastic_mode;
+        dargs.select_mtp_k       = spec_k;
+        dargs.is_prefill         = false;
+        dargs.graph_capture_mode = graph_capture;
+        arch_->forward_mtp_rank(ctx_, rank, dargs);
     }
 
     if (stochastic_mode && is_root) {
@@ -838,7 +854,10 @@ GenerateResult SybilaEngine::generate_batch_impl(
     const bool has_mm = (mm != nullptr && !mm->empty() && B == 1);
     const bool has_mrope = (has_mm && caps.supports_mrope && !mm->mrope_pos_3d.empty());
     const int64_t rope_delta = has_mrope ? mm->mrope_delta : 0;
-    const bool do_mtp = (K > 0 && caps.spec_mode == SpecMode::kMtp && arch_->is_spec_loaded());
+    const bool do_mtp    = (K > 0 && caps.spec_mode == SpecMode::kMtp && arch_->is_spec_loaded());
+    const bool do_dspark = (K > 0 && caps.spec_mode == SpecMode::kDspark && arch_->is_spec_loaded());
+    std::vector<int32_t> h_dspark_init_drafts(static_cast<size_t>(B * std::max(K, 1)), 0);
+    std::vector<int32_t> h_pf_lens(static_cast<size_t>(B), 0);
     const int  root   = ctx_.last_stage_root();
     const int  last_s = ctx_.pp_size - 1;
 
@@ -850,6 +869,7 @@ GenerateResult SybilaEngine::generate_batch_impl(
         }
         const int P = std::min(static_cast<int>(prompt.size()), ctx_.cfg.max_seq_len - 1);
         prompt.resize(static_cast<size_t>(P));
+        h_pf_lens[static_cast<size_t>(r)] = P;
 
         // Radix PrefixCache lookup
         PrefixMatchResult hit;
@@ -942,6 +962,29 @@ GenerateResult SybilaEngine::generate_batch_impl(
             };
 
             auto run_pf_mtp_last_stage = [&](int rank) {
+                if (do_dspark) {
+                    auto& ar = ctx_.arena[rank];
+                    const hipStream_t st = ctx_.main_streams[rank];
+                    if (is_last) {
+                        (void)hipMemcpyAsync(arch_->req_seq_lens_dev(rank) + r,
+                                             &h_pf_lens[static_cast<size_t>(r)], sizeof(int32_t),
+                                             hipMemcpyHostToDevice, st);
+                    }
+                    MtpForwardArgs dargs{};
+                    dargs.num_reqs                = 1;
+                    dargs.num_tokens              = clen;
+                    dargs.next_ids_dev            = is_last ? ar.pred_tokens : nullptr;
+                    dargs.h_in_dev                = arch_->final_hidden_for_spec_dev(rank);
+                    dargs.positions_dev           = ar.step_positions;
+                    dargs.tok_req_slot_dev        = ar.step_tok_req_slot;
+                    dargs.max_ctx_len             = chunk_end;
+                    dargs.preds_out_dev           = is_last ? ar.draft_tokens : nullptr;
+                    dargs.single_prefill_req_slot = r;
+                    dargs.select_mtp_k            = is_last ? K : 0;
+                    dargs.is_prefill              = true;
+                    arch_->forward_mtp_rank(ctx_, rank, dargs);
+                    return;
+                }
                 if (!do_mtp) return;
                 auto& ar = ctx_.arena[rank];
                 const hipStream_t st = ctx_.main_streams[rank];
@@ -1027,6 +1070,11 @@ GenerateResult SybilaEngine::generate_batch_impl(
                                      hipMemcpyDeviceToDevice, st);
             };
 
+            if (arch_->needs_host_step_prep()) {
+                arch_->prepare_host_step(ctx_, prompt.data() + pos, h_pos.data(),
+                                         h_treq.data(), clen, /*use_dec_streams=*/false);
+            }
+
             if (!ctx_.is_pp_enabled()) {
                 // Pure-TP fast path (pp_size == 1, 0 overhead!)
                 ctx_.parallel_for_ranks([&](int rank) {
@@ -1039,7 +1087,7 @@ GenerateResult SybilaEngine::generate_batch_impl(
                     targs.qlen_uniform            = 0;
                     targs.max_ctx_len             = chunk_end;
                     targs.prefill_mode            = pf_mode;
-                    targs.capture_h_for_spec      = do_mtp;
+                    targs.capture_h_for_spec      = (do_mtp || do_dspark);
                     targs.run_lm_head             = is_last;
                     targs.lm_head_tok_offset      = is_last ? (clen - 1) : 0;
                     targs.lm_head_num_toks        = is_last ? 1 : 0;
@@ -1072,7 +1120,7 @@ GenerateResult SybilaEngine::generate_batch_impl(
                         targs.qlen_uniform            = 0;
                         targs.max_ctx_len             = chunk_end;
                         targs.prefill_mode            = pf_mode;
-                        targs.capture_h_for_spec      = (do_mtp && is_last_st);
+                        targs.capture_h_for_spec      = ((do_mtp || do_dspark) && is_last_st);
                         targs.run_lm_head             = (is_last && is_last_st);
                         targs.lm_head_tok_offset      = (is_last && is_last_st) ? (clen - 1) : 0;
                         targs.lm_head_num_toks        = (is_last && is_last_st) ? 1 : 0;
@@ -1105,11 +1153,17 @@ GenerateResult SybilaEngine::generate_batch_impl(
         }
         cur_committed_slots[static_cast<size_t>(r)] = cslot;
 
-        // Read back first greedy token for request r from last_stage_root
+        // Read back first greedy token (and initial DSpark drafts if enabled) from last_stage_root
         int32_t tok0 = 0;
         (void)hipSetDevice(ctx_.cfg.device_ids[static_cast<size_t>(root)]);
         (void)hipMemcpyAsync(&tok0, ctx_.arena[root].pred_tokens, sizeof(int32_t),
                              hipMemcpyDeviceToHost, ctx_.main_streams[root]);
+        if (do_dspark) {
+            (void)hipMemcpyAsync(h_dspark_init_drafts.data() + static_cast<size_t>(r * K),
+                                 ctx_.arena[root].draft_tokens,
+                                 static_cast<size_t>(K) * sizeof(int32_t),
+                                 hipMemcpyDeviceToHost, ctx_.main_streams[root]);
+        }
         (void)hipStreamSynchronize(ctx_.main_streams[root]);
 
         first_tokens[static_cast<size_t>(r)] = tok0;
@@ -1154,6 +1208,12 @@ GenerateResult SybilaEngine::generate_batch_impl(
         ensure_req_kv_capacity(r, compute_tight_kv_target_len(c, K, ctx_.cfg.max_seq_len),
                                hit_entries[static_cast<size_t>(r)]);
         h_init_ids[static_cast<size_t>(r * (K + 1))] = first_tokens[static_cast<size_t>(r)];
+        if (do_dspark) {
+            for (int dk = 0; dk < K; ++dk) {
+                h_init_ids[static_cast<size_t>(r * (K + 1) + 1 + dk)] =
+                    h_dspark_init_drafts[static_cast<size_t>(r * K + dk)];
+            }
+        }
         for (int j = 0; j <= K; ++j) {
             h_init_pos[static_cast<size_t>(r * (K + 1) + j)]  = static_cast<int64_t>(c + j);
             h_init_kv[static_cast<size_t>(r * (K + 1) + j)]   = phys_kv_slot(kv_pool_, r, c + j);
@@ -1280,6 +1340,13 @@ GenerateResult SybilaEngine::generate_batch_impl(
     });
 
     // 3. Multi-Step Burst Decode Loop (Unified Single-HIPGraph!)
+    const bool needs_host_prep = arch_->needs_host_step_prep();
+    std::vector<int32_t> h_cur_ids   = h_init_ids;
+    std::vector<int64_t> h_cur_pos   = h_init_pos;
+    std::vector<int32_t> h_cur_treq  = h_init_treq;
+    std::vector<int32_t> last_emitted = first_tokens;
+    std::vector<int32_t> h_step_drafts(static_cast<size_t>(B * std::max(K, 1)), 0);
+
     const auto t_dec_start = std::chrono::steady_clock::now();
     uint64_t consumed_seq = 0ULL;
     int decode_tokens_gen = 0;
@@ -1305,7 +1372,7 @@ GenerateResult SybilaEngine::generate_batch_impl(
 
         // Compute burst_cap safely BEFORE crossing max_new_tokens, sparse budget, or KV blocks!
         const int max_per_step = K + 1;
-        int burst_cap = std::min(ctx_.cfg.burst_steps, kRingDepth);
+        int burst_cap = needs_host_prep ? 1 : std::min(ctx_.cfg.burst_steps, kRingDepth);
         burst_cap = std::min(burst_cap, std::max(1, min_rem_gen / max_per_step));
         burst_cap = std::min(burst_cap, std::max(1, min_rem_kv / max_per_step));
 
@@ -1342,6 +1409,10 @@ GenerateResult SybilaEngine::generate_batch_impl(
 
         const bool use_graph = ctx_.cfg.enable_hipgraph && !ctx_.cfg.profile_stages;
         const bool use_dec_st = ctx_.cfg.enable_track_a_cumask && ctx_.track_a_streams_ready;
+        if (needs_host_prep) {
+            arch_->prepare_host_step(ctx_, h_cur_ids.data(), h_cur_pos.data(),
+                                     h_cur_treq.data(), B * max_per_step, use_dec_st);
+        }
         for (int step_b = 0; step_b < burst_cap; ++step_b) {
             const int step_ctx = compute_max_step_ctx(max_c + step_b * max_per_step, K);
             if (!ctx_.is_pp_enabled()) {
@@ -1417,11 +1488,17 @@ GenerateResult SybilaEngine::generate_batch_impl(
             decode_steps += 1;
 
             for (int r = 0; r < B; ++r) {
-                if (res.finish_reasons[static_cast<size_t>(r)] != FinishReason::kRunning) continue;
                 const int nacc = std::clamp(r_nacc[r], 1, K + 1);
+                if (res.finish_reasons[static_cast<size_t>(r)] != FinishReason::kRunning) {
+                    cur_seq_lens[static_cast<size_t>(r)] += nacc;
+                    last_emitted[static_cast<size_t>(r)] =
+                        r_toks[static_cast<size_t>(r) * static_cast<size_t>(kMaxSpecK + 1) + (nacc - 1)];
+                    continue;
+                }
                 cur_seq_lens[static_cast<size_t>(r)] += nacc;
                 for (int j = 0; j < nacc; ++j) {
                     const int32_t tok = r_toks[static_cast<size_t>(r) * static_cast<size_t>(kMaxSpecK + 1) + j];
+                    last_emitted[static_cast<size_t>(r)] = tok;
                     res.output_tokens[static_cast<size_t>(r)].push_back(tok);
                     res.total_tokens += 1;
                     decode_tokens_gen += 1;
@@ -1443,6 +1520,32 @@ GenerateResult SybilaEngine::generate_batch_impl(
             }
         }
         consumed_seq = target_seq;
+
+        if (needs_host_prep) {
+            if (K > 0) {
+                (void)hipSetDevice(ctx_.cfg.device_ids[static_cast<size_t>(root)]);
+                const hipStream_t dec_st0 =
+                    (use_dec_st && ctx_.main_dec_streams[root])
+                        ? ctx_.main_dec_streams[root]
+                        : ctx_.main_streams[root];
+                (void)hipMemcpyAsync(h_step_drafts.data(), ctx_.arena[root].draft_tokens,
+                                     static_cast<size_t>(B * K) * sizeof(int32_t),
+                                     hipMemcpyDeviceToHost, dec_st0);
+                (void)hipStreamSynchronize(dec_st0);
+            }
+            for (int r = 0; r < B; ++r) {
+                const int c = cur_seq_lens[static_cast<size_t>(r)];
+                h_cur_ids[static_cast<size_t>(r * max_per_step)] = last_emitted[static_cast<size_t>(r)];
+                for (int dk = 0; dk < K; ++dk) {
+                    h_cur_ids[static_cast<size_t>(r * max_per_step + 1 + dk)] =
+                        h_step_drafts[static_cast<size_t>(r * K + dk)];
+                }
+                for (int j = 0; j < max_per_step; ++j) {
+                    h_cur_pos[static_cast<size_t>(r * max_per_step + j)]  = static_cast<int64_t>(c + j);
+                    h_cur_treq[static_cast<size_t>(r * max_per_step + j)] = r;
+                }
+            }
+        }
     }
 
     // Drain any in-flight rank 1..TP-1 tail work cleanly before releasing active KV blocks!

@@ -1715,6 +1715,102 @@ void sybila_mla_qrope_swa_insert(
     hipStream_t    stream
 );
 
+void sybila_mla_qrope_swa_insert_nh(
+    void*          q_bf16,
+    const void*    kv_bf16,
+    void*          swa_cache,
+    const int64_t* swa_slots,
+    const int64_t* positions,
+    const float*   cos_sin,
+    int32_t        num_tokens,
+    int32_t        heads_local,
+    int32_t        block_size,
+    int64_t        blk_stride,
+    int64_t        cs_stride,
+    hipStream_t    stream
+);
+
+void sybila_mla_swa_ring_meta(
+    const int64_t* positions,
+    const int32_t* token_to_req,
+    int64_t*       out_swa_slots,
+    int32_t*       out_ragged,
+    int32_t*       out_indptr,
+    int32_t*       out_lens,
+    int32_t        num_tokens,
+    int32_t        ring_slots,
+    int32_t        window_size,
+    int32_t        linear_pre_len,
+    int32_t        noncausal_qlen,
+    int32_t        block_cap,
+    hipStream_t    stream
+);
+
+void sybila_mla_swa_ring_copy(
+    void*          ring_cache,
+    void*          lin_cache,
+    int32_t        req_slot,
+    int64_t        start_pos,
+    int32_t        count,
+    int32_t        lin_offset,
+    int32_t        ring_slots,
+    int32_t        block_size,
+    int64_t        blk_stride,
+    int32_t        ring_to_linear,
+    hipStream_t    stream
+);
+
+void sybila_mla_gather_batch_bt(
+    const int32_t* block_table,
+    const int32_t* req_slots,
+    int32_t*       out_batch_bt,
+    int32_t        num_reqs,
+    int32_t        bt_stride,
+    int32_t        copy_cols,
+    hipStream_t    stream
+);
+
+void sybila_dspark_prepare_inputs(
+    const int32_t* next_anchor_ids,
+    const int32_t* req_slots,
+    const int32_t* req_seq_lens,
+    const int64_t* target_positions,
+    const int32_t* target_tok_req_slot,
+    const int32_t* target_num_accepted,
+    int32_t*       out_draft_ids,
+    int64_t*       out_draft_positions,
+    int32_t*       out_draft_tok_req_slot,
+    int64_t*       out_ctx_swa_slots,
+    int32_t        num_reqs,
+    int32_t        target_num_tokens,
+    int32_t        target_qlen,
+    int32_t        spec_k,
+    int32_t        ring_slots,
+    int32_t        noise_token_id,
+    int32_t        max_pos,
+    int32_t        is_prefill,
+    hipStream_t    stream
+);
+
+void sybila_dspark_markov_step(
+    float*         local_logits_f32,
+    const void*    markov_embed_bf16,
+    const void*    markov_head_bf16,
+    const int32_t* prev_tokens,
+    int32_t*       draft_tokens,
+    uint64_t*      row_best_u64,
+    int32_t        num_reqs,
+    int32_t        spec_k,
+    int32_t        step_idx,
+    int32_t        vocab_size,
+    int32_t        vocab_local,
+    int32_t        vocab_offset,
+    int32_t        markov_rank,
+    int32_t        commit_prev_to_drafts,
+    int32_t        write_logits_only,
+    hipStream_t    stream
+);
+
 void sybila_engram_gate_local(
     const void* residual_4h_bf16,
     const void* kv_local_bf16,

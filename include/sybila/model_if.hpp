@@ -124,6 +124,20 @@ public:
     virtual void forward_target_rank(GpuContext& ctx, int rank, const TargetForwardArgs& args) = 0;
     virtual void forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs& args) = 0;
 
+    // Optional host-side per-step prep (e.g. DSV4.1 Engram CPU N-gram gather into fixed GPU
+    // staging buffers BEFORE HIPGraph launch, so HIPGraph stays 100% sync-free & exact!).
+    virtual bool needs_host_step_prep() const { return false; }
+    virtual void prepare_host_step(GpuContext& ctx,
+                                   const int32_t* input_ids,
+                                   const int64_t* positions,
+                                   const int32_t* tok_req_slots,
+                                   int num_tokens,
+                                   bool use_dec_streams,
+                                   int target_stage = -1) {
+        (void)ctx; (void)input_ids; (void)positions; (void)tok_req_slots;
+        (void)num_tokens; (void)use_dec_streams; (void)target_stage;
+    }
+
     // Recurrent state & PrefixCache boundary block operations (per rank)
     virtual void reset_req_recurrent_state_rank(GpuContext& ctx, int rank, int req_slot,
                                                 hipStream_t stream) = 0;

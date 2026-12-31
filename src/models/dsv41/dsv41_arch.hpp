@@ -19,17 +19,19 @@ namespace sybila {
 // ============================================================================
 // DeepSeek-V4.1-Flash Model Architecture Backend (Dsv41Arch : IModelArch)
 //
-// Features & Baked-in Audit Fixes:
-//   - 40 Target layers + 3 DSpark parallel draft layers + optional Markov head
-//   - 4-stream mHC residual highway (Sinkhorn prenorm + fused xGMI AR combine)
-//   - MLA-Sparse Attention (64 heads, hd=512, q_lora=1536, kv_lora=512, o_lora=3072)
-//   - 4 KV-source layers {2,8,14,20} (r=2 on {2,8,14}, r=1 on {20}) + 8 Index-source
-//     layers {2,8,14,20,24,28,32,36} + SWA window=128 (fp8_ds_mla 584 B/tok)
-//   - Clamped SwiGLU (swiglu_limit = 10.0f) on BOTH shared expert & 384 MXFP4 routed experts
-//   - Thread-safe Dsv41EngramHost (mutex held across BOTH set_token_map mutations & reads!)
-//   - Sliding-K v21 adaptive speculative K controller (per-req dual-timescale hazard + CUSUM)
-//   - Optional Track-A-v2 / Level-3 HSACO fast-path loader (clean fallback to libsybila_kernels)
-//   - Full PrefixCache snapshot/restore + /dev/shm ARC offload slice descriptors
+// Verified Silicon Architecture (TP1/2/4/8 & Hybrid PP x TP):
+//   - 40 Target layers + 3 DSpark parallel draft layers + Rank-256 Markov head
+//   - 4-stream mHC residual highway (20-iter Sinkhorn prenorm + fused xGMI AR combine)
+//   - MLA-Sparse Attention (64 heads, hd=512, q_lora=1280, kv_lora=512,
+//     grouped wo_a 8x[1024,4096], wo_b [5120,8192])
+//   - 4 KV-source & Index-K layers {2,8,14,20} (r=2 on {2,8,14}, r=1 on {20}) +
+//     8 Index-Q layers {2,8,14,20,24,28,32,36} (L24..36 share L20 idx_k_cache!) +
+//     circular SWA window=128 (fp8_ds_mla 584 B/tok) + linear long-prefill SWA buffer
+//   - Exact YaRN compressed RoPE (theta=160000, factor=16) on L2..39; base 10000 on L0..1 & DSpark
+//   - Clamped SwiGLU (swiglu_limit = 10.0f) on BOTH shared expert (2304) &
+//     384 MXFP4 routed experts (topk=6, inter=2304; DSpark: 128 experts, topk=3, inter=2304)
+//   - Zero-copy mmap FP8+UE8M0 EngramHost (L1 & L14, 0 GiB extra RAM, <1 ms boot!)
+//   - WAR-safe Hybrid PP x TP handoff (residual_4h + ffn_pre + topk_ragged/indptr in pp_act)
 // ============================================================================
 
 class Dsv41Arch final : public IModelArch {
@@ -42,14 +44,20 @@ public:
     static constexpr int kVocabSize        = 129280;
     static constexpr int kNumHeads         = 64;
     static constexpr int kHeadDim          = 512;
-    static constexpr int kQLoraRank        = 1536;
+    static constexpr int kQLoraRank        = 1280;
     static constexpr int kKvLoraRank       = 512;
-    static constexpr int kOLoraRank        = 3072;
+    static constexpr int kOGroups          = 8;
+    static constexpr int kOLoraPerGroup    = 1024;
+    static constexpr int kOLoraRank        = kOGroups * kOLoraPerGroup; // 8192
     static constexpr int kRopeDim          = 64;
     static constexpr int kNumExperts       = 384;
-    static constexpr int kTopKExperts      = 8;
-    static constexpr int kMoeInterSize     = 1024;
-    static constexpr int kSharedInterSize  = 2048;
+    static constexpr int kTopKExperts      = 6;
+    static constexpr int kMoeInterSize     = 2304;
+    static constexpr int kSharedInterSize  = 2304;
+    static constexpr int kDraftExperts     = 128;
+    static constexpr int kDraftTopK        = 3;
+    static constexpr int kDraftBlockCap    = 5;
+    static constexpr int kMarkovRank       = 256;
     static constexpr int kSwaWindow        = 128;
     static constexpr int kSparseTopK       = 512;
     static constexpr int kNumKvSources     = 4; // L2, L8, L14 (r=2), L20 (r=1)
@@ -58,6 +66,11 @@ public:
     static constexpr int kIdxHeads         = 32;
     static constexpr int kIdxHeadDim       = 128;
     static constexpr int kNumEngramLayers  = 2; // L1, L14
+    static constexpr int kEngramMaxNgram   = 4;
+    static constexpr int kEngramHeads      = 8;
+    static constexpr int kEngramHashCols   = (kEngramMaxNgram - 1) * kEngramHeads; // 24
+    static constexpr int kEngramHeadDim    = 256;
+    static constexpr int kEngramLookupDim  = kEngramHashCols * kEngramHeadDim; // 6144
     static constexpr int kEngramWidth      = 640;
     static constexpr int kEngramSendStride = 656; // 640 BF16 val + 8 FP32 partials (16 BF16)
     static constexpr int kKvFp8TokBytes    = 584; // 576 data + 8 UE8M0 scales
@@ -66,17 +79,27 @@ public:
     static constexpr int kCompR1BlockSize  = 64;
     static constexpr int kTailRingSlots    = 16;
     static constexpr int kNoiseTokenId     = 128799;
+    static constexpr int kSinkhornIters    = 20;
 
-    static constexpr float  kRmsEps        = 1.0e-6f;
+    // WAR-safe PP handoff payload per token (BF16 elements):
+    //   [0 .. 20480): residual_4h (40960 B/tok)
+    //   + 8 BF16 (16 B/tok): ffn_pre [4 FP32]
+    //   + 1024 BF16 (2048 B/tok): topk_ragged [<=512 int32]
+    //   + 8 BF16 (16 B/tok): topk_indptr [(T+1) int32 <= 8*T B for T>=1]
+    static constexpr int kPpActDimBf16     = kMhcTotalDim + 1040; // 21520 BF16 = 43040 B/tok
+
+    static constexpr float  kRmsEps        = 1.0e-20f;
+    static constexpr float  kHcEps         = 1.0e-6f;
     static constexpr float  kRoutedScale   = 1.5f;
     static constexpr float  kSwigluLimit   = 10.0f;
     static constexpr float  kAttnScale     = 0.04419417382415922f; // 1 / sqrt(512)
-    static constexpr double kRopeTheta     = 100000.0;
+    static constexpr double kSwaRopeTheta  = 10000.0;
+    static constexpr double kCompRopeTheta = 160000.0;
 
-    static constexpr int kKvSourceLayers[kNumKvSources]   = {2, 8, 14, 20};
-    static constexpr int kIdxSourceLayers[kNumIdxSources] = {2, 8, 14, 20, 24, 28, 32, 36};
+    static constexpr int kKvSourceLayers[kNumKvSources]    = {2, 8, 14, 20};
+    static constexpr int kIdxSourceLayers[kNumIdxSources]  = {2, 8, 14, 20, 24, 28, 32, 36};
     static constexpr int kEngramLayerIds[kNumEngramLayers] = {1, 14};
-    static constexpr int kAuxCaptureLayers[3]             = {2, 19, 39};
+    static constexpr int kAuxCaptureLayers[3]              = {37, 38, 39};
 
     static constexpr int kv_source_index(int layer) noexcept {
         for (int i = 0; i < kNumKvSources; ++i) {
@@ -95,10 +118,12 @@ public:
         if (layer == 14) return 1;
         return -1;
     }
-    static constexpr int aux_capture_slot(int layer) noexcept {
-        if (layer == 2)  return 0;
-        if (layer == 19) return 1;
-        if (layer == 39) return 2;
+    // Aux capture happens after FFN of layer l when next_L = l + 1 in {37, 38, 39}
+    static constexpr int aux_capture_slot_after_layer(int layer) noexcept {
+        const int next_l = layer + 1;
+        if (next_l == 37) return 0;
+        if (next_l == 38) return 1;
+        if (next_l == 39) return 2;
         return -1;
     }
     static constexpr int consumer_kv_src(int layer) noexcept {
@@ -119,31 +144,55 @@ public:
         if (layer < 36) return 6;
         return 7;
     }
+    static constexpr bool uses_comp_rope(int layer) noexcept {
+        return layer >= 2;
+    }
 
-    // Thread-safe Engram Host Table & History Controller (Audit Fix: single mutex across ALL reads & writes!)
+    // Zero-Copy mmap FP8+UE8M0 Engram Host Controller (0 GiB extra RAM, <1 ms boot, thread-safe!)
     struct EngramHost {
-        struct LayerTable {
-            std::vector<uint16_t> embed_bf16; // host-resident [rows, dim] BF16
-            int64_t rows = 0;
-            int32_t dim  = 0;
-            int32_t num_heads = 8;
+        struct MmapSlice {
+            int      fd         = -1;
+            void*    map_base   = nullptr;
+            size_t   map_bytes  = 0;
+            uint64_t data_off   = 0;
+            int64_t  rows       = 0;
+            int32_t  cols       = 0;
+
+            const uint8_t* data() const noexcept {
+                return map_base ? (static_cast<const uint8_t*>(map_base) + data_off) : nullptr;
+            }
+            void close();
         };
 
-        void set_token_map(const std::vector<int32_t>& token_map, int32_t pad_id);
+        struct LayerTable {
+            MmapSlice w_fp8;
+            MmapSlice s_e8m0;
+            int64_t   rows = 0;
+            int64_t   primes[kEngramHashCols]  = {};
+            int64_t   offsets[kEngramHashCols] = {};
+            int64_t   mults[kEngramMaxNgram]   = {};
+        };
+
+        ~EngramHost();
+        void close_all();
+        void init_layout(const Dsv41Params& dcfg);
+        bool load_token_map_file(const std::string& path);
+        void set_token_map(const std::vector<int32_t>& token_map, int32_t pad_raw_id);
         void reset_request(int req_slot);
-        void record_tokens(int req_slot, const int32_t* token_ids, int count);
         void gather_layer_host(int engram_idx,
                                const int32_t* tok_ids,
+                               const int64_t* positions,
                                const int32_t* tok_req_slots,
                                int num_tokens,
                                uint16_t* out_bf16,
-                               uint8_t* out_mask) const;
+                               uint8_t* out_mask);
         bool ready() const;
 
         mutable std::mutex mu_;
         std::vector<int32_t> token_map_;
-        int32_t pad_compressed_id_ = 0;
-        bool token_map_ready_ = false;
+        int32_t pad_raw_id_        = 2;
+        int32_t pad_compressed_id_ = 2;
+        bool token_map_ready_      = false;
         std::array<LayerTable, kNumEngramLayers> tables_{};
         std::unordered_map<int, std::vector<int32_t>> req_history_;
     };
@@ -201,6 +250,14 @@ public:
 
     void forward_target_rank(GpuContext& ctx, int rank, const TargetForwardArgs& args) override;
     void forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs& args) override;
+    bool needs_host_step_prep() const override { return engram_loaded_; }
+    void prepare_host_step(GpuContext& ctx,
+                           const int32_t* input_ids,
+                           const int64_t* positions,
+                           const int32_t* tok_req_slots,
+                           int num_tokens,
+                           bool use_dec_streams,
+                           int target_stage = -1) override;
 
     void reset_req_recurrent_state_rank(GpuContext& ctx, int rank, int req_slot,
                                         hipStream_t stream) override;
@@ -230,10 +287,10 @@ public:
 private:
     struct Mxfp8Weight {
         uint8_t* w     = nullptr; // [N, K] E4M3FN
-        uint8_t* scale = nullptr; // [N/32, K/32] or [N, K/32] UE8M0
+        uint8_t* scale = nullptr; // [N, K/32] UE8M0 (expanded from 2D [N/32, K/32])
         int32_t  N     = 0;
         int32_t  K     = 0;
-        bool     block2d = true;
+        bool     block2d = false;
     };
 
     struct MhcWeights {
@@ -243,37 +300,37 @@ private:
     };
 
     struct CompressorWeights {
-        void* wkv   = nullptr; // [512, 512] BF16
-        void* wgate = nullptr; // [512, 512] BF16 (r=2 only)
-        void* norm  = nullptr; // [512] BF16
-        bool  is_r2 = false;
+        void* wkv_wgate = nullptr; // r=2: [1024, 5120] BF16 stacked [wkv;wgate]; r=1 (L20): [512, 5120] BF16
+        void* norm      = nullptr; // [512] BF16
+        bool  is_r2     = false;
     };
 
     struct IndexerWeights {
-        void* wq_b         = nullptr; // [4096, 1536] BF16
-        void* weights_proj = nullptr; // [32, 5120] BF16
-        void* wk           = nullptr; // [128, 512] BF16 (only on KV-source layers)
-        void* k_norm       = nullptr; // [128] BF16 (only on KV-source layers)
+        Mxfp8Weight wq_b{};            // [4096, 1280] MXFP8
+        void*       weights_proj = nullptr; // [32, 5120] BF16
+        void*       wk           = nullptr; // [128, 512] BF16 (KV-source layers L2,8,14,20 only)
+        void*       k_norm       = nullptr; // [128] BF16 (KV-source layers L2,8,14,20 only)
     };
 
     struct EngramGpuWeights {
-        void* wkv      = nullptr; // [5 * 640, embed_dim] BF16 (sharded per TP rank)
-        void* q_weight = nullptr; // [4, 5120] BF16
-        void* k_weight = nullptr; // [4, 5120] BF16
-        int32_t embed_dim = 0;
+        std::array<Mxfp8Weight, 8> wkv_grps{}; // 8/tp groups, each [3200, 6144] MXFP8 (5x640 strided!)
+        int32_t                    wkv_num_grps = 1;
+        void*                      q_weight = nullptr; // [4, 5120] BF16
+        void*                      k_weight = nullptr; // [4, 5120] BF16
     };
 
     struct LayerWeights {
         void*       attn_norm = nullptr; // [5120] BF16
         void*       ffn_norm  = nullptr; // [5120] BF16
-        void*       q_norm    = nullptr; // [1536] BF16
+        void*       q_norm    = nullptr; // [1280] BF16
         void*       kv_norm   = nullptr; // [512] BF16
         float*      attn_sink = nullptr; // [heads_local] FP32
 
-        Mxfp8Weight wq_a{};              // [1536, 5120]
+        Mxfp8Weight wq_a{};              // [1280, 5120]
         Mxfp8Weight wkv{};               // [512, 5120]
-        Mxfp8Weight wq_b{};              // [heads_local * 512, 1536]
-        Mxfp8Weight wo_a{};              // [o_lora_local, heads_local * 512]
+        Mxfp8Weight wq_b{};              // [heads_local * 512, 1280]
+        std::array<Mxfp8Weight, kOGroups> wo_a{}; // groups_local = 8/tp, each [1024, 4096]
+        int32_t     wo_a_groups = 1;
         Mxfp8Weight wo_b{};              // [5120, o_lora_local]
 
         MhcWeights  hc_attn{};
@@ -286,7 +343,7 @@ private:
         bool              has_engram = false;
         EngramGpuWeights  engram{};
 
-        // FFN: Shared Expert (MXFP8, swiglu_limit=10.0) + 384 Routed Experts (MXFP4, swiglu_limit=10.0)
+        // FFN: Shared Expert (MXFP8, inter=2304, swiglu_limit=10.0) + 384 Routed MXFP4 Experts
         Mxfp8Weight sh_w13{};            // [2 * shared_inter_local, 5120]
         Mxfp8Weight sh_w2{};             // [5120, shared_inter_local]
 
@@ -299,18 +356,27 @@ private:
     };
 
     struct DraftLayerWeights {
-        void*       attn_norm = nullptr;
-        void*       ffn_norm  = nullptr;
-        void*       q_norm    = nullptr;
-        void*       kv_norm   = nullptr;
-        float*      attn_sink = nullptr;
-        Mxfp8Weight wq_a{};
-        Mxfp8Weight wkv{};
-        Mxfp8Weight wq_b{};
-        Mxfp8Weight wo_a{};
-        Mxfp8Weight wo_b{};
-        Mxfp8Weight ffn_w13{};
-        Mxfp8Weight ffn_w2{};
+        void*       attn_norm = nullptr; // [5120] BF16
+        void*       ffn_norm  = nullptr; // [5120] BF16
+        void*       q_norm    = nullptr; // [1280] BF16
+        void*       kv_norm   = nullptr; // [512] BF16
+        float*      attn_sink = nullptr; // [heads_local] FP32
+        Mxfp8Weight wq_a{};              // [1280, 5120]
+        Mxfp8Weight wkv{};               // [512, 5120]
+        Mxfp8Weight wq_b{};              // [heads_local * 512, 1280]
+        std::array<Mxfp8Weight, kOGroups> wo_a{}; // groups_local = 8/tp, each [1024, 4096]
+        int32_t     wo_a_groups = 1;
+        Mxfp8Weight wo_b{};              // [5120, o_lora_local]
+        MhcWeights  hc_attn{};
+        MhcWeights  hc_ffn{};
+        Mxfp8Weight sh_w13{};            // [2 * shared_inter_local, 5120]
+        Mxfp8Weight sh_w2{};             // [5120, shared_inter_local]
+        void*       router_w    = nullptr; // [128, 5120] BF16
+        float*      router_bias = nullptr; // [128] FP32
+        uint8_t*    w13_fp4     = nullptr; // [128, 2 * moe_inter_local, 5120/2]
+        uint8_t*    w13_scale   = nullptr; // [128, 2 * moe_inter_local, 5120/32]
+        uint8_t*    w2_fp4      = nullptr; // [128, 5120, moe_inter_local/2]
+        uint8_t*    w2_scale    = nullptr; // [128, 5120, moe_inter_local/32]
     };
 
     struct HsacoCache {
@@ -330,12 +396,12 @@ private:
 
         std::array<LayerWeights, kNumTargetLayers> layers{};
 
-        // DSpark MTP-0..2 + Markov head
-        void* mtp_main_proj = nullptr; // [5120, 3 * 5120] BF16
-        void* mtp_main_norm = nullptr; // [5120] BF16
-        void* mtp_out_norm  = nullptr; // [5120] BF16
-        void* markov_embed  = nullptr; // [vocab_local, 5120] BF16 (optional)
-        void* markov_head   = nullptr; // [vocab_local, 5120] BF16 (optional)
+        // DSpark MTP-0..2 + Rank-256 Markov Head (last stage only)
+        Mxfp8Weight mtp_main_proj{};     // [5120, 15360] MXFP8
+        void*       mtp_main_norm = nullptr; // [5120] BF16
+        void*       mtp_out_norm  = nullptr; // [5120] BF16
+        void*       markov_embed  = nullptr; // [129280, 256] BF16 (replicated, 66 MB)
+        void*       markov_head   = nullptr; // [vocab_local, 256] BF16 (vocab-sharded)
         std::array<DraftLayerWeights, kNumDraftLayers> draft_layers{};
 
         HsacoCache hsaco{};
@@ -348,17 +414,18 @@ private:
         int prefix_cache_slots = 0;
         int swa_ring_blocks    = 8;  // 8 * 32 = 256 >= 128 + K + slack
 
-        int32_t* block_table    = nullptr; // [max_reqs, max_blocks_per_req] (shared block table!)
-        int32_t* committed_slot = nullptr; // [max_reqs]
-        int32_t* req_seq_lens   = nullptr; // [max_reqs]
+        int32_t* block_table       = nullptr; // [max_reqs, max_blocks_per_req]
+        int32_t* batch_block_table = nullptr; // [max_reqs, max_blocks_per_req] (gathered by step_req_slots)
+        int32_t* committed_slot    = nullptr; // [max_reqs]
+        int32_t* req_seq_lens      = nullptr; // [max_reqs]
 
-        // SWA KV cache per target layer + 3 draft layers: [43][max_reqs * swa_ring_blocks, 32 * 584]
+        // SWA KV cache per stage-owned target layer + 3 draft layers: [43][max_reqs * swa_ring_blocks, 32 * 584]
         std::array<uint8_t*, kNumTargetLayers + kNumDraftLayers> swa_kv{};
         // 4 Compressed KV caches (L2, L8, L14 r=2 @ bs=32; L20 r=1 @ bs=64): [max_blocks, bs * 584]
         std::array<uint8_t*, kNumKvSources> comp_kv{};
-        // 8 Indexer K caches: val [max_blocks, bs * 128] FP8, scale [max_blocks, bs] FP32
-        std::array<uint8_t*, kNumIdxSources> idx_kv_val{};
-        std::array<float*,   kNumIdxSources> idx_kv_sc{};
+        // 4 Indexer K caches (L2, L8, L14, L20 ONLY! L24..36 share L20!): val [max_blocks, bs * 128], sc [max_blocks, bs]
+        std::array<uint8_t*, kNumKvSources> idx_kv_val{};
+        std::array<float*,   kNumKvSources> idx_kv_sc{};
 
         // r=2 Compressor per-request 16-slot tail ring state: [3][max_reqs, 16, 512] FP32
         std::array<float*, kNumR2Sources> r2_tail_kv{};
@@ -371,8 +438,7 @@ private:
         void* engram_send_buf   = nullptr;
         void* engram_gather_buf = nullptr; // [8, max_toks, 656] BF16
 
-        // Hybrid PP x TP stage-boundary mHC helpers (allocated only when pp_size > 1 && !is_first)
-        float* pp_pre_mix_in    = nullptr; // finegrained UVA [max_toks, 4] FP32 (previous stage ffn_pre)
+        // mHC zero/eye helpers (used for Engram post-collapse & PP stage entry)
         void*  mhc_zero_x       = nullptr; // zeroed [max_toks, 5120] BF16
         float* mhc_zero4        = nullptr; // zeroed [max_toks, 4] FP32
         float* mhc_eye16        = nullptr; // [max_toks, 16] FP32 identity 4x4
@@ -386,23 +452,25 @@ private:
         void*    residual_4h_b = nullptr; // [T, 4, 5120] BF16
         void*    x_norm        = nullptr; // [T, 5120] BF16
         void*    x_sub_out     = nullptr; // [T, 5120] BF16
-        void*    aux_staging   = nullptr; // [T, 3, 5120] BF16 (DSpark aux capture L2/L19/L39)
+        void*    aux_staging   = nullptr; // [T, 3, 5120] BF16 (DSpark aux capture L37/L38/L39)
         void*    final_h_spec  = nullptr; // [T, 5120] BF16
 
         float*    mhc_pre_mix    = nullptr; // [T, 4] FP32
         float*    mhc_post_mix   = nullptr; // [T, 4] FP32
         float*    mhc_comb_mix   = nullptr; // [T, 16] FP32
-        float*    mhc_partial    = nullptr; // [16 * T * 25] FP32
+        float*    mhc_partial    = nullptr; // [16 * T_dec * 25] FP32
         uint32_t* mhc_done_cnt   = nullptr; // [1]
 
-        void*     q_lora_buf     = nullptr; // [T, 1536] BF16
+        void*     q_lora_buf     = nullptr; // [T, 1280] BF16
         void*     q_full_buf     = nullptr; // [T, heads_local, 512] BF16
         void*     kv_lora_buf    = nullptr; // [T, 512] BF16
         void*     attn_out_buf   = nullptr; // [T, heads_local, 512] BF16
         void*     o_lora_buf     = nullptr; // [T, o_lora_local] BF16
+        void*     wo_a_grp_in    = nullptr; // [T, 4096] BF16 (multi-group TP<8 scratch)
+        void*     wo_a_grp_out   = nullptr; // [T, 1024] BF16 (multi-group TP<8 scratch)
         void*     dequant_w_buf  = nullptr; // [max_mxfp8_elems] BF16 for prefill rocBLAS
 
-        float*    comp_kv_score  = nullptr; // [T, 1024] FP32
+        float*    comp_kv_score  = nullptr; // [T, 1024] FP32 (reused as [T, 512] BF16 on L20)
         void*     comp_latent    = nullptr; // [T, 512] BF16
         int64_t*  comp_pos       = nullptr; // [T]
         int64_t*  comp_slots     = nullptr; // [T]
@@ -413,37 +481,47 @@ private:
         float*    idx_w_in       = nullptr; // [T, 32] FP32
         float*    idx_w_out      = nullptr; // [T, 32] FP32
 
+        uint8_t*  pref_swa_kv    = nullptr; // [(T + 128 + 31)/32, 32 * 584] temp linear SWA for T > 128 prefill
         int64_t*  swa_slots      = nullptr; // [T]
         int32_t*  swa_ragged     = nullptr; // [T * 160]
         int32_t*  swa_indptr     = nullptr; // [T + 1]
         int32_t*  topk_ragged    = nullptr; // [T * 512]
         int32_t*  topk_indptr    = nullptr; // [T + 1]
+        int32_t*  chunk_indptr   = nullptr; // [T + 1]
         int32_t*  topk_lens      = nullptr; // [T]
 
-        float*    attn_part_m    = nullptr; // [T * 8 * 20]
-        float*    attn_part_l    = nullptr; // [T * 8 * 20]
-        float*    attn_part_acc  = nullptr; // [T * 8 * 20 * 512]
-        uint32_t* attn_done      = nullptr; // [T]
+        // Sized strictly by max_dec_toks (num_splits > 1 only runs on T <= 16 -> saves 1.25 GiB/GPU!)
+        float*    attn_part_m    = nullptr; // [T_dec * 8 * 20]
+        float*    attn_part_l    = nullptr; // [T_dec * 8 * 20]
+        float*    attn_part_acc  = nullptr; // [T_dec * 8 * 20 * 512]
+        uint32_t* attn_done      = nullptr; // [T_dec]
 
         void*     sh_gate_up     = nullptr; // [T, 2 * shared_inter_local] BF16
         void*     sh_act         = nullptr; // [T, shared_inter_local] BF16
         void*     sh_out         = nullptr; // [T, 5120] BF16
         float*    moe_out_f32    = nullptr; // [T, 5120] FP32
-        void*     moe_inter_bf16 = nullptr; // [T * 8, moe_inter_local] BF16
-        int32_t*  moe_topk_ids   = nullptr; // [T * 8]
-        float*    moe_topk_w     = nullptr; // [T * 8]
+        void*     moe_inter_bf16 = nullptr; // [T * kTopKExperts, moe_inter_local] BF16
+        int32_t*  moe_topk_ids   = nullptr; // [T * kTopKExperts]
+        float*    moe_topk_w     = nullptr; // [T * kTopKExperts]
         int32_t*  moe_exp_counts = nullptr; // [384]
         int32_t*  moe_exp_offs   = nullptr; // [385]
-        int32_t*  moe_sorted     = nullptr; // [T * 8]
+        int32_t*  moe_sorted     = nullptr; // [T * kTopKExperts]
         int32_t*  moe_tile_eid   = nullptr; // [max_tiles]
         int32_t*  moe_tile_st    = nullptr; // [max_tiles]
         int32_t*  moe_tile_cnt   = nullptr; // [max_tiles]
         int32_t*  moe_num_tiles  = nullptr; // [1]
         int32_t   moe_max_tiles  = 0;
 
-        void*     engram_kv_loc  = nullptr; // [T, 3200] BF16
-        void*     engram_host_d  = nullptr; // [T, 1280] BF16
-        uint8_t*  engram_mask    = nullptr; // [T]
+        void*     engram_kv_loc    = nullptr; // [T, 3200] BF16
+        void*     engram_host_d_l1 = nullptr; // [T, 6144] BF16 (pre-staged before HIPGraph!)
+        void*     engram_host_d_l14 = nullptr;// [T, 6144] BF16 (pre-staged before HIPGraph!)
+        uint8_t*  engram_mask      = nullptr; // [T]
+
+        // DSpark draft staging buffers (fixed addresses for HIPGraph!)
+        int32_t*  dspark_q_ids        = nullptr; // [T_dec]
+        int64_t*  dspark_q_pos        = nullptr; // [T_dec]
+        int32_t*  dspark_q_treq       = nullptr; // [T_dec]
+        int64_t*  dspark_ctx_swa_slots = nullptr; // [T]
 
         int32_t*  oob_flag       = nullptr; // [1]
     };
@@ -452,6 +530,11 @@ private:
     void run_mxfp8_linear(GpuContext& ctx, int rank,
                           const void* x_bf16, const Mxfp8Weight& w, void* out_bf16,
                           int M, hipStream_t stream) const;
+    void run_grouped_wo_a(GpuContext& ctx, int rank,
+                          const void* attn_out_bf16,
+                          const std::array<Mxfp8Weight, kOGroups>& wo_a_grps,
+                          int groups_local, void* o_lora_out_bf16,
+                          int T, hipStream_t stream) const;
 
     ModelCapabilities                      caps_{};
     std::array<RankWeights, kMaxTp>        weights_{};
@@ -467,6 +550,13 @@ private:
     bool                                   dspark_loaded_ = false;
     bool                                   markov_loaded_ = false;
     bool                                   engram_loaded_ = false;
+    uint16_t*                              engram_pin_l1_     = nullptr;
+    uint16_t*                              engram_pin_l14_    = nullptr;
+    uint8_t*                               engram_pin_mask_   = nullptr;
+    int                                    engram_pin_cap_    = 0;
+    int                                    engram_pin_ring_   = 1;
+    int                                    engram_pin_idx_l1_ = 0;
+    int                                    engram_pin_idx_l14_ = 0;
 };
 
 } // namespace sybila

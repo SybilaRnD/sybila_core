@@ -7,6 +7,8 @@
 #include "sybila/vision.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +17,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <hip/hip_runtime.h>
@@ -62,6 +65,8 @@ struct CliOpts {
     bool stop_on_eos         = true;
     bool run_sweep           = false;
     bool chat_wrap           = false;
+    std::vector<int> prefill_lens;
+    std::vector<int> concurrent_batches;
     std::string reasoning_effort;
     std::string prompt_text = "def fibonacci(n: int) -> int:\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n";
     std::vector<int32_t> prompt_ids;
@@ -113,7 +118,9 @@ void print_usage(const char* prog) {
         "  --image <path|data-uri>   Optional multimodal image input\n"
         "  --dump-layers <dir>       Dump intermediate layer tensors to <dir>\n"
         "  --verify-oracle <dir>     Verify bit-exact greedy parity against <dir>/full_model_bin/\n"
-        "  --sweep                   Zero-reload benchmark sweep (K x B=1,2,4,8)\n",
+        "  --sweep                   Zero-reload benchmark sweep (K x B=1..32)\n"
+        "  --prefill-lens <csv>      Measure prefill tok/s at exact lengths (e.g. 4096,16384)\n"
+        "  --concurrent-batch <csv>  True wave-pipelined continuous-batching benchmark via scheduler\n",
         prog);
 }
 
@@ -275,6 +282,8 @@ bool parse_args(int argc, char** argv, CliOpts& o, int visible_dev_count) {
         else if (a == "--dump-layers") { auto* v = need("--dump-layers"); if (!v) return false; o.dump_layers_dir = v; }
         else if (a == "--verify-oracle") { auto* v = need("--verify-oracle"); if (!v) return false; o.verify_oracle_dir = v; }
         else if (a == "--sweep" || a == "--sweep-all") { o.run_sweep = true; }
+        else if (a == "--prefill-lens") { auto* v = need("--prefill-lens"); if (!v) return false; o.prefill_lens = parse_csv_ints(v); }
+        else if (a == "--concurrent-batch") { auto* v = need("--concurrent-batch"); if (!v) return false; o.concurrent_batches = parse_csv_ints(v); }
         else {
             std::fprintf(stderr, "Unknown option: %s\n", a.c_str());
             return false;
@@ -426,6 +435,15 @@ int main(int argc, char** argv) {
         vision.shutdown();
         return 1;
     }
+    {
+        const auto m = engine.metrics();
+        const uint64_t cap_toks = m.kv_blocks_total * static_cast<uint64_t>(sybila::kKvBlockSize);
+        std::printf("[kv_pool] blocks=%llu capacity_toks=%llu (%.2fM) PP=%d TP=%d engram=%d spec=%d\n",
+                    static_cast<unsigned long long>(m.kv_blocks_total),
+                    static_cast<unsigned long long>(cap_toks),
+                    static_cast<double>(cap_toks) / 1.0e6,
+                    cfg.pp_size, cfg.tp_size, cfg.load_engram ? 1 : 0, cfg.load_spec ? 1 : 0);
+    }
 
     if (!opt.dump_layers_dir.empty()) {
         engine.gpu_ctx().dump_cfg.enabled  = true;
@@ -511,11 +529,46 @@ int main(int argc, char** argv) {
         }
     }
 
+    bool ran_special = false;
+
+    if (!opt.prefill_lens.empty()) {
+        ran_special = true;
+        const int saved_k = engine.config().spec_k;
+        engine.set_spec_k(0);
+        for (int L : opt.prefill_lens) {
+            if (L <= 0 || L >= cfg.max_seq_len) continue;
+            std::vector<int32_t> lp;
+            lp.reserve(static_cast<size_t>(L));
+            while (static_cast<int>(lp.size()) < L) {
+                for (int32_t id : prompt) {
+                    lp.push_back(id);
+                    if (static_cast<int>(lp.size()) >= L) break;
+                }
+            }
+            engine.clear_prefix_cache();
+            (void)engine.generate_one(lp, 1, /*stop_on_eos=*/false);
+            engine.clear_prefix_cache();
+            auto res = engine.generate_one(lp, 1, /*stop_on_eos=*/false);
+            const double pf_tps = (res.ttft_ms > 0.0) ? (static_cast<double>(L) * 1000.0 / res.ttft_ms) : 0.0;
+            std::printf("[prefill_L%d] len=%d ttft=%.2fms prefill=%.1f tok/s\n",
+                        L, L, res.ttft_ms, pf_tps);
+        }
+        engine.set_spec_k(saved_k);
+    }
+
     if (opt.run_sweep) {
-        const int def_k = (manifest.family == sybila::ModelFamily::kDsv41) ? 4 :
-                          (manifest.family == sybila::ModelFamily::kQwen4) ? 2 : 3;
-        std::vector<int> ks = opt.load_spec ? std::vector<int>{0, def_k} : std::vector<int>{0};
-        std::vector<int> bs = {1, 2, 4, 8};
+        ran_special = true;
+        std::vector<int> ks;
+        if (!opt.load_spec) {
+            ks = {0};
+        } else if (manifest.family == sybila::ModelFamily::kDsv41) {
+            ks = {0, 4, 7};
+        } else if (manifest.family == sybila::ModelFamily::kQwen4) {
+            ks = {0, 2};
+        } else {
+            ks = {0, 3};
+        }
+        std::vector<int> bs = {1, 2, 4, 8, 16, 32};
         for (int k : ks) {
             engine.set_spec_k(k);
             for (int b : bs) {
@@ -530,6 +583,99 @@ int main(int argc, char** argv) {
                 print_result(lbl, res, tok.get(), (b == 1), opt.profile_stages);
             }
         }
+    }
+
+    if (!opt.concurrent_batches.empty()) {
+        ran_special = true;
+        engine.start_scheduler();
+        std::vector<int> ks;
+        if (!opt.load_spec) {
+            ks = {0};
+        } else if (opt.spec_k >= 0) {
+            ks = {opt.spec_k};
+        } else if (manifest.family == sybila::ModelFamily::kDsv41) {
+            ks = {0, 4};
+        } else {
+            ks = {0, engine.config().spec_k};
+        }
+        for (int k : ks) {
+            engine.set_spec_k(k);
+            for (int b : opt.concurrent_batches) {
+                if (b <= 0 || b > cfg.max_batch_size) continue;
+                auto run_wave = [&](int gen_toks, double& out_e2e_ms, double& out_dec_ms,
+                                    double& out_mean_ttft, int& out_total_toks, int& out_total_steps,
+                                    std::vector<int32_t>& sample0) {
+                    engine.clear_prefix_cache();
+                    std::vector<sybila::GenerateResult> results(static_cast<size_t>(b));
+                    std::vector<std::thread> threads;
+                    threads.reserve(static_cast<size_t>(b));
+                    std::atomic<int> ready{0};
+                    std::atomic<bool> go{false};
+                    for (int i = 0; i < b; ++i) {
+                        threads.emplace_back([&, i]() {
+                            sybila::AsyncRequest req;
+                            req.prompt = prompt;
+                            // Vary tail token per concurrent agent so each has an independent session
+                            if (!req.prompt.empty() && i > 0) {
+                                req.prompt.push_back(static_cast<int32_t>(100 + (i % 50)));
+                            }
+                            req.max_new_tokens = gen_toks;
+                            req.stop_on_eos    = opt.stop_on_eos;
+                            ready.fetch_add(1, std::memory_order_release);
+                            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                            results[static_cast<size_t>(i)] = engine.submit_and_wait(std::move(req));
+                        });
+                    }
+                    while (ready.load(std::memory_order_acquire) < b) std::this_thread::yield();
+                    const auto tw0 = std::chrono::steady_clock::now();
+                    go.store(true, std::memory_order_release);
+                    for (auto& th : threads) th.join();
+                    const auto tw1 = std::chrono::steady_clock::now();
+                    out_e2e_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+
+                    double sum_ttft = 0.0, max_dec = 0.0;
+                    out_total_toks  = 0;
+                    out_total_steps = 0;
+                    for (int i = 0; i < b; ++i) {
+                        const auto& r = results[static_cast<size_t>(i)];
+                        sum_ttft += r.ttft_ms;
+                        if (r.decode_ms > max_dec) max_dec = r.decode_ms;
+                        out_total_toks  += r.total_tokens;
+                        out_total_steps += r.total_steps;
+                    }
+                    out_mean_ttft = sum_ttft / static_cast<double>(b);
+                    out_dec_ms    = (max_dec > 0.0) ? max_dec : out_e2e_ms;
+                    if (!results[0].output_tokens.empty()) sample0 = results[0].output_tokens[0];
+                };
+
+                double w_e2e = 0, w_dec = 0, w_ttft = 0;
+                int w_toks = 0, w_steps = 0;
+                std::vector<int32_t> s0;
+                run_wave(std::min(opt.max_tokens, 32), w_e2e, w_dec, w_ttft, w_toks, w_steps, s0);
+
+                double e2e_ms = 0, dec_ms = 0, mean_ttft = 0;
+                int tot_toks = 0, tot_steps = 0;
+                s0.clear();
+                run_wave(opt.max_tokens, e2e_ms, dec_ms, mean_ttft, tot_toks, tot_steps, s0);
+
+                const int dec_toks = std::max(0, tot_toks - b);
+                const double agg_dec_tps = (dec_ms > 0.0) ? (static_cast<double>(dec_toks) * 1000.0 / dec_ms) : 0.0;
+                const double agg_e2e_tps = (e2e_ms > 0.0) ? (static_cast<double>(tot_toks) * 1000.0 / e2e_ms) : 0.0;
+                const double usr_dec_tps = agg_dec_tps / static_cast<double>(b);
+                const double accept      = (tot_steps > 0) ? (static_cast<double>(dec_toks) / static_cast<double>(tot_steps)) : 1.0;
+                std::printf("[concurrent_K%d_B%d] B=%d mean_ttft=%.2fms wall_e2e=%.2fms wall_dec=%.2fms "
+                            "agg_dec=%.1f tok/s user_dec=%.1f tok/s agg_e2e=%.1f tok/s accept=%.2f toks=%d\n",
+                            k, b, b, mean_ttft, e2e_ms, dec_ms,
+                            agg_dec_tps, usr_dec_tps, agg_e2e_tps, accept, tot_toks);
+                if (b == 1 && tok && tok->is_loaded() && !s0.empty()) {
+                    std::printf("  text[0]: %s\n", tok->decode(s0, false).c_str());
+                }
+            }
+        }
+        engine.stop_scheduler();
+    }
+
+    if (ran_special) {
         engine.shutdown();
         vision.shutdown();
         return 0;

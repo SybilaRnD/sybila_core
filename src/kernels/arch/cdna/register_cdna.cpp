@@ -113,6 +113,12 @@ void register_cdna_ops(OpTable& t) noexcept {
     t.mla_dense_topk_pack = &cdna::sybila_mla_dense_topk_pack;
     t.mla_sparse_attn_decode = &cdna::sybila_mla_sparse_attn_decode;
     t.mla_qrope_swa_insert = &cdna::sybila_mla_qrope_swa_insert;
+    t.mla_qrope_swa_insert_nh = &cdna::sybila_mla_qrope_swa_insert_nh;
+    t.mla_swa_ring_meta = &cdna::sybila_mla_swa_ring_meta;
+    t.mla_swa_ring_copy = &cdna::sybila_mla_swa_ring_copy;
+    t.mla_gather_batch_bt = &cdna::sybila_mla_gather_batch_bt;
+    t.dspark_prepare_inputs = &cdna::sybila_dspark_prepare_inputs;
+    t.dspark_markov_step = &cdna::sybila_dspark_markov_step;
     t.engram_gate_local = &cdna::sybila_engram_gate_local;
     t.engram_gate_finish = &cdna::sybila_engram_gate_finish;
 #else

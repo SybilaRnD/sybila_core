@@ -38,6 +38,7 @@ DType parse_st_dtype(const std::string& s) noexcept {
     if (s == "F32")     return DType::kFP32;
     if (s == "F16")     return DType::kFP16;
     if (s == "F8_E4M3") return DType::kFP8_E4M3FN;
+    if (s == "F8_E8M0") return DType::kU8;
     if (s == "U8")      return DType::kU8;
     if (s == "I8")      return DType::kI8;
     if (s == "I32")     return DType::kI32;
