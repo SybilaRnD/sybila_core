@@ -19,7 +19,7 @@ Originally brought up and silicon-verified on **4× AMD Instinct MI250 (`8× gfx
   - `src/kernels/arch/cdna/` — proto-CDNA Wave64 + MFMA accelerated tier (`gfx90a` / `gfx942` / `gfx950`).
   - `src/kernels/arch/gfx90a/` — 124 hand-tuned AMDGCN `.s` → `.hsaco` microkernels + 4-wave split-K MXFP8/MXFP4 kernels (**0 VGPR/SGPR spills, 0 B scratch**).
 - **Strict Numerical Hygiene:** Built without `-ffast-math`, `-fgpu-flush-denormals-to-zero`, or `:xnack-`; exact IEEE-754 RNE and FP32 xGMI AllReduce accumulation across 8 GCDs.
-- **Topology-Agnostic Parallelism (`PP × TP`):** Single-process UVA P2P xGMI collectives (`TP=1/2/4/8 × PP=1/2/4/8`) with automatic `.hsaco` dispatch across all topologies (including zero-extra-VRAM 288-sliced MXFP4 MoE).
+- **Topology-Agnostic Parallelism (`PP × TP`):** Single-process UVA P2P xGMI collectives (`TP=1/2/4/8 × PP=1/2/4/8`) with automatic `.hsaco` dispatch across all topologies (including zero-extra-VRAM 288-sliced MXFP4 MoE) and VRAM-aware preset auto-adaptation (64 GiB MI250 → 192+ GiB MI300X/MI350X).
 - **Unified Multi-Model Engine (`IModelArch`):**
   - **DeepSeek-V4.1-Flash (763B MoE):** MLA-Sparse attention (4 shared KV sources, 1M context), 384 MXFP4 routed experts, 4-stream mHC Sinkhorn residual highway, 3-layer DSpark speculative decoding + Rank-256 Markov head, zero-copy `mmap` Engram host tables.
   - **NemoChonk-Nano-95B-A7B:** Hybrid 3-Householder GDP + DSA NoPE Sparse MQA + 512 MXFP4 MoE, FP8 KV/Indexer, MTP-3, Pixtral vision.

@@ -1,5 +1,6 @@
 # Exclude offline ISA generators and vendored third-party libraries from GitHub language stats
 # Note: gitattributes(5) does not treat ** like .gitignore; use explicit file globs.
+src/kernels/arch/gfx90a/asm_gen/* linguist-vendored
 src/kernels/arch/*/asm_gen/* linguist-vendored
 src/kernels/arch/*/asm_gen/*.py linguist-vendored
 third_party/* linguist-vendored
