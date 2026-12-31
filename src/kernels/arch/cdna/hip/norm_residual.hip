@@ -2266,6 +2266,140 @@ void mhc_prenorm_sinkhorn_zlds_kernel(
     }
 }
 
+// 2D Split-K Batched mHC Prenorm+Sinkhorn for 17 <= T <= 128 (48..64 CTAs saturating all CUs!)
+// Uses per-group done_cnt[g_id] (up to 16 groups) and partial[(g_id * sp + sp_id) * 200] (<= 12,800 floats).
+__global__ __launch_bounds__(384, 2)
+void mhc_prenorm_sinkhorn_batched8_splitk_kernel(
+    const uint2*  __restrict__ x_4h_u2,
+    const float4* __restrict__ fn_w_f4,
+    const float*  __restrict__ hc_scale,
+    const float*  __restrict__ hc_base,
+    float*        __restrict__ partial,
+    uint32_t*     __restrict__ done_cnt,
+    float*        __restrict__ pre_out,
+    float*        __restrict__ post_out,
+    float*        __restrict__ comb_out,
+    int32_t T, int32_t K, int32_t sp,
+    float inv_rms_numel, float rms_eps,
+    float hc_pre_eps, float hc_sinkhorn_eps, float hc_post_mult, int32_t sinkhorn_repeat
+) {
+    const int sp_id = int(blockIdx.x);
+    const int g_id  = int(blockIdx.y);
+    const int t0    = g_id * 8;
+    const int n_t   = (T - t0 < 8) ? (T - t0) : 8;
+    if (n_t <= 0) return;
+
+    const int tid      = int(threadIdx.x);
+    const int w        = tid >> 6; // 0..5 (4 rows of fn_w per wave -> 24 rows total)
+    const int lane     = tid & 63;
+    const int k4       = K >> 2;
+    const int n_chunks = (k4 + 63) >> 6;
+    const int c_lo     = (sp_id * n_chunks) / sp;
+    const int c_hi     = ((sp_id + 1) * n_chunks) / sp;
+
+    const float4* fn0 = fn_w_f4 + int64_t(4 * w + 0) * k4;
+    const float4* fn1 = fn_w_f4 + int64_t(4 * w + 1) * k4;
+    const float4* fn2 = fn_w_f4 + int64_t(4 * w + 2) * k4;
+    const float4* fn3 = fn_w_f4 + int64_t(4 * w + 3) * k4;
+
+    float a0[8], a1[8], a2[8], a3[8], sq[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        a0[i] = 0.0f; a1[i] = 0.0f; a2[i] = 0.0f; a3[i] = 0.0f; sq[i] = 0.0f;
+    }
+
+    for (int c = c_lo; c < c_hi; ++c) {
+        const int off = (c << 6) + lane;
+        if (off < k4) {
+            const float4 w0 = nt_load_f4(&fn0[off]);
+            const float4 w1 = nt_load_f4(&fn1[off]);
+            const float4 w2 = nt_load_f4(&fn2[off]);
+            const float4 w3 = nt_load_f4(&fn3[off]);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i < n_t) {
+                    const uint2 xv = x_4h_u2[int64_t(t0 + i) * k4 + off];
+                    const float x0 = bf16_lo_to_f32(xv.x);
+                    const float x1 = bf16_hi_to_f32(xv.x);
+                    const float x2 = bf16_lo_to_f32(xv.y);
+                    const float x3 = bf16_hi_to_f32(xv.y);
+                    a0[i] = fmaf(x0, w0.x, fmaf(x1, w0.y, fmaf(x2, w0.z, fmaf(x3, w0.w, a0[i]))));
+                    a1[i] = fmaf(x0, w1.x, fmaf(x1, w1.y, fmaf(x2, w1.z, fmaf(x3, w1.w, a1[i]))));
+                    a2[i] = fmaf(x0, w2.x, fmaf(x1, w2.y, fmaf(x2, w2.z, fmaf(x3, w2.w, a2[i]))));
+                    a3[i] = fmaf(x0, w3.x, fmaf(x1, w3.y, fmaf(x2, w3.z, fmaf(x3, w3.w, a3[i]))));
+                    if (w == 0) {
+                        sq[i] = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, fmaf(x3, x3, sq[i]))));
+                    }
+                }
+            }
+        }
+    }
+
+    const int base_slot = (g_id * sp + sp_id) * 200; // 8 * 25
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (i < n_t) {
+            const float s0 = warp_sum_f32(a0[i]);
+            const float s1 = warp_sum_f32(a1[i]);
+            const float s2 = warp_sum_f32(a2[i]);
+            const float s3 = warp_sum_f32(a3[i]);
+            if (lane == 0) {
+                partial[base_slot + i * 25 + 4 * w + 0] = s0;
+                partial[base_slot + i * 25 + 4 * w + 1] = s1;
+                partial[base_slot + i * 25 + 4 * w + 2] = s2;
+                partial[base_slot + i * 25 + 4 * w + 3] = s3;
+            }
+            if (w == 0) {
+                const float ss = warp_sum_f32(sq[i]);
+                if (lane == 0) partial[base_slot + i * 25 + 24] = ss;
+            }
+        }
+    }
+
+    // Audit D1: drain all 6 waves' stores to L2 strictly BEFORE __syncthreads() & ACQ_REL atomic!
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __syncthreads();
+
+    __shared__ int s_is_last;
+    if (tid == 0) {
+        if (sp <= 1) {
+            s_is_last = 1;
+        } else {
+            const uint32_t prev = __hip_atomic_fetch_add(&done_cnt[g_id], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            if (prev + 1u == static_cast<uint32_t>(sp)) {
+                __hip_atomic_store(&done_cnt[g_id], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                s_is_last = 1;
+            } else {
+                s_is_last = 0;
+            }
+        }
+    }
+    __syncthreads();
+    if (!s_is_last) return;
+
+    sybila::kernels::core::cdna_inv_l1();
+    __shared__ float s_tot[8][25];
+    const int n_elems   = n_t * 25;
+    const int grp_base  = g_id * sp * 200;
+    for (int idx = tid; idx < n_elems; idx += 384) {
+        float sum = partial[grp_base + idx];
+        for (int s = 1; s < sp; ++s) sum += partial[grp_base + s * 200 + idx];
+        const int i = idx / 25;
+        const int c = idx - i * 25;
+        s_tot[i][c] = sum;
+    }
+    __syncthreads();
+
+    const int tok_i = tid >> 4;
+    const int sub16 = tid & 15;
+    if (tok_i < n_t) {
+        sinkhorn_token_16lane(
+            s_tot[tok_i], s_tot[tok_i][24], hc_scale, hc_base,
+            pre_out, post_out, comb_out, t0 + tok_i, sub16,
+            inv_rms_numel, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult, sinkhorn_repeat);
+    }
+}
+
 // Generic per-token fallback for T > 16 or K % 4 != 0 (0 scratch needed!)
 // Batched Prefill mHC Prenorm+Sinkhorn (8 tokens/CTA, float4 fn_w reuse = 8x less HBM traffic, 0 spills!)
 __global__ __launch_bounds__(384, 2)
@@ -3098,6 +3232,26 @@ void sybila_mhc_prenorm_sinkhorn(
                 pre_out, post_out, comb_out, num_tokens, k_dim, sp,
                 inv_rms, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult, sr);
         }
+        return;
+    }
+
+    if (num_tokens > 16 && num_tokens <= 128 && ((k_dim & 3) == 0) &&
+        (partial_f32 != nullptr) && (done_cnt != nullptr) && (g_sp >= 16) &&
+        ((reinterpret_cast<uintptr_t>(x_4h_bf16) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(fn_w_f32) & 15u) == 0u)) {
+        const int32_t n_groups   = (num_tokens + 7) >> 3; // 3..16
+        const int32_t max_chunks = ((k_dim >> 2) + 63) >> 6;
+        int32_t sp = 64 / n_groups;
+        if (sp > 16) sp = 16;
+        if (sp > max_chunks) sp = max_chunks;
+        if (sp < 1) sp = 1;
+        sybila_norm_res::mhc_prenorm_sinkhorn_batched8_splitk_kernel
+            <<<dim3(static_cast<unsigned int>(sp), static_cast<unsigned int>(n_groups)), 384, 0, stream>>>(
+                reinterpret_cast<const uint2*>(x_4h_bf16),
+                reinterpret_cast<const float4*>(fn_w_f32),
+                hc_scale_f32, hc_base_f32, partial_f32, done_cnt,
+                pre_out, post_out, comb_out, num_tokens, k_dim, sp,
+                inv_rms, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult, sr);
         return;
     }
 

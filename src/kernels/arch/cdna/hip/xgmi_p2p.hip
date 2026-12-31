@@ -2723,40 +2723,58 @@ void xgmi_ar_mhc_decode_5120_kernel(
     load_local_8(partial_in, in_is_f32, extra_in_bf16, 1, int64_t(bid) * 5120LL, tid, v);
     __syncthreads();
     const uint64_t seq = s_seq;
-    const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
+    // 2x bandwidth optimization: BF16 uint4 xGMI transport (16 B/thread instead of 32 B/thread!)
+    // Exact deterministic det_add in identical tree order across all TP ranks -> 100% bit-exact!
+    const int64_t ring_base_u4 = int64_t(seq & 7ULL) * (kRingMaxToks * (ring_dim >> 3)) +
+                                 int64_t(bid) * (ring_dim >> 3);
+    uint4* const lb0_u4 = reinterpret_cast<uint4*>(local_b0) + ring_base_u4;
+    uint4* const pb0_u4 = reinterpret_cast<uint4*>(p1_b0)    + ring_base_u4;
+    uint4* const lb1_u4 = reinterpret_cast<uint4*>(local_b1) + ring_base_u4;
+    uint4* const pb1_u4 = reinterpret_cast<uint4*>(p2_b1)    + ring_base_u4;
+    uint4* const lb2_u4 = reinterpret_cast<uint4*>(local_b2) + ring_base_u4;
+    uint4* const pb2_u4 = reinterpret_cast<uint4*>(p3_b2)    + ring_base_u4;
 
-    store_f32_8_uc(p1_b0, ring_base, tid, v);
+    uint4 cv = pack_f32_to_u4_bf16(v);
+    glc_slc_store_u4(pb0_u4 + tid, cv);
     wave_drain_vmcnt();
     __syncthreads();
     if (tid == 0) { xgmi_signal_uc64(&p1_flags[kU64Data0 + bid], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data0 + bid], seq); }
     __syncthreads();
     {
-        float pv[8]; load_f32_8_glc(local_b0, ring_base, tid, pv);
+        float mv[8], pv[8];
+        unpack_u4_bf16_to_f32(cv, mv);
+        unpack_u4_bf16_to_f32(glc_load_u4(lb0_u4 + tid), pv);
         const bool lt1 = (lt_mask & 1u) != 0u;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], pv[i], lt1);
+        for (int i = 0; i < 8; ++i) v[i] = det_add(mv[i], pv[i], lt1);
     }
     if constexpr (TP_SIZE >= 4) {
-        store_f32_8_uc(p2_b1, ring_base, tid, v);
+        cv = pack_f32_to_u4_bf16(v);
+        glc_slc_store_u4(pb1_u4 + tid, cv);
         wave_drain_vmcnt();
         __syncthreads();
         if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + bid], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + bid], seq); }
         __syncthreads();
-        float pv[8]; load_f32_8_glc(local_b1, ring_base, tid, pv);
+        float mv[8], pv[8];
+        unpack_u4_bf16_to_f32(cv, mv);
+        unpack_u4_bf16_to_f32(glc_load_u4(lb1_u4 + tid), pv);
         const bool lt2 = (lt_mask & 2u) != 0u;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], pv[i], lt2);
+        for (int i = 0; i < 8; ++i) v[i] = det_add(mv[i], pv[i], lt2);
     }
     if constexpr (TP_SIZE >= 8) {
-        store_f32_8_uc(p3_b2, ring_base, tid, v);
+        cv = pack_f32_to_u4_bf16(v);
+        glc_slc_store_u4(pb2_u4 + tid, cv);
         wave_drain_vmcnt();
         __syncthreads();
         if (tid == 0) { xgmi_signal_uc64(&p3_flags[kU64Data2 + bid], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data2 + bid], seq); }
         __syncthreads();
-        float pv[8]; load_f32_8_glc(local_b2, ring_base, tid, pv);
+        float mv[8], pv[8];
+        unpack_u4_bf16_to_f32(cv, mv);
+        unpack_u4_bf16_to_f32(glc_load_u4(lb2_u4 + tid), pv);
         const bool lt3 = (lt_mask & 4u) != 0u;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], pv[i], lt3);
+        for (int i = 0; i < 8; ++i) v[i] = det_add(mv[i], pv[i], lt3);
     }
 
     fused_mhc_epilogue_5120(v, bid, tid, res_in_4h, post_mix, comb_mix, pre_mix, norm_w,

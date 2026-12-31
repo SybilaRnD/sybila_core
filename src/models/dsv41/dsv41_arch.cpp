@@ -945,7 +945,8 @@ Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
     v.mhc_pre_mix   = static_cast<float*>(alloc(static_cast<size_t>(T) * 4 * 4));
     v.mhc_post_mix  = static_cast<float*>(alloc(static_cast<size_t>(T) * 4 * 4));
     v.mhc_comb_mix  = static_cast<float*>(alloc(static_cast<size_t>(T) * 16 * 4));
-    v.mhc_partial   = static_cast<float*>(alloc(16ULL * static_cast<size_t>(T_dec) * 25 * 4));
+    v.mhc_partial   = static_cast<float*>(alloc(
+        std::max<size_t>(40ULL * static_cast<size_t>(T_dec) * 25ULL, 64ULL * 8ULL * 25ULL) * 4ULL));
     v.mhc_done_cnt  = static_cast<uint32_t*>(alloc(16 * sizeof(uint32_t)));
 
     v.q_lora_buf    = alloc(static_cast<size_t>(T) * kQLoraRank * 2);
@@ -2574,7 +2575,7 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
         } else {
             sybila_gemm_bf16_small_m(x_bf16, router_w, sc.router_partial_f32, T, E, kHiddenSize, 1, 1, stream);
         }
-    } else if (T <= 128) {
+    } else if (T <= 16) {
         sybila_gemm_bf16_small_m(x_bf16, router_w, sc.router_partial_f32, T, E, kHiddenSize, 1, 0, stream);
     } else {
         ctx.rocblas[rank].gemm_bf16_nt(x_bf16, router_w, sc.router_partial_f32, T, E, kHiddenSize, /*out_f32=*/true);
@@ -2815,14 +2816,14 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         timer.mark(StageTag::Engram);
     };
 
-    // Helper: run mHC Sinkhorn prenorm (20 iterations, exact DSV4.1 eps/post_mult!)
+    // Helper: run mHC Sinkhorn prenorm (20 iterations, g_sp=40 for T<=16 & 2D Split-K for 17<=T<=128!)
     auto run_mhc_prenorm = [&](const MhcWeights& hc) {
         if (hc.fn != nullptr && hc.base != nullptr && hc.scale != nullptr) {
             sybila_mhc_prenorm_sinkhorn(
                 res_cur, hc.fn, hc.scale, hc.base,
                 sc.mhc_partial, sc.mhc_done_cnt,
                 sc.mhc_pre_mix, sc.mhc_post_mix, sc.mhc_comb_mix,
-                T_cur, kMhcTotalDim, /*g_sp=*/16, kRmsEps, kHcEps, kHcEps, 2.0f, kSinkhornIters, stream);
+                T_cur, kMhcTotalDim, /*g_sp=*/40, kRmsEps, kHcEps, kHcEps, 2.0f, kSinkhornIters, stream);
         }
     };
 
@@ -3523,7 +3524,7 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
                 res_cur, hc.fn, hc.scale, hc.base,
                 sc.mhc_partial, sc.mhc_done_cnt,
                 sc.mhc_pre_mix, sc.mhc_post_mix, sc.mhc_comb_mix,
-                T_q, kMhcTotalDim, /*g_sp=*/16, kRmsEps, kHcEps, kHcEps, 2.0f, kSinkhornIters, stream);
+                T_q, kMhcTotalDim, /*g_sp=*/40, kRmsEps, kHcEps, kHcEps, 2.0f, kSinkhornIters, stream);
         }
     };
 

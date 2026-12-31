@@ -343,10 +343,11 @@ void dequant_mxfp8_nt2_to_bf16_kernel(
 }
 
 // ============================================================================
-// 3. Fast Medium-M (17 <= M <= 128) MFMA GEMM Directly on Packed NT=1 / NT=2!
-//    - Zero BF16 dequant, zero rocBLAS, zero weight LDS!
-//    - 4 waves (256 threads): BM=32 (2x16), BN=64 (nt2: 2x32) or BN=32 (nt1: 2x16), BK=32
-//    - LDS = 32 * 36 * 2 = 2,304 B -> 4 CTAs/CU, 0 VGPR/SGPR spills!
+// 3. Fast Medium-M (17 <= M <= 128) 4-Wave Split-K MFMA GEMM on Packed NT=1 / NT=2!
+//    - Zero BF16 dequant, zero rocBLAS, zero atomics, 100% deterministic!
+//    - Grid: dim3(N / (16 * LAYOUT_NT), (M + 15) / 16) -> 72..512 CTAs saturating all 104 CUs!
+//    - Block: 256 threads (WK = 4 waves splitting K across BK = 128 per step)
+//    - LDS = 8 KiB union (s_x[16][132] + red[4][16][16*LAYOUT_NT]) -> 4 CTAs/CU, 0 spills!
 // ============================================================================
 template <int LAYOUT_NT, int OUT_F32>
 __global__ __launch_bounds__(256, 4)
@@ -357,52 +358,55 @@ void gemm_mxfp8_packed_medm_kernel(
     void*           __restrict__ C_out,
     int32_t M, int32_t N, int32_t K
 ) {
-    constexpr int STR = 36; // 36 BF16 = 72 B -> 8B aligned, bank-conflict-free ds_read_b64!
-    __shared__ uint16_t s_x[32][STR];
+    constexpr int STR = 132; // 132 BF16 = 264 B -> 8B aligned, bank-conflict-free ds_read_b64!
+    __shared__ union {
+        uint16_t x[16][STR];
+        float    red[4][16][16 * LAYOUT_NT];
+    } smem;
 
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int wave = tid >> 6;
-    const int lane = tid & 63;
-    const int wy   = wave >> 1; // 0..1 (M subtile 16)
-    const int wx   = wave & 1;  // 0..1 (N subtile 16*LAYOUT_NT)
-    const int lcol = lane & 15;
-    const int lgrp = lane >> 4;
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int wave   = tid >> 6; // 0..3 (K-split wave!)
+    const int lane   = tid & 63;
+    const int lcol   = lane & 15;
+    const int lgrp   = lane >> 4;
 
-    const int m_cta = static_cast<int>(blockIdx.y) * 32;
-    const int n_grp = static_cast<int>(blockIdx.x) * 2 + wx;
-    const int n_w   = n_grp * (16 * LAYOUT_NT);
+    const int m_cta  = static_cast<int>(blockIdx.y) * 16;
+    const int n_grp  = static_cast<int>(blockIdx.x);
+    const int n_w    = n_grp * (16 * LAYOUT_NT);
     const int kb_tot = K >> 5;
+    if (n_w >= N) return;
 
-    // Cooperative X load mapping: 256 threads x 4 BF16 (uint2) = 32 rows x 32 cols!
-    const int xr = tid >> 3;      // 0..31
-    const int xc = (tid & 7) * 4; // 0,4,8,...,28
+    // Cooperative X load: 256 threads x 8 BF16 (uint4) = 16 rows x 128 cols per K-step!
+    const int xr = tid >> 4;       // 0..15
+    const int xc = (tid & 15) * 8; // 0, 8, ..., 120
     const bool x_valid = (m_cta + xr < M);
 
     Float4 acc0 = {0.f, 0.f, 0.f, 0.f};
     Float4 acc1 = {0.f, 0.f, 0.f, 0.f};
 
-    const bool n_valid = (n_w < N);
-
-    for (int kb = 0; kb < kb_tot; ++kb) {
-        const uint2 xv = x_valid
-            ? *reinterpret_cast<const uint2*>(X + int64_t(m_cta + xr) * K + kb * 32 + xc)
-            : make_uint2(0u, 0u);
-        *reinterpret_cast<uint2*>(&s_x[xr][xc]) = xv;
+    for (int kb4 = 0; kb4 < kb_tot; kb4 += 4) {
+        const int k_base = (kb4 << 5) + xc;
+        const uint4 xv = (x_valid && k_base < K)
+            ? *reinterpret_cast<const uint4*>(X + int64_t(m_cta + xr) * K + k_base)
+            : make_uint4(0u, 0u, 0u, 0u);
+        uint2* xd = reinterpret_cast<uint2*>(&smem.x[xr][xc]);
+        xd[0] = make_uint2(xv.x, xv.y);
+        xd[1] = make_uint2(xv.z, xv.w);
         __syncthreads();
 
-        const Bf16x4 a0 = __builtin_bit_cast(Bf16x4, *reinterpret_cast<const uint2*>(&s_x[wy * 16 + lcol][lgrp * 4]));
-        const Bf16x4 a1 = __builtin_bit_cast(Bf16x4, *reinterpret_cast<const uint2*>(&s_x[wy * 16 + lcol][16 + lgrp * 4]));
-
-        if (n_valid) {
+        const int kb = kb4 + wave;
+        if (kb < kb_tot) {
+            const int k_off = wave * 32 + lgrp * 4;
+            const Bf16x4 a0 = __builtin_bit_cast(Bf16x4, *reinterpret_cast<const uint2*>(&smem.x[lcol][k_off]));
+            const Bf16x4 a1 = __builtin_bit_cast(Bf16x4, *reinterpret_cast<const uint2*>(&smem.x[lcol][k_off + 16]));
             const int64_t blk = int64_t(n_grp) * kb_tot + kb;
+
             if constexpr (LAYOUT_NT == 1) {
                 const uint2 w2 = reinterpret_cast<const uint2*>(W_packed)[blk * 64 + lane];
                 const float sc = ue8m0_to_f32_exact(reinterpret_cast<const uint8_t*>(S_packed)[blk * 16 + lcol]);
-                const Bf16x4 b0 = unpack_4fp8_to_bf16x4(w2.x);
-                const Bf16x4 b1 = unpack_4fp8_to_bf16x4(w2.y);
                 Float4 t0 = {0.f, 0.f, 0.f, 0.f};
-                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a0, b0, t0, 0, 0, 0);
-                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a1, b1, t0, 0, 0, 0);
+                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a0, unpack_4fp8_to_bf16x4(w2.x), t0, 0, 0, 0);
+                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a1, unpack_4fp8_to_bf16x4(w2.y), t0, 0, 0, 0);
                 acc0[0] = fmaf(t0[0], sc, acc0[0]);
                 acc0[1] = fmaf(t0[1], sc, acc0[1]);
                 acc0[2] = fmaf(t0[2], sc, acc0[2]);
@@ -431,28 +435,39 @@ void gemm_mxfp8_packed_medm_kernel(
         __syncthreads();
     }
 
-    if (!n_valid) return;
-    // NOTE: mfma(B, A, acc) puts B-row (N) in lcol (0..15) and A-row (M) in lgrp*4 + i (0..15)!
-    const int n0 = n_w + lcol;
+    // Deterministic 4-wave LDS reduction (0 atomics, coalesced stores!)
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int r = m_cta + wy * 16 + lgrp * 4 + i;
-        if (r < M) {
-            if (n0 < N) {
-                if constexpr (OUT_F32) {
-                    reinterpret_cast<float*>(C_out)[int64_t(r) * N + n0] = acc0[i];
-                } else {
-                    reinterpret_cast<uint16_t*>(C_out)[int64_t(r) * N + n0] = f32_to_bf16_rne(acc0[i]);
-                }
+        smem.red[wave][lgrp * 4 + i][lcol] = acc0[i];
+        if constexpr (LAYOUT_NT == 2) {
+            smem.red[wave][lgrp * 4 + i][16 + lcol] = acc1[i];
+        }
+    }
+    __syncthreads();
+
+    const int r_loc = tid >> 4; // 0..15
+    const int c_loc = tid & 15; // 0..15
+    const int r_glb = m_cta + r_loc;
+    if (r_glb < M) {
+        const float s0 = (smem.red[0][r_loc][c_loc] + smem.red[1][r_loc][c_loc]) +
+                         (smem.red[2][r_loc][c_loc] + smem.red[3][r_loc][c_loc]);
+        const int n0 = n_w + c_loc;
+        if (n0 < N) {
+            if constexpr (OUT_F32) {
+                reinterpret_cast<float*>(C_out)[int64_t(r_glb) * N + n0] = s0;
+            } else {
+                reinterpret_cast<uint16_t*>(C_out)[int64_t(r_glb) * N + n0] = f32_to_bf16_rne(s0);
             }
-            if constexpr (LAYOUT_NT == 2) {
-                const int n1 = n0 + 16;
-                if (n1 < N) {
-                    if constexpr (OUT_F32) {
-                        reinterpret_cast<float*>(C_out)[int64_t(r) * N + n1] = acc1[i];
-                    } else {
-                        reinterpret_cast<uint16_t*>(C_out)[int64_t(r) * N + n1] = f32_to_bf16_rne(acc1[i]);
-                    }
+        }
+        if constexpr (LAYOUT_NT == 2) {
+            const float s1 = (smem.red[0][r_loc][16 + c_loc] + smem.red[1][r_loc][16 + c_loc]) +
+                             (smem.red[2][r_loc][16 + c_loc] + smem.red[3][r_loc][16 + c_loc]);
+            const int n1 = n0 + 16;
+            if (n1 < N) {
+                if constexpr (OUT_F32) {
+                    reinterpret_cast<float*>(C_out)[int64_t(r_glb) * N + n1] = s1;
+                } else {
+                    reinterpret_cast<uint16_t*>(C_out)[int64_t(r_glb) * N + n1] = f32_to_bf16_rne(s1);
                 }
             }
         }
@@ -1190,9 +1205,9 @@ void sybila_gemm_mxfp8_packed_medm(
 ) {
     if (M <= 0 || N <= 0 || K <= 0 || (K & 31) != 0 ||
         !x_bf16 || !w_packed || !s_packed || !out_ptr) return;
-    const unsigned gy = static_cast<unsigned>((M + 31) / 32);
+    const unsigned gy = static_cast<unsigned>((M + 15) / 16);
     if (layout_nt == 1 && (N & 15) == 0) {
-        const unsigned gx = static_cast<unsigned>((N + 31) / 32);
+        const unsigned gx = static_cast<unsigned>(N >> 4);
         if (out_is_f32) {
             detail::gemm_mxfp8_packed_medm_kernel<1, 1><<<dim3(gx, gy), 256, 0, stream>>>(
                 static_cast<const uint16_t*>(x_bf16), w_packed, s_packed, out_ptr, M, N, K);
@@ -1201,7 +1216,7 @@ void sybila_gemm_mxfp8_packed_medm(
                 static_cast<const uint16_t*>(x_bf16), w_packed, s_packed, out_ptr, M, N, K);
         }
     } else if (layout_nt == 2 && (N & 31) == 0) {
-        const unsigned gx = static_cast<unsigned>((N + 63) / 64);
+        const unsigned gx = static_cast<unsigned>(N >> 5);
         if (out_is_f32) {
             detail::gemm_mxfp8_packed_medm_kernel<2, 1><<<dim3(gx, gy), 256, 0, stream>>>(
                 static_cast<const uint16_t*>(x_bf16), w_packed, s_packed, out_ptr, M, N, K);

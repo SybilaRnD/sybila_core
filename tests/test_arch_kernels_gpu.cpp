@@ -1954,6 +1954,67 @@ void test_dsv41_gfx90a_hsaco_ops(hipStream_t stream) {
               "10A: gemm_mxfp8_packed_medm BF16 NT1/NT2: cos1=%.6f cos2=%.6f", s1_bf.cos_sim, s2_bf.cos_sim);
         CHECK(s1_f32.nonfinite == 0 && s1_f32.cos_sim > 0.99999 && s2_f32.cos_sim > 0.99999,
               "10A: gemm_mxfp8_packed_medm FP32 NT1/NT2: cos1=%.6f cos2=%.6f", s1_f32.cos_sim, s2_f32.cos_sim);
+
+        // Odd K-block tail check (K = 288 -> kb_tot = 9, non-multiple of 4!) for 4-wave split-K medM!
+        constexpr int MK = 20, MN = 64, KK = 288;
+        std::vector<uint16_t> h_xk(static_cast<size_t>(MK) * KK);
+        std::vector<uint8_t>  h_wk(static_cast<size_t>(MN) * KK);
+        std::vector<uint8_t>  h_sk(static_cast<size_t>(MN) * (KK / 32));
+        for (auto& v : h_xk) v = f32_to_bf16_rne(rng.uniform(-0.7f, 0.7f));
+        for (auto& b : h_wk) b = f32_to_fp8_e4m3fn_rne(rng.uniform(-6.0f, 6.0f));
+        for (auto& s : h_sk) s = static_cast<uint8_t>(rng.randint(124, 129));
+        GpuBuf<uint16_t> d_xk(h_xk.size()), d_dqk(MN * KK), d_ck1(MK * MN), d_ck2(MK * MN);
+        GpuBuf<uint8_t>  d_wk(h_wk.size()), d_sk(h_sk.size());
+        GpuBuf<uint8_t>  d_wk1(h_wk.size()), d_sk1(h_sk.size()), d_wk2(h_wk.size()), d_sk2(h_sk.size());
+        d_xk.upload(h_xk); d_wk.upload(h_wk); d_sk.upload(h_sk);
+        sybila_dequant_mxfp8_to_bf16(d_wk.ptr, d_sk.ptr, d_dqk.ptr, MN, KK, 0, stream);
+        sybila_prepack_mxfp8_nt1(d_wk.ptr, d_sk.ptr, d_wk1.ptr, d_sk1.ptr, MN, KK, stream);
+        sybila_prepack_mxfp8_nt2(d_wk.ptr, d_sk.ptr, d_wk2.ptr, d_sk2.ptr, MN, KK, stream);
+        sybila_gemm_mxfp8_packed_medm(d_xk.ptr, d_wk1.ptr, d_sk1.ptr, d_ck1.ptr, MK, MN, KK, 1, 0, stream);
+        sybila_gemm_mxfp8_packed_medm(d_xk.ptr, d_wk2.ptr, d_sk2.ptr, d_ck2.ptr, MK, MN, KK, 2, 0, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        const auto h_dqk = d_dqk.download();
+        std::vector<float> ref_k(MK * MN, 0.0f);
+        for (int m = 0; m < MK; ++m)
+            for (int n = 0; n < MN; ++n) {
+                float a = 0.0f;
+                for (int k = 0; k < KK; ++k) a += bf16_to_f32(h_xk[m * KK + k]) * bf16_to_f32(h_dqk[n * KK + k]);
+                ref_k[m * MN + n] = a;
+            }
+        const auto sk1 = compare_f32(bf16_vec_to_f32(d_ck1.download()), ref_k);
+        const auto sk2 = compare_f32(bf16_vec_to_f32(d_ck2.download()), ref_k);
+        CHECK(sk1.nonfinite == 0 && sk1.cos_sim > 0.9999 && sk2.cos_sim > 0.9999,
+              "10A-tail: gemm_mxfp8_packed_medm (M=20,K=288 odd kb) NT1/NT2: cos1=%.6f cos2=%.6f",
+              sk1.cos_sim, sk2.cos_sim);
+
+        // 2D Split-K mhc_prenorm_sinkhorn (T = 20, g_sp = 40) vs batched8 reference (done_cnt = nullptr)
+        constexpr int TM = 20, KM = 20480;
+        std::vector<uint16_t> h_xm(static_cast<size_t>(TM) * KM);
+        std::vector<float>    h_fn(24ULL * KM), h_sc = {0.15f, 0.12f, 0.10f}, h_bs(24);
+        for (auto& v : h_xm) v = f32_to_bf16_rne(rng.uniform(-0.5f, 0.5f));
+        for (auto& v : h_fn) v = rng.uniform(-0.02f, 0.02f);
+        for (auto& v : h_bs) v = rng.uniform(-0.1f, 0.1f);
+        GpuBuf<uint16_t> d_xm(h_xm.size());
+        GpuBuf<float> d_fn(h_fn.size()), d_sc(3), d_bs(24), d_part(64 * 8 * 25);
+        GpuBuf<uint32_t> d_done(16);
+        GpuBuf<float> d_pre_a(TM * 4), d_post_a(TM * 4), d_comb_a(TM * 16);
+        GpuBuf<float> d_pre_b(TM * 4), d_post_b(TM * 4), d_comb_b(TM * 16);
+        d_xm.upload(h_xm); d_fn.upload(h_fn); d_sc.upload(h_sc); d_bs.upload(h_bs); d_done.zero();
+        sybila_mhc_prenorm_sinkhorn(
+            d_xm.ptr, d_fn.ptr, d_sc.ptr, d_bs.ptr, d_part.ptr, d_done.ptr,
+            d_pre_a.ptr, d_post_a.ptr, d_comb_a.ptr, TM, KM, 40, 1e-6f, 1e-6f, 1e-6f, 2.0f, 20, stream);
+        sybila_mhc_prenorm_sinkhorn(
+            d_xm.ptr, d_fn.ptr, d_sc.ptr, d_bs.ptr, nullptr, nullptr,
+            d_pre_b.ptr, d_post_b.ptr, d_comb_b.ptr, TM, KM, 1, 1e-6f, 1e-6f, 1e-6f, 2.0f, 20, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        const auto h_done = d_done.download();
+        bool done_zero = true;
+        for (auto u : h_done) if (u != 0u) done_zero = false;
+        const auto sm_pre  = compare_f32(d_pre_a.download(),  d_pre_b.download());
+        const auto sm_comb = compare_f32(d_comb_a.download(), d_comb_b.download());
+        CHECK(done_zero && sm_pre.max_abs < 1e-4f && sm_comb.max_abs < 1e-4f,
+              "10A-mhc2d: mhc_prenorm_sinkhorn T=20 split-K vs batched8: pre_max=%.2e comb_max=%.2e done0=%d",
+              sm_pre.max_abs, sm_comb.max_abs, done_zero ? 1 : 0);
     }
 
     // 10B. prepack_mxfp4_unified & prepack_bf16_p16 exact layout verification
