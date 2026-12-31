@@ -6,5 +6,6 @@ src/kernels/arch/*/asm_gen/*.py linguist-vendored
 third_party/* linguist-vendored
 third_party/*.c linguist-vendored
 
-# Classify HIP device headers (.cuh) as HIP instead of CUDA
+# Classify HIP device headers (.cuh) and X-macro op registries (.def) accurately
 *.cuh linguist-language=HIP
+*.def linguist-language=C++

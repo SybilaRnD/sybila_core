@@ -1,9 +1,10 @@
 #include "kernels/api/kernel_ops.hpp"
 
 // ============================================================================
-// MI300X / MI325X (CDNA3: native FP8 MFMA, 8x XCD)
-// Inherits 100% of generic/ baseline automatically; add specialized overrides
-// in src/kernels/arch/gfx942/hip/ and bind them here one kernel at a time.
+// Tier 2: MI300X / MI325X (CDNA3 / gfx942: native FP8 MFMA, 8x XCD)
+// Automatically inherits 100% of generic/ -> arch/cdna/ baseline.
+// Add specialized overrides in src/kernels/arch/gfx942/hip/ and bind via:
+//   SYBILA_BIND_OP(t, gemm, gemm_mxfp8_small_m, gfx942);
 // ============================================================================
 
 namespace sybila::kernels {
