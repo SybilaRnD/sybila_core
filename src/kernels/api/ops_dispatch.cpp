@@ -422,6 +422,10 @@ void sybila_mhc_aux_mean_store_bf16(const void* residual_4h_bf16, void* aux_stag
     sybila::kernels::active_ops().mhc_aux_mean_store_bf16(residual_4h_bf16, aux_staging_3h_bf16, num_tokens, hidden_size, aux_slot, stream);
 }
 
+void sybila_transpose_groups_bf16(const void* src_bf16, void* dst_bf16, int32_t T, int32_t G, int32_t D, int32_t to_group_major, hipStream_t stream) {
+    sybila::kernels::active_ops().transpose_groups_bf16(src_bf16, dst_bf16, T, G, D, to_group_major, stream);
+}
+
 void sybila_gather_selected_rows_bf16(const void* src_bf16, const int32_t* num_accepted, void* dst_bf16, int32_t num_reqs, int32_t mtp_k, int32_t row_dim, hipStream_t stream) {
     sybila::kernels::active_ops().gather_selected_rows_bf16(src_bf16, num_accepted, dst_bf16, num_reqs, mtp_k, row_dim, stream);
 }

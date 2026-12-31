@@ -66,6 +66,7 @@ void register_generic_ops(OpTable& t) noexcept {
     t.mhc_prenorm_sinkhorn = &generic::sybila_mhc_prenorm_sinkhorn;
     t.mhc_post_only_bf16 = &generic::sybila_mhc_post_only_bf16;
     t.mhc_aux_mean_store_bf16 = &generic::sybila_mhc_aux_mean_store_bf16;
+    t.transpose_groups_bf16 = &generic::sybila_transpose_groups_bf16;
     t.gather_selected_rows_bf16 = &generic::sybila_gather_selected_rows_bf16;
     t.gather_logits_f32 = &generic::sybila_gather_logits_f32;
     t.apply_penalties_and_filter_probs = &generic::sybila_apply_penalties_and_filter_probs;

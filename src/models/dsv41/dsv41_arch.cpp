@@ -1033,7 +1033,7 @@ Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
     v.hsaco_fsk_done_cnt = static_cast<uint32_t*>(alloc(64 * sizeof(uint32_t)));
     v.router_partial_f32 = static_cast<float*>(alloc(
         static_cast<size_t>(std::max(8 * T_dec, T)) * static_cast<size_t>(kNumExperts) * sizeof(float)));
-    v.mtp_main_shard_out = alloc(static_cast<size_t>(T) * 640ULL * 2ULL);
+    v.mtp_main_shard_out = alloc(static_cast<size_t>(T) * static_cast<size_t>(kHiddenSize / tp) * 2ULL);
 
     v.oob_flag = static_cast<int32_t*>(alloc(16 * sizeof(int32_t)));
 
@@ -1182,8 +1182,8 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         auto& W = weights_[static_cast<size_t>(rank)];
         const hipStream_t st = ctx.main_streams[rank];
 
-        // Level-3 self-contained gfx90a AMDGCN .hsaco discovery (BEFORE loading weights so we prepack in-place!)
-        if (ctx.cfg.enable_hsaco && tp_size_ == 8 &&
+        // Level-3 self-contained gfx90a AMDGCN .hsaco discovery (topology-agnostic: ALL PP x TP!)
+        if (ctx.cfg.enable_hsaco &&
             std::strcmp(sybila_kernel_active_backend(), "gfx90a") == 0) {
             const std::string arch_name = sybila_kernel_active_backend();
             const std::string hdir = sybila::hsaco::resolve_hsaco_dir(arch_name, ctx.cfg.opt_dir);
@@ -1196,7 +1196,7 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                 }
             }
         }
-        W.use_gfx90a_hsaco = W.hsaco.active && (tp_size_ == 8) &&
+        W.use_gfx90a_hsaco = W.hsaco.active &&
             W.hsaco.registry &&
             W.hsaco.registry->has("mxfp8v2_1792x5120_w4_g10_m8_v21_kp") &&
             W.hsaco.registry->has("mxfp8v2_1792x5120_w4_g10_m16_v21_kp") &&
@@ -1511,6 +1511,106 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             w2_sc   = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(num_exp) * s2_e_b,  false, rank, "w2_sc"));
             if (!w13_fp4 || !w13_sc || !w2_fp4 || !w2_sc) return false;
 
+            constexpr int kSliceInter = 288;
+            if (W.use_gfx90a_hsaco && (moe_inter_l % kSliceInter == 0)) {
+                // Topology-agnostic 0-extra-VRAM sliced prepack (n_slices = 8/tp: 1 on TP8, 2 on TP4, 4 on TP2, 8 on TP1!)
+                const int n_slices = moe_inter_l / kSliceInter;
+                const size_t w13_sl_e   = static_cast<size_t>(2 * kSliceInter) * (kHiddenSize / 2);
+                const size_t s13_sl_e   = static_cast<size_t>(2 * kSliceInter) * (kHiddenSize / 32);
+                const size_t w2_sl_e    = static_cast<size_t>(kHiddenSize) * static_cast<size_t>(kSliceInter / 2);
+                const size_t s2_sl_e    = static_cast<size_t>(kHiddenSize) * static_cast<size_t>(kSliceInter / 32);
+                const size_t half_w13_s = w13_sl_e / 2;
+                const size_t half_s13_s = s13_sl_e / 2;
+                const size_t row_w_tot  = static_cast<size_t>(kMoeInterSize / 2);
+                const size_t row_w_s    = static_cast<size_t>(kSliceInter / 2);
+                const size_t row_s_tot  = static_cast<size_t>(kMoeInterSize / 32);
+                const size_t row_s_s    = static_cast<size_t>(kSliceInter / 32);
+                const size_t w13_sl_tot = static_cast<size_t>(num_exp) * w13_sl_e;
+                const size_t s13_sl_tot = static_cast<size_t>(num_exp) * s13_sl_e;
+                const size_t w2_sl_tot  = static_cast<size_t>(num_exp) * w2_sl_e;
+                const size_t s2_sl_tot  = static_cast<size_t>(num_exp) * s2_sl_e;
+
+                if (!ensure_tmp_fp4(std::max(w13_sl_tot, w2_sl_tot), std::max(s13_sl_tot, s2_sl_tot))) {
+                    return false;
+                }
+                std::vector<uint8_t> h_w13(w13_sl_tot, 0);
+                std::vector<uint8_t> h_s13(s13_sl_tot, 127);
+                std::vector<uint8_t> h_w2 (w2_sl_tot,  0);
+                std::vector<uint8_t> h_s2 (s2_sl_tot,  127);
+
+                for (int sl = 0; sl < n_slices; ++sl) {
+                    const int sub_r = tp_rank * n_slices + sl;
+                    std::fill(h_w13.begin(), h_w13.end(), 0);
+                    std::fill(h_s13.begin(), h_s13.end(), 127);
+                    std::fill(h_w2.begin(),  h_w2.end(),  0);
+                    std::fill(h_s2.begin(),  h_s2.end(),  127);
+
+                    for (int e = 0; e < num_exp; ++e) {
+                        const std::string ep = pfx + std::to_string(e) + ".";
+                        if (const SafetensorEntry* e1 = ckpt.find(ep + "w1.weight")) {
+                            const SafetensorEntry* s1 = ckpt.find(ep + "w1.scale");
+                            (void)read_bytes(ep + "w1.weight", e1, static_cast<uint64_t>(sub_r) * half_w13_s, half_w13_s,
+                                             h_w13.data() + static_cast<size_t>(e) * w13_sl_e);
+                            if (s1) {
+                                (void)read_bytes(ep + "w1.scale", s1, static_cast<uint64_t>(sub_r) * half_s13_s, half_s13_s,
+                                                 h_s13.data() + static_cast<size_t>(e) * s13_sl_e);
+                            }
+                        }
+                        if (const SafetensorEntry* e3 = ckpt.find(ep + "w3.weight")) {
+                            const SafetensorEntry* s3 = ckpt.find(ep + "w3.scale");
+                            (void)read_bytes(ep + "w3.weight", e3, static_cast<uint64_t>(sub_r) * half_w13_s, half_w13_s,
+                                             h_w13.data() + static_cast<size_t>(e) * w13_sl_e + half_w13_s);
+                            if (s3) {
+                                (void)read_bytes(ep + "w3.scale", s3, static_cast<uint64_t>(sub_r) * half_s13_s, half_s13_s,
+                                                 h_s13.data() + static_cast<size_t>(e) * s13_sl_e + half_s13_s);
+                            }
+                        }
+                        if (const SafetensorEntry* e2 = ckpt.find(ep + "w2.weight")) {
+                            const SafetensorEntry* s2 = ckpt.find(ep + "w2.scale");
+                            const uint8_t* mp_w = smap.ptr_for(e2, 0, e2->byte_size);
+                            const uint8_t* mp_s = s2 ? smap.ptr_for(s2, 0, s2->byte_size) : nullptr;
+                            std::vector<uint8_t> fb_w, fb_s;
+                            if (!mp_w) {
+                                if (ckpt.read_tensor_host(ep + "w2.weight", fb_w)) mp_w = fb_w.data();
+                            }
+                            if (s2 && !mp_s) {
+                                if (ckpt.read_tensor_host(ep + "w2.scale", fb_s)) mp_s = fb_s.data();
+                            }
+                            if (mp_w && mp_s) {
+                                uint8_t* dst_w = h_w2.data() + static_cast<size_t>(e) * w2_sl_e;
+                                uint8_t* dst_s = h_s2.data() + static_cast<size_t>(e) * s2_sl_e;
+                                const size_t col_w_off = static_cast<size_t>(sub_r) * row_w_s;
+                                const size_t col_s_off = static_cast<size_t>(sub_r) * row_s_s;
+                                for (int r = 0; r < kHiddenSize; ++r) {
+                                    std::memcpy(dst_w + static_cast<size_t>(r) * row_w_s,
+                                                mp_w  + static_cast<size_t>(r) * row_w_tot + col_w_off, row_w_s);
+                                    std::memcpy(dst_s + static_cast<size_t>(r) * row_s_s,
+                                                mp_s  + static_cast<size_t>(r) * row_s_tot + col_s_off, row_s_s);
+                                }
+                            }
+                        }
+                    }
+
+                    (void)hipMemcpyAsync(tmp_fp4_w, h_w13.data(), w13_sl_tot, hipMemcpyHostToDevice, st);
+                    (void)hipMemcpyAsync(tmp_fp4_s, h_s13.data(), s13_sl_tot, hipMemcpyHostToDevice, st);
+                    sybila_prepack_mxfp4_unified(
+                        tmp_fp4_w, tmp_fp4_s,
+                        w13_fp4 + static_cast<size_t>(sl) * w13_sl_tot,
+                        w13_sc  + static_cast<size_t>(sl) * s13_sl_tot,
+                        num_exp, 2 * kSliceInter, kHiddenSize, st);
+                    (void)hipMemcpyAsync(tmp_fp4_w, h_w2.data(), w2_sl_tot, hipMemcpyHostToDevice, st);
+                    (void)hipMemcpyAsync(tmp_fp4_s, h_s2.data(), s2_sl_tot, hipMemcpyHostToDevice, st);
+                    sybila_prepack_mxfp4_unified(
+                        tmp_fp4_w, tmp_fp4_s,
+                        w2_fp4 + static_cast<size_t>(sl) * w2_sl_tot,
+                        w2_sc  + static_cast<size_t>(sl) * s2_sl_tot,
+                        num_exp, kHiddenSize, kSliceInter, st);
+                    (void)hipStreamSynchronize(st);
+                }
+                out_prepacked = true;
+                return true;
+            }
+
             std::vector<uint8_t> h_w13(static_cast<size_t>(num_exp) * w13_e_b, 0);
             std::vector<uint8_t> h_s13(static_cast<size_t>(num_exp) * s13_e_b, 127);
             std::vector<uint8_t> h_w2 (static_cast<size_t>(num_exp) * w2_e_b,  0);
@@ -1568,27 +1668,11 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                     }
                 }
             }
-            if (W.use_gfx90a_hsaco && ((2 * moe_inter_l) % 32 == 0) && (moe_inter_l % 32 == 0)) {
-                const size_t need_w = std::max(h_w13.size(), h_w2.size());
-                const size_t need_s = std::max(h_s13.size(), h_s2.size());
-                if (!ensure_tmp_fp4(need_w, need_s)) return false;
-                (void)hipMemcpyAsync(tmp_fp4_w, h_w13.data(), h_w13.size(), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(tmp_fp4_s, h_s13.data(), h_s13.size(), hipMemcpyHostToDevice, st);
-                sybila_prepack_mxfp4_unified(tmp_fp4_w, tmp_fp4_s, w13_fp4, w13_sc,
-                                             num_exp, 2 * moe_inter_l, kHiddenSize, st);
-                (void)hipMemcpyAsync(tmp_fp4_w, h_w2.data(), h_w2.size(), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(tmp_fp4_s, h_s2.data(), h_s2.size(), hipMemcpyHostToDevice, st);
-                sybila_prepack_mxfp4_unified(tmp_fp4_w, tmp_fp4_s, w2_fp4, w2_sc,
-                                             num_exp, kHiddenSize, moe_inter_l, st);
-                (void)hipStreamSynchronize(st);
-                out_prepacked = true;
-            } else {
-                (void)hipMemcpyAsync(w13_fp4, h_w13.data(), h_w13.size(), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(w13_sc,  h_s13.data(), h_s13.size(), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(w2_fp4,  h_w2.data(),  h_w2.size(),  hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(w2_sc,   h_s2.data(),  h_s2.size(),  hipMemcpyHostToDevice, st);
-                (void)hipStreamSynchronize(st);
-            }
+            (void)hipMemcpyAsync(w13_fp4, h_w13.data(), h_w13.size(), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(w13_sc,  h_s13.data(), h_s13.size(), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(w2_fp4,  h_w2.data(),  h_w2.size(),  hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(w2_sc,   h_s2.data(),  h_s2.size(),  hipMemcpyHostToDevice, st);
+            (void)hipStreamSynchronize(st);
             return true;
         };
 
@@ -1777,12 +1861,13 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         // DSpark 3-layer parallel speculator + Rank-256 Markov head (last stage only!)
         if (has_mtp && is_last && ok.load()) {
             if (W.use_gfx90a_hsaco) {
+                const int32_t mtp_n_l = kHiddenSize / tp_size_;
                 if (!load_mxfp8("mtp.0.main_proj", kHiddenSize, 3 * kHiddenSize,
-                                tp_rank * 640, 640, 0, 3 * kHiddenSize, W.mtp_main_proj) ||
+                                tp_rank * mtp_n_l, mtp_n_l, 0, 3 * kHiddenSize, W.mtp_main_proj) ||
                     !prepack_mxfp8_inplace(W.mtp_main_proj, 1)) {
                     ok.store(false);
                 } else {
-                    W.mtp_main_proj_sharded = true;
+                    W.mtp_main_proj_sharded = (tp_size_ > 1);
                 }
             } else {
                 if (!load_mxfp8("mtp.0.main_proj", kHiddenSize, 3 * kHiddenSize,
@@ -2549,13 +2634,18 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
     const void* router_w, const void* router_w_p16, const float* router_bias,
     const uint8_t* w13_u, const uint8_t* s13_u,
     const uint8_t* w2_u,  const uint8_t* s2_u,
-    int T, int E, int topk, hipStream_t stream
+    int T, int E, int topk, int n_slices, hipStream_t stream
 ) const {
-    if (T <= 0) return;
+    if (T <= 0 || n_slices <= 0) return;
     auto& sc = scratch_[static_cast<size_t>(rank)];
     const auto& W = weights_[static_cast<size_t>(rank)];
     const auto& reg = *W.hsaco.registry;
     const int TL = T * topk;
+
+    const size_t w13_sl_b = static_cast<size_t>(E) * 576ULL * 2560ULL;
+    const size_t s13_sl_b = static_cast<size_t>(E) * 576ULL * 160ULL;
+    const size_t w2_sl_b  = static_cast<size_t>(E) * 5120ULL * 144ULL;
+    const size_t s2_sl_b  = static_cast<size_t>(E) * 5120ULL * 9ULL;
 
     // 1. Router GEMM -> sc.router_partial_f32 [r_splits, T, E] FP32
     int r_splits = 1;
@@ -2581,7 +2671,7 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
         ctx.rocblas[rank].gemm_bf16_nt(x_bf16, router_w, sc.router_partial_f32, T, E, kHiddenSize, /*out_f32=*/true);
     }
 
-    // 2. Pure-DPP SqrtSoftplus+Bias TopK + HSACO Tile Planner + Level-3 AMDGCN MXFP4 G1 & G2
+    // 2. Pure-DPP SqrtSoftplus+Bias TopK + HSACO Tile Planner + Level-3 AMDGCN MXFP4 G1 & G2 (n_slices x 288!)
     if (TL <= 1024) {
         const int max_g = std::min(sc.moe_max_tiles, (TL <= 256) ? TL : std::min(TL, E + TL / 8));
         sybila_dsv41_router_topk_plan(
@@ -2595,23 +2685,6 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
         const char* g1_stem = use_v22
             ? ((topk == 6) ? "dec_g1_x9_w8_lut_v22_k6_kp"      : "dec_g1_x9_w8_lut_v22_k3_kp")
             : ((topk == 6) ? "dec_g1_x9_w8_lut_s1_p2_k6_v21_kp" : "dec_g1_x9_w8_lut_s1_p2_k3_v21_kp");
-        sybila::hsaco::DecodeMxfp4G1Args g1{};
-        g1.x        = reinterpret_cast<uint64_t>(x_bf16);
-        g1.w_u      = reinterpret_cast<uint64_t>(w13_u);
-        g1.s_u      = reinterpret_cast<uint64_t>(s13_u);
-        g1.exp_ids  = reinterpret_cast<uint64_t>(sc.moe_tile_eid);
-        g1.grp_offs = reinterpret_cast<uint64_t>(sc.moe_tile_st);
-        g1.grp_cnts = reinterpret_cast<uint64_t>(sc.moe_tile_cnt);
-        g1.order    = reinterpret_cast<uint64_t>(sc.moe_sorted);
-        g1.out_ptr  = reinterpret_cast<uint64_t>(sc.moe_inter_bf16);
-        g1.lut_ptr  = reinterpret_cast<uint64_t>(W.fp4_lut);
-        g1.TL       = TL;
-        g1.limit    = kSwigluLimit;
-        (void)sybila::hsaco::HsacoRegistry::launch(
-            reg.get(g1_stem), 9, static_cast<uint32_t>(max_g), 1, 512, 1, 1, 0, stream, g1);
-
-        (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T) * kHiddenSize * sizeof(float), stream);
-
         const char* g2_stem = nullptr;
         uint32_t g2_gx = 40, g2_bx = 128;
         if (use_v22) {
@@ -2624,19 +2697,41 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
             g2_stem = (topk == 6) ? "dec_g2_w2_lut_s1_p2_k6_v21_kp" : "dec_g2_w2_lut_s1_p2_k3_v21_kp";
             g2_gx = 40; g2_bx = 128;
         }
-        sybila::hsaco::DecodeMxfp4G2Args g2{};
-        g2.inter    = reinterpret_cast<uint64_t>(sc.moe_inter_bf16);
-        g2.w2_u     = reinterpret_cast<uint64_t>(w2_u);
-        g2.s2_u     = reinterpret_cast<uint64_t>(s2_u);
-        g2.exp_ids  = reinterpret_cast<uint64_t>(sc.moe_tile_eid);
-        g2.grp_offs = reinterpret_cast<uint64_t>(sc.moe_tile_st);
-        g2.grp_cnts = reinterpret_cast<uint64_t>(sc.moe_tile_cnt);
-        g2.order    = reinterpret_cast<uint64_t>(sc.moe_sorted);
-        g2.slot_w   = reinterpret_cast<uint64_t>(sc.moe_topk_w);
-        g2.out_f32  = reinterpret_cast<uint64_t>(sc.moe_out_f32);
-        g2.lut_ptr  = reinterpret_cast<uint64_t>(W.fp4_lut);
-        (void)sybila::hsaco::HsacoRegistry::launch(
-            reg.get(g2_stem), g2_gx, static_cast<uint32_t>(max_g), 1, g2_bx, 1, 1, 0, stream, g2);
+        hipFunction_t fn_g1 = reg.get(g1_stem);
+        hipFunction_t fn_g2 = reg.get(g2_stem);
+
+        (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T) * kHiddenSize * sizeof(float), stream);
+
+        for (int sl = 0; sl < n_slices; ++sl) {
+            sybila::hsaco::DecodeMxfp4G1Args g1{};
+            g1.x        = reinterpret_cast<uint64_t>(x_bf16);
+            g1.w_u      = reinterpret_cast<uint64_t>(w13_u + static_cast<size_t>(sl) * w13_sl_b);
+            g1.s_u      = reinterpret_cast<uint64_t>(s13_u + static_cast<size_t>(sl) * s13_sl_b);
+            g1.exp_ids  = reinterpret_cast<uint64_t>(sc.moe_tile_eid);
+            g1.grp_offs = reinterpret_cast<uint64_t>(sc.moe_tile_st);
+            g1.grp_cnts = reinterpret_cast<uint64_t>(sc.moe_tile_cnt);
+            g1.order    = reinterpret_cast<uint64_t>(sc.moe_sorted);
+            g1.out_ptr  = reinterpret_cast<uint64_t>(sc.moe_inter_bf16);
+            g1.lut_ptr  = reinterpret_cast<uint64_t>(W.fp4_lut);
+            g1.TL       = TL;
+            g1.limit    = kSwigluLimit;
+            (void)sybila::hsaco::HsacoRegistry::launch(
+                fn_g1, 9, static_cast<uint32_t>(max_g), 1, 512, 1, 1, 0, stream, g1);
+
+            sybila::hsaco::DecodeMxfp4G2Args g2{};
+            g2.inter    = reinterpret_cast<uint64_t>(sc.moe_inter_bf16);
+            g2.w2_u     = reinterpret_cast<uint64_t>(w2_u + static_cast<size_t>(sl) * w2_sl_b);
+            g2.s2_u     = reinterpret_cast<uint64_t>(s2_u + static_cast<size_t>(sl) * s2_sl_b);
+            g2.exp_ids  = reinterpret_cast<uint64_t>(sc.moe_tile_eid);
+            g2.grp_offs = reinterpret_cast<uint64_t>(sc.moe_tile_st);
+            g2.grp_cnts = reinterpret_cast<uint64_t>(sc.moe_tile_cnt);
+            g2.order    = reinterpret_cast<uint64_t>(sc.moe_sorted);
+            g2.slot_w   = reinterpret_cast<uint64_t>(sc.moe_topk_w);
+            g2.out_f32  = reinterpret_cast<uint64_t>(sc.moe_out_f32);
+            g2.lut_ptr  = reinterpret_cast<uint64_t>(W.fp4_lut);
+            (void)sybila::hsaco::HsacoRegistry::launch(
+                fn_g2, g2_gx, static_cast<uint32_t>(max_g), 1, g2_bx, 1, 1, 0, stream, g2);
+        }
         return;
     }
 
@@ -2649,37 +2744,42 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
         sc.moe_exp_counts, sc.moe_exp_offs,
         T, E, topk, r_splits, /*tile_m=*/64, max_tiles, kRoutedScale, stream);
 
-    sybila::hsaco::PrefillMxfp4G1Args pg1{};
-    pg1.x        = reinterpret_cast<uint64_t>(x_bf16);
-    pg1.w13_p    = reinterpret_cast<uint64_t>(w13_u);
-    pg1.s13_p    = reinterpret_cast<uint64_t>(s13_u);
-    pg1.tile_exp = reinterpret_cast<uint64_t>(sc.moe_tile_eid);
-    pg1.tile_off = reinterpret_cast<uint64_t>(sc.moe_tile_st);
-    pg1.tile_cnt = reinterpret_cast<uint64_t>(sc.moe_tile_cnt);
-    pg1.order    = reinterpret_cast<uint64_t>(sc.moe_sorted);
-    pg1.inter    = reinterpret_cast<uint64_t>(sc.moe_inter_bf16);
-    pg1.lut_ptr  = reinterpret_cast<uint64_t>(W.fp4_lut);
-    pg1.limit    = kSwigluLimit;
     const char* pg1_stem = (topk == 6) ? "mxfp4_g1_l2swiz_k6" : "mxfp4_g1_l2swiz_k3";
-    (void)sybila::hsaco::HsacoRegistry::launch(
-        reg.get(pg1_stem), 3, static_cast<uint32_t>(max_tiles), 1, 192, 1, 1, 0, stream, pg1);
+    const char* pg2_stem = (topk == 6) ? "mxfp4_g2_w8_atomic_k6_w19" : "mxfp4_g2_w8_atomic_k3_w19";
+    hipFunction_t fn_pg1 = reg.get(pg1_stem);
+    hipFunction_t fn_pg2 = reg.get(pg2_stem);
 
     (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T) * kHiddenSize * sizeof(float), stream);
 
-    sybila::hsaco::PrefillMxfp4G2Args pg2{};
-    pg2.inter    = reinterpret_cast<uint64_t>(sc.moe_inter_bf16);
-    pg2.w2_p     = reinterpret_cast<uint64_t>(w2_u);
-    pg2.s2_p     = reinterpret_cast<uint64_t>(s2_u);
-    pg2.tile_exp = reinterpret_cast<uint64_t>(sc.moe_tile_eid);
-    pg2.tile_off = reinterpret_cast<uint64_t>(sc.moe_tile_st);
-    pg2.tile_cnt = reinterpret_cast<uint64_t>(sc.moe_tile_cnt);
-    pg2.order    = reinterpret_cast<uint64_t>(sc.moe_sorted);
-    pg2.slot_w   = reinterpret_cast<uint64_t>(sc.moe_topk_w);
-    pg2.out_ptr  = reinterpret_cast<uint64_t>(sc.moe_out_f32);
-    pg2.lut_ptr  = reinterpret_cast<uint64_t>(W.fp4_lut);
-    const char* pg2_stem = (topk == 6) ? "mxfp4_g2_w8_atomic_k6_w19" : "mxfp4_g2_w8_atomic_k3_w19";
-    (void)sybila::hsaco::HsacoRegistry::launch(
-        reg.get(pg2_stem), 10, static_cast<uint32_t>(max_tiles), 1, 512, 1, 1, 0, stream, pg2);
+    for (int sl = 0; sl < n_slices; ++sl) {
+        sybila::hsaco::PrefillMxfp4G1Args pg1{};
+        pg1.x        = reinterpret_cast<uint64_t>(x_bf16);
+        pg1.w13_p    = reinterpret_cast<uint64_t>(w13_u + static_cast<size_t>(sl) * w13_sl_b);
+        pg1.s13_p    = reinterpret_cast<uint64_t>(s13_u + static_cast<size_t>(sl) * s13_sl_b);
+        pg1.tile_exp = reinterpret_cast<uint64_t>(sc.moe_tile_eid);
+        pg1.tile_off = reinterpret_cast<uint64_t>(sc.moe_tile_st);
+        pg1.tile_cnt = reinterpret_cast<uint64_t>(sc.moe_tile_cnt);
+        pg1.order    = reinterpret_cast<uint64_t>(sc.moe_sorted);
+        pg1.inter    = reinterpret_cast<uint64_t>(sc.moe_inter_bf16);
+        pg1.lut_ptr  = reinterpret_cast<uint64_t>(W.fp4_lut);
+        pg1.limit    = kSwigluLimit;
+        (void)sybila::hsaco::HsacoRegistry::launch(
+            fn_pg1, 3, static_cast<uint32_t>(max_tiles), 1, 192, 1, 1, 0, stream, pg1);
+
+        sybila::hsaco::PrefillMxfp4G2Args pg2{};
+        pg2.inter    = reinterpret_cast<uint64_t>(sc.moe_inter_bf16);
+        pg2.w2_p     = reinterpret_cast<uint64_t>(w2_u + static_cast<size_t>(sl) * w2_sl_b);
+        pg2.s2_p     = reinterpret_cast<uint64_t>(s2_u + static_cast<size_t>(sl) * s2_sl_b);
+        pg2.tile_exp = reinterpret_cast<uint64_t>(sc.moe_tile_eid);
+        pg2.tile_off = reinterpret_cast<uint64_t>(sc.moe_tile_st);
+        pg2.tile_cnt = reinterpret_cast<uint64_t>(sc.moe_tile_cnt);
+        pg2.order    = reinterpret_cast<uint64_t>(sc.moe_sorted);
+        pg2.slot_w   = reinterpret_cast<uint64_t>(sc.moe_topk_w);
+        pg2.out_ptr  = reinterpret_cast<uint64_t>(sc.moe_out_f32);
+        pg2.lut_ptr  = reinterpret_cast<uint64_t>(W.fp4_lut);
+        (void)sybila::hsaco::HsacoRegistry::launch(
+            fn_pg2, 10, static_cast<uint32_t>(max_tiles), 1, 512, 1, 1, 0, stream, pg2);
+    }
 }
 
 void Dsv41Arch::run_grouped_wo_a(
@@ -2701,18 +2801,17 @@ void Dsv41Arch::run_grouped_wo_a(
         }
         return;
     }
+    // Zero-memcpy2D GPU transpose path: reuse dead sc.q_full_buf ([G,T,4096]) & sc.attn_out_buf ([G,T,1024])!
     const auto& sc = scratch_[static_cast<size_t>(rank)];
-    const size_t in_pitch  = static_cast<size_t>(groups_local) * 4096ULL * 2;
-    const size_t out_pitch = static_cast<size_t>(groups_local) * kOLoraPerGroup * 2;
+    sybila_transpose_groups_bf16(attn_out_bf16, sc.q_full_buf, T, groups_local, 4096, /*to_group_major=*/1, stream);
+    const size_t in_grp_bytes  = static_cast<size_t>(T) * 4096ULL * 2ULL;
+    const size_t out_grp_bytes = static_cast<size_t>(T) * static_cast<size_t>(kOLoraPerGroup) * 2ULL;
     for (int g = 0; g < groups_local; ++g) {
-        const uint8_t* src = static_cast<const uint8_t*>(attn_out_bf16) + static_cast<size_t>(g) * 4096ULL * 2;
-        uint8_t*       dst = static_cast<uint8_t*>(o_lora_out_bf16) + static_cast<size_t>(g) * kOLoraPerGroup * 2;
-        (void)hipMemcpy2DAsync(sc.wo_a_grp_in, 4096ULL * 2, src, in_pitch, 4096ULL * 2,
-                               static_cast<size_t>(T), hipMemcpyDeviceToDevice, stream);
-        run_mxfp8_linear(ctx, rank, sc.wo_a_grp_in, wo_a_grps[static_cast<size_t>(g)], sc.wo_a_grp_out, T, stream);
-        (void)hipMemcpy2DAsync(dst, out_pitch, sc.wo_a_grp_out, kOLoraPerGroup * 2, kOLoraPerGroup * 2,
-                               static_cast<size_t>(T), hipMemcpyDeviceToDevice, stream);
+        const uint8_t* src = static_cast<const uint8_t*>(sc.q_full_buf)   + static_cast<size_t>(g) * in_grp_bytes;
+        uint8_t*       dst = static_cast<uint8_t*>(sc.attn_out_buf)       + static_cast<size_t>(g) * out_grp_bytes;
+        run_mxfp8_linear(ctx, rank, src, wo_a_grps[static_cast<size_t>(g)], dst, T, stream);
     }
+    sybila_transpose_groups_bf16(sc.attn_out_buf, o_lora_out_bf16, T, groups_local, kOLoraPerGroup, /*to_group_major=*/0, stream);
 }
 
 // ============================================================================
@@ -3235,12 +3334,12 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         run_mxfp8_sh_w13_swiglu(ctx, rank, sc.x_norm, L.sh_w13, sc.sh_act, T_cur, sh_inter_l, stream);
         run_mxfp8_linear(ctx, rank, sc.sh_act, L.sh_w2, sc.sh_out, T_cur, stream);
 
-        // 2h. 384-Expert MXFP4 Routed MoE (Level-3 gfx90a .hsaco when prepacked, else Tier-0/1 portable!)
+        // 2h. 384-Expert MXFP4 Routed MoE (Level-3 gfx90a .hsaco for ALL TP via 288-slices, else Tier-0/1!)
         if (L.experts_prepacked && W.use_gfx90a_hsaco && W.hsaco.registry && W.fp4_lut) {
             run_mxfp4_moe_hsaco(
                 ctx, rank, sc.x_norm, L.router_w, L.router_w_p16, L.router_bias,
                 L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
-                T_cur, kNumExperts, kTopKExperts, stream);
+                T_cur, kNumExperts, kTopKExperts, moe_inter_l / 288, stream);
         } else {
             sybila_moe_router_topk(
                 sc.x_norm, L.router_w, L.router_bias,
@@ -3450,7 +3549,7 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
     if (T_ctx > 0 && W.mtp_main_proj.w != nullptr && W.mtp_main_norm != nullptr) {
         if (W.mtp_main_proj_sharded && sc.mtp_main_shard_out != nullptr) {
             run_mxfp8_linear(ctx, rank, ctx_aux, W.mtp_main_proj, sc.mtp_main_shard_out, T_ctx, stream);
-            sybila_xgmi_allgather(xp, sc.mtp_main_shard_out, sc.x_sub_out, T_ctx, 640, /*gather_dim=*/1, sq, stream);
+            sybila_xgmi_allgather(xp, sc.mtp_main_shard_out, sc.x_sub_out, T_ctx, kHiddenSize / tp, /*gather_dim=*/1, sq, stream);
         } else {
             run_mxfp8_linear(ctx, rank, ctx_aux, W.mtp_main_proj, sc.x_sub_out, T_ctx, stream);
         }
@@ -3607,12 +3706,12 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
         run_mxfp8_sh_w13_swiglu(ctx, rank, sc.x_norm, D.sh_w13, sc.sh_act, T_q, sh_inter_l, stream);
         run_mxfp8_linear(ctx, rank, sc.sh_act, D.sh_w2, sc.sh_out, T_q, stream);
 
-        // 128-Expert MXFP4 Routed MoE (Level-3 gfx90a .hsaco when prepacked, else Tier-0/1 portable!)
+        // 128-Expert MXFP4 Routed MoE (Level-3 gfx90a .hsaco for ALL TP via 288-slices, else Tier-0/1!)
         if (D.experts_prepacked && W.use_gfx90a_hsaco && W.hsaco.registry && W.fp4_lut) {
             run_mxfp4_moe_hsaco(
                 ctx, rank, sc.x_norm, D.router_w, D.router_w_p16, D.router_bias,
                 D.w13_fp4, D.w13_scale, D.w2_fp4, D.w2_scale,
-                T_q, kDraftExperts, kDraftTopK, stream);
+                T_q, kDraftExperts, kDraftTopK, moe_inter_l / 288, stream);
         } else {
             sybila_moe_router_topk(
                 sc.x_norm, D.router_w, D.router_bias,

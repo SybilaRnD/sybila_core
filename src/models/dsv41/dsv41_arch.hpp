@@ -573,7 +573,7 @@ private:
                              const void* router_w, const void* router_w_p16, const float* router_bias,
                              const uint8_t* w13_u, const uint8_t* s13_u,
                              const uint8_t* w2_u,  const uint8_t* s2_u,
-                             int T, int E, int topk, hipStream_t stream) const;
+                             int T, int E, int topk, int n_slices, hipStream_t stream) const;
     void run_grouped_wo_a(GpuContext& ctx, int rank,
                           const void* attn_out_bf16,
                           const std::array<Mxfp8Weight, kOGroups>& wo_a_grps,

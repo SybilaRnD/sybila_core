@@ -965,6 +965,17 @@ void sybila_mhc_aux_mean_store_bf16(
     hipStream_t stream
 );
 
+// Fast coalesced group transpose: [T, G, D] <-> [G, T, D] BF16 (0 memcpy2D overhead on TP<8 grouped wo_a!)
+void sybila_transpose_groups_bf16(
+    const void* src_bf16,
+    void*       dst_bf16,
+    int32_t     T,
+    int32_t     G,
+    int32_t     D,
+    int32_t     to_group_major,    /* 1: [T,G,D]->[G,T,D]; 0: [G,T,D]->[T,G,D] */
+    hipStream_t stream
+);
+
 // ----------------------------------------------------------------------------
 // A5. Unified 32-CTA Split-Vocab Sampling, Penalties & MTP/DSPARK (sampling_mtp.hip)
 // ----------------------------------------------------------------------------

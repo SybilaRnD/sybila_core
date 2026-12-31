@@ -2405,11 +2405,104 @@ void test_dsv41_gfx90a_hsaco_ops(hipStream_t stream) {
                   st_dp.cos_sim > 0.999999 && st_dp.max_abs < 1e-3f,
                   "10F: LIVE .hsaco prefill mxfp4_g1/g2_atomic_k6 vs portable/dec: cos=%.6f max_abs=%.5f dp_max=%.5f",
                   st_pref.cos_sim, st_pref.max_abs, st_dp.max_abs);
+
+            // 10G. Topology-agnostic 2x288 (TP4) sliced .hsaco MoE vs portable (inter=576) + transpose_groups_bf16!
+            {
+                constexpr int SLICES = 2, INTER_L = SLICES * INTER, N13_L = 2 * INTER_L;
+                std::vector<uint8_t> hw13_f(size_t(E) * N13_L * (K / 2)), hs13_f(size_t(E) * N13_L * (K / 32));
+                std::vector<uint8_t> hw2_f (size_t(E) * K * (INTER_L / 2)), hs2_f(size_t(E) * K * (INTER_L / 32));
+                for (auto& b : hw13_f) b = static_cast<uint8_t>(rng.randint(0, 256));
+                for (auto& b : hs13_f) b = static_cast<uint8_t>(rng.randint(122, 126));
+                for (auto& b : hw2_f)  b = static_cast<uint8_t>(rng.randint(0, 256));
+                for (auto& b : hs2_f)  b = static_cast<uint8_t>(rng.randint(122, 126));
+
+                GpuBuf<uint8_t> dw13_f(hw13_f.size()), ds13_f(hs13_f.size()), dw2_f(hw2_f.size()), ds2_f(hs2_f.size());
+                GpuBuf<uint16_t> d_inter_full(TL * INTER_L);
+                GpuBuf<float> d_ref_sl(T * K), d_hs_sl(T * K);
+                dw13_f.upload(hw13_f); ds13_f.upload(hs13_f); dw2_f.upload(hw2_f); ds2_f.upload(hs2_f);
+                sybila_moe_mxfp4_w1(d_x.ptr, dw13_f.ptr, ds13_f.ptr, d_tid.ptr, d_inter_full.ptr,
+                                    T, K, INTER_L, TOPK, SYBILA_MOE_ACT_SWIGLU_CLAMPED, 10.0f, stream);
+                sybila_moe_mxfp4_w2_reduce(d_inter_full.ptr, dw2_f.ptr, ds2_f.ptr, d_tid.ptr, d_tw.ptr,
+                                           d_ref_sl.ptr, T, K, INTER_L, TOPK, stream);
+
+                d_hs_sl.zero();
+                sybila_dsv41_router_topk_plan(
+                    d_rlog.ptr, nullptr, d_tid_plan.ptr, d_tw_plan.ptr,
+                    d_eid.ptr, d_goff.ptr, d_gcnt.ptr, d_ord.ptr, d_ec.ptr, d_eo.ptr,
+                    T, E, TOPK, 1, 8, 64, 1.5f, stream);
+                for (int sl = 0; sl < SLICES; ++sl) {
+                    std::vector<uint8_t> sw13(size_t(E) * N13 * (K / 2)), ss13(size_t(E) * N13 * (K / 32));
+                    std::vector<uint8_t> sw2 (size_t(E) * K * (INTER / 2)), ss2(size_t(E) * K * (INTER / 32));
+                    const size_t half_w13_l = size_t(INTER_L) * (K / 2), half_w13_s = size_t(INTER) * (K / 2);
+                    const size_t half_s13_l = size_t(INTER_L) * (K / 32), half_s13_s = size_t(INTER) * (K / 32);
+                    for (int e = 0; e < E; ++e) {
+                        std::memcpy(sw13.data() + e * (2 * half_w13_s),
+                                    hw13_f.data() + e * (2 * half_w13_l) + sl * half_w13_s, half_w13_s);
+                        std::memcpy(sw13.data() + e * (2 * half_w13_s) + half_w13_s,
+                                    hw13_f.data() + e * (2 * half_w13_l) + half_w13_l + sl * half_w13_s, half_w13_s);
+                        std::memcpy(ss13.data() + e * (2 * half_s13_s),
+                                    hs13_f.data() + e * (2 * half_s13_l) + sl * half_s13_s, half_s13_s);
+                        std::memcpy(ss13.data() + e * (2 * half_s13_s) + half_s13_s,
+                                    hs13_f.data() + e * (2 * half_s13_l) + half_s13_l + sl * half_s13_s, half_s13_s);
+                        for (int r = 0; r < K; ++r) {
+                            std::memcpy(sw2.data() + (e * K + r) * (INTER / 2),
+                                        hw2_f.data() + (e * K + r) * (INTER_L / 2) + sl * (INTER / 2), INTER / 2);
+                            std::memcpy(ss2.data() + (e * K + r) * (INTER / 32),
+                                        hs2_f.data() + (e * K + r) * (INTER_L / 32) + sl * (INTER / 32), INTER / 32);
+                        }
+                    }
+                    d_w13.upload(sw13); d_s13.upload(ss13); d_w2.upload(sw2); d_s2.upload(ss2);
+                    sybila_prepack_mxfp4_unified(d_w13.ptr, d_s13.ptr, d_w13p.ptr, d_s13p.ptr, E, N13, K, stream);
+                    sybila_prepack_mxfp4_unified(d_w2.ptr,  d_s2.ptr,  d_w2p.ptr,  d_s2p.ptr,  E, K, INTER, stream);
+                    struct __attribute__((packed)) {
+                        uint64_t a[9]; int32_t tl; float lim;
+                    } sg1 = {{uint64_t(d_x.ptr), uint64_t(d_w13p.ptr), uint64_t(d_s13p.ptr),
+                              uint64_t(d_eid.ptr), uint64_t(d_goff.ptr), uint64_t(d_gcnt.ptr),
+                              uint64_t(d_ord.ptr), uint64_t(d_inter_hs.ptr), uint64_t(d_lut.ptr)}, TL, 10.0f};
+                    size_t szs1 = sizeof(sg1);
+                    void* cs1[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &sg1, HIP_LAUNCH_PARAM_BUFFER_SIZE, &szs1, HIP_LAUNCH_PARAM_END};
+                    HIP_CHECK(hipModuleLaunchKernel(f_g1, 9, 64, 1, 512, 1, 1, 0, stream, nullptr, cs1));
+
+                    struct __attribute__((packed)) { uint64_t a[10]; } sg2 = {{
+                        uint64_t(d_inter_hs.ptr), uint64_t(d_w2p.ptr), uint64_t(d_s2p.ptr),
+                        uint64_t(d_eid.ptr), uint64_t(d_goff.ptr), uint64_t(d_gcnt.ptr),
+                        uint64_t(d_ord.ptr), uint64_t(d_tw.ptr), uint64_t(d_hs_sl.ptr), uint64_t(d_lut.ptr)}};
+                    size_t szs2 = sizeof(sg2);
+                    void* cs2[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &sg2, HIP_LAUNCH_PARAM_BUFFER_SIZE, &szs2, HIP_LAUNCH_PARAM_END};
+                    HIP_CHECK(hipModuleLaunchKernel(f_g2, 40, 64, 1, 128, 1, 1, 0, stream, nullptr, cs2));
+                    HIP_CHECK(hipStreamSynchronize(stream));
+                }
+                const auto st_sl = compare_f32(d_hs_sl.download(), d_ref_sl.download());
+                CHECK(st_sl.nonfinite == 0 && st_sl.cos_sim > 0.99999 && st_sl.max_abs < 0.15f,
+                      "10G: Topology-agnostic 2x288 sliced .hsaco MoE vs portable (inter=576): cos=%.6f max_abs=%.5f",
+                      st_sl.cos_sim, st_sl.max_abs);
+            }
         }
         if (m_g1)  (void)hipModuleUnload(m_g1);
         if (m_g2)  (void)hipModuleUnload(m_g2);
         if (m_pg1) (void)hipModuleUnload(m_pg1);
         if (m_pg2) (void)hipModuleUnload(m_pg2);
+    }
+
+    // 10H. Generic coalesced group transpose ([T, G, D] <-> [G, T, D]) round-trip bit-exact (ALL backends!)
+    {
+        constexpr int TG = 11, GG = 4, DG = 1024;
+        std::vector<uint16_t> h_src(size_t(TG) * GG * DG);
+        for (size_t i = 0; i < h_src.size(); ++i) h_src[i] = static_cast<uint16_t>((i * 131u + 7u) & 0xFFFFu);
+        GpuBuf<uint16_t> d_src(h_src.size()), d_mid(h_src.size()), d_out(h_src.size());
+        d_src.upload(h_src);
+        sybila_transpose_groups_bf16(d_src.ptr, d_mid.ptr, TG, GG, DG, 1, stream);
+        sybila_transpose_groups_bf16(d_mid.ptr, d_out.ptr, TG, GG, DG, 0, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        const auto h_mid = d_mid.download();
+        const auto h_out = d_out.download();
+        int mid_err = 0;
+        for (int g = 0; g < GG; ++g)
+            for (int t = 0; t < TG; ++t)
+                for (int d = 0; d < DG; ++d)
+                    if (h_mid[(size_t(g) * TG + t) * DG + d] != h_src[(size_t(t) * GG + g) * DG + d]) ++mid_err;
+        CHECK(mid_err == 0 && h_out == h_src,
+              "10H: sybila_transpose_groups_bf16 [T,G,D]<->[G,T,D] bit-exact (mid_err=%d)", mid_err);
     }
 }
 

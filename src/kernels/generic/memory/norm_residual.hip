@@ -2620,4 +2620,61 @@ void sybila_mhc_aux_mean_store_bf16(
         num_tokens, hidden_size, aux_slot);
 }
 
+__global__ __launch_bounds__(256)
+void transpose_groups_bf16_vec8_kernel(
+    const uint4* __restrict__ src,
+    uint4*       __restrict__ dst,
+    int32_t T, int32_t G, int32_t D8, int32_t to_group_major
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int g = static_cast<int>(blockIdx.y);
+    if (t >= T || g >= G) return;
+    const int64_t tg_off = (int64_t(t) * G + g) * D8;
+    const int64_t gt_off = (int64_t(g) * T + t) * D8;
+    const uint4* s = src + (to_group_major ? tg_off : gt_off);
+    uint4*       d = dst + (to_group_major ? gt_off : tg_off);
+    for (int i = static_cast<int>(threadIdx.x); i < D8; i += 256) {
+        d[i] = s[i];
+    }
+}
+
+__global__ __launch_bounds__(256)
+void transpose_groups_bf16_scalar_kernel(
+    const uint16_t* __restrict__ src,
+    uint16_t*       __restrict__ dst,
+    int32_t T, int32_t G, int32_t D, int32_t to_group_major
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int g = static_cast<int>(blockIdx.y);
+    if (t >= T || g >= G) return;
+    const int64_t tg_off = (int64_t(t) * G + g) * D;
+    const int64_t gt_off = (int64_t(g) * T + t) * D;
+    const uint16_t* s = src + (to_group_major ? tg_off : gt_off);
+    uint16_t*       d = dst + (to_group_major ? gt_off : tg_off);
+    for (int i = static_cast<int>(threadIdx.x); i < D; i += 256) {
+        d[i] = s[i];
+    }
+}
+
+void sybila_transpose_groups_bf16(
+    const void* src_bf16, void* dst_bf16,
+    int32_t T, int32_t G, int32_t D, int32_t to_group_major, hipStream_t stream
+) {
+    if (T <= 0 || G <= 0 || D <= 0 || !src_bf16 || !dst_bf16) return;
+    const dim3 grid(static_cast<unsigned int>(T), static_cast<unsigned int>(G));
+    if (((D & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(src_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst_bf16) & 15u) == 0u)) {
+        transpose_groups_bf16_vec8_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const uint4*>(src_bf16),
+            static_cast<uint4*>(dst_bf16),
+            T, G, D >> 3, to_group_major);
+    } else {
+        transpose_groups_bf16_scalar_kernel<<<grid, 256, 0, stream>>>(
+            static_cast<const uint16_t*>(src_bf16),
+            static_cast<uint16_t*>(dst_bf16),
+            T, G, D, to_group_major);
+    }
+}
+
 } // namespace sybila::kernels::generic

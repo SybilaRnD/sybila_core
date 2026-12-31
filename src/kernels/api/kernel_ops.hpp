@@ -90,6 +90,7 @@ struct OpTable {
     CppFnPtrT<decltype(::sybila_mhc_prenorm_sinkhorn)> mhc_prenorm_sinkhorn = nullptr;
     CppFnPtrT<decltype(::sybila_mhc_post_only_bf16)> mhc_post_only_bf16 = nullptr;
     CppFnPtrT<decltype(::sybila_mhc_aux_mean_store_bf16)> mhc_aux_mean_store_bf16 = nullptr;
+    CppFnPtrT<decltype(::sybila_transpose_groups_bf16)> transpose_groups_bf16 = nullptr;
     CppFnPtrT<decltype(::sybila_gather_selected_rows_bf16)> gather_selected_rows_bf16 = nullptr;
     CppFnPtrT<decltype(::sybila_gather_logits_f32)> gather_logits_f32 = nullptr;
     CppFnPtrT<decltype(::sybila_apply_penalties_and_filter_probs)> apply_penalties_and_filter_probs = nullptr;
@@ -240,6 +241,7 @@ void sybila_mhc_broadcast_and_rmsnorm(const void* x_bf16, const void* norm_w_bf1
 void sybila_mhc_prenorm_sinkhorn(const void* x_4h_bf16, const float* fn_w_f32, const float* hc_scale_f32, const float* hc_base_f32, float* partial_f32, uint32_t* done_cnt, float* pre_out, float* post_out, float* comb_out, int32_t num_tokens, int32_t k_dim, int32_t g_sp, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float hc_post_mult, int32_t sinkhorn_repeat, hipStream_t stream);
 void sybila_mhc_post_only_bf16(const void* residual_in, const void* sublayer_out, const float* post_mix, const float* comb_mix, void* residual_out, int32_t num_tokens, int32_t hidden_size, hipStream_t stream);
 void sybila_mhc_aux_mean_store_bf16(const void* residual_4h_bf16, void* aux_staging_3h_bf16, int32_t num_tokens, int32_t hidden_size, int32_t aux_slot, hipStream_t stream);
+void sybila_transpose_groups_bf16(const void* src_bf16, void* dst_bf16, int32_t T, int32_t G, int32_t D, int32_t to_group_major, hipStream_t stream);
 void sybila_gather_selected_rows_bf16(const void* src_bf16, const int32_t* num_accepted, void* dst_bf16, int32_t num_reqs, int32_t mtp_k, int32_t row_dim, hipStream_t stream);
 void sybila_gather_logits_f32(const SybilaLogitsPeers* peers, float* full_logits_f32, int32_t num_tokens, hipStream_t stream);
 void sybila_apply_penalties_and_filter_probs(float* full_logits_f32, int32_t* out_argmax, const uint32_t* prompt_seen_bits, const uint16_t* gen_token_counts, const SybilaSlotSamplingDesc* slot_descs, const int32_t* req_slots, const int32_t* lookahead_ids, int32_t lookahead_stride, int32_t lookahead_offset, int32_t fixed_lookahead_n, int32_t num_reqs, int32_t rows_per_req, int32_t vocab_size, hipStream_t stream);
