@@ -6,6 +6,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -315,6 +316,9 @@ std::vector<std::string> default_profile_search_dirs(const char* argv0) {
         }
     }
     dirs.push_back("../profiles");
+    if (const char* env_dir = std::getenv("SYBILA_PROFILES_DIR"); env_dir && env_dir[0] != '\0') {
+        dirs.push_back(env_dir);
+    }
     return dirs;
 }
 

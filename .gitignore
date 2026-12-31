@@ -1,15 +1,37 @@
-﻿build/
-build_*/
+﻿# Build artifacts
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Makefile
+*.ninja
+.ninja_*
+
+# Compiled binaries & objects
 *.o
+*.a
 *.so
 *.so.*
-*.a
 *.hsaco
-*.log
-*.tmp
-.DS_Store
-__pycache__/
-*.pyc
-compile_commands.json
+*.out
+
+# IDE & local tooling
+.clangd
 .cache/
 .vscode/
+.idea/
+*.swp
+*.swo
+
+# Runtime / local secrets / logs
+__pycache__/
+*.pyc
+*.log
+*.sock
+*.pid
+*.tmp
+profiles/*.local.json
+.DS_Store
+Thumbs.db
