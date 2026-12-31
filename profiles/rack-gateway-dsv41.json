@@ -1,0 +1,20 @@
+{
+  "host": "0.0.0.0",
+  "port": 8000,
+  "api_key_file": "/etc/sybila/api_key",
+  "socket_dir": "/tmp/sybila",
+  "http_workers": 64,
+  "health_interval_ms": 2000,
+  "connect_timeout_ms": 3000,
+  "spawn": true,
+  "workers": [
+    {
+      "name": "dsv41-live",
+      "unix_socket": "/tmp/sybila/dsv41.sock",
+      "preset": "dsv41-speed",
+      "served_model_name": "DeepSeek-V4.1-Flash-1214-Uncensored",
+      "gpus": "0,1,2,3,4,5,6,7",
+      "log_file": "/tmp/sybila_worker_dsv41.log"
+    }
+  ]
+}
