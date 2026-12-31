@@ -264,6 +264,127 @@ void sybila_prepack_mxfp8_nt1(
     hipStream_t stream
 );
 
+// Prepack MXFP8 weights for NT=2 / Level-3 HSACO kernels (uint4[N/32,K/32,64] + u16[N/32,K/32,16])
+void sybila_prepack_mxfp8_nt2(
+    const void* w_in,
+    const void* s_in,
+    void*       w_out,
+    void*       s_out,
+    int32_t     N,
+    int32_t     K,
+    hipStream_t stream
+);
+
+// Dequantize packed MXFP8 (layout_nt=1 for NT1, 2 for NT2) -> BF16 [N, K] (0 extra VRAM for prefill!)
+void sybila_dequant_mxfp8_packed_to_bf16(
+    const void* w_packed,
+    const void* s_packed,
+    void*       out_bf16,
+    int32_t     N,
+    int32_t     K,
+    int32_t     layout_nt,
+    hipStream_t stream
+);
+
+// Medium-M (17 <= M <= 128) MFMA GEMM directly on packed NT1/NT2 MXFP8 weights
+void sybila_gemm_mxfp8_packed_medm(
+    const void* x_bf16,
+    const void* w_packed,
+    const void* s_packed,
+    void*       out_ptr,
+    int32_t     M,
+    int32_t     N,
+    int32_t     K,
+    int32_t     layout_nt,
+    int32_t     out_is_f32,
+    hipStream_t stream
+);
+
+// Prepack MXFP4 Unified (align=32: uint2[E,N/32,K/32,64] + u8[E,N/32,K/32,32]) for .hsaco MoE
+void sybila_prepack_mxfp4_unified(
+    const void* w_in,
+    const void* s_in,
+    void*       w_out,
+    void*       s_out,
+    int32_t     E,
+    int32_t     N,
+    int32_t     K,
+    hipStream_t stream
+);
+
+// Prepack BF16 p16 ([N/16, K/32, 64] uint4) for Zero-LDS router .hsaco
+void sybila_prepack_bf16_p16(
+    const void* w_in,
+    void*       w_out,
+    int32_t     N,
+    int32_t     K,
+    hipStream_t stream
+);
+
+// DSV4.1 Split-K Router Reduce + SqrtSoftplus + TopK + HSACO Tile Planner (pads exp_ids = -1)
+void sybila_dsv41_router_topk_plan(
+    const float* router_partial_f32,
+    const float* bias_f32,
+    int32_t*     topk_ids,
+    float*       topk_weights,
+    int32_t*     exp_ids,
+    int32_t*     grp_offs,
+    int32_t*     grp_cnts,
+    int32_t*     order,
+    int32_t*     exp_counts,
+    int32_t*     exp_offsets,
+    int32_t      T,
+    int32_t      E,
+    int32_t      topk,
+    int32_t      n_splits,
+    int32_t      tile_m,
+    int32_t      max_tiles,
+    float        routed_scale,
+    hipStream_t  stream
+);
+
+// DSV4.1 Fused Split-K Reduce + Split[1280|512] + Q/KV RMSNorm + Optional Direct SWA Insert
+void sybila_dsv41_reduce_splitk_wqa_qkv_norm_swa(
+    const float*   partial_f32,
+    const void*    q_norm_w,
+    const void*    kv_norm_w,
+    void*          q_out_bf16,
+    void*          kv_out_bf16,
+    void*          swa_cache,
+    const int64_t* swa_slots,
+    const int64_t* positions,
+    const float*   cos_sin,
+    int32_t        M,
+    int32_t        n_splits,
+    int32_t        block_size,
+    int64_t        blk_stride,
+    int64_t        cs_stride,
+    float          q_eps,
+    float          kv_eps,
+    hipStream_t    stream
+);
+
+// DSV4.1 Fused Split-K Reduce + 3-Layer DSpark Context-KV RMSNorm + Direct SWA Insert (L40..42)
+void sybila_dsv41_reduce_splitk_dspark_ctx_kv_3layer(
+    const float*   partial_f32,
+    const void*    kv_norm0,
+    const void*    kv_norm1,
+    const void*    kv_norm2,
+    void*          swa0,
+    void*          swa1,
+    void*          swa2,
+    const int64_t* swa_slots,
+    const int64_t* positions,
+    const float*   cos_sin,
+    int32_t        M,
+    int32_t        n_splits,
+    int32_t        block_size,
+    int64_t        blk_stride,
+    int64_t        cs_stride,
+    float          eps,
+    hipStream_t    stream
+);
+
 // 4-Wave BK=128 BF16 -> FP32 LM-Head + Local Greedy Argmax (generalized hidden_size: 2048/3072/5120)
 void sybila_lm_head_greedy_argmax_f32(
     const void* x_bf16,           /* [T, hidden_size] BF16 */

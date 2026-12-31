@@ -446,4 +446,171 @@ void sybila_lm_head_mxfp8_logits_f32(
         /*out_is_f32=*/1, /*act_mode=*/0, 16.0f, /*nt_weights=*/1, stream);
 }
 
+// ============================================================================
+// Portable Tier-0 Packed MXFP8 Prepack / Dequant / Med-M GEMM Fallbacks
+// ============================================================================
+namespace {
+
+__global__ void generic_prepack_mxfp8_nt2_kernel(
+    const uint8_t* __restrict__ w_in,
+    const uint8_t* __restrict__ s_in,
+    uint4*         __restrict__ w_out,
+    uint16_t*      __restrict__ s_out,
+    int32_t N, int32_t K
+) {
+    const int32_t kb       = int(blockIdx.x);
+    const int32_t lane     = int(threadIdx.x);
+    const int32_t lcol     = lane & 15;
+    const int32_t lgrp     = lane >> 4;
+    const int32_t kb_total = K >> 5;
+    const int32_t ng_total = N >> 5;
+    for (int32_t ng32 = int(blockIdx.y); ng32 < ng_total; ng32 += int(gridDim.y)) {
+        const int32_t n0 = ng32 * 32 + lcol;
+        const int32_t n1 = n0 + 16;
+        const uint32_t* p0 = reinterpret_cast<const uint32_t*>(w_in + int64_t(n0) * K + int64_t(kb) * 32);
+        const uint32_t* p1 = reinterpret_cast<const uint32_t*>(w_in + int64_t(n1) * K + int64_t(kb) * 32);
+        const int64_t blk = int64_t(ng32) * kb_total + kb;
+        w_out[blk * 64 + lane] = make_uint4(p0[lgrp], p0[4 + lgrp], p1[lgrp], p1[4 + lgrp]);
+        if (lgrp == 0) {
+            const uint16_t s0 = s_in[int64_t(n0) * kb_total + kb];
+            const uint16_t s1 = s_in[int64_t(n1) * kb_total + kb];
+            s_out[blk * 16 + lcol] = static_cast<uint16_t>(s0 | (s1 << 8));
+        }
+    }
+}
+
+__global__ void generic_dequant_mxfp8_packed_kernel(
+    const void* __restrict__ w_packed,
+    const void* __restrict__ s_packed,
+    uint16_t*   __restrict__ out_bf16,
+    int32_t N, int32_t K, int32_t layout_nt
+) {
+    const int32_t kb       = int(blockIdx.x);
+    const int32_t lane     = int(threadIdx.x);
+    const int32_t lcol     = lane & 15;
+    const int32_t lgrp     = lane >> 4;
+    const int32_t kb_total = K >> 5;
+    const int32_t ng_total = (layout_nt == 1) ? (N >> 4) : (N >> 5);
+    for (int32_t ng = int(blockIdx.y); ng < ng_total; ng += int(gridDim.y)) {
+        const int64_t blk = int64_t(ng) * kb_total + kb;
+        auto write4 = [&](uint16_t* dst, uint32_t p, float sc) {
+            dst[0] = core::f32_to_bf16_rne(core::fp8_e4m3fn_to_f32(uint8_t(p)) * sc);
+            dst[1] = core::f32_to_bf16_rne(core::fp8_e4m3fn_to_f32(uint8_t(p >> 8)) * sc);
+            dst[2] = core::f32_to_bf16_rne(core::fp8_e4m3fn_to_f32(uint8_t(p >> 16)) * sc);
+            dst[3] = core::f32_to_bf16_rne(core::fp8_e4m3fn_to_f32(uint8_t(p >> 24)) * sc);
+        };
+        if (layout_nt == 1) {
+            const int32_t n0 = ng * 16 + lcol;
+            const uint2 w2   = reinterpret_cast<const uint2*>(w_packed)[blk * 64 + lane];
+            const float sc   = core::ue8m0_to_f32(reinterpret_cast<const uint8_t*>(s_packed)[blk * 16 + lcol]);
+            uint16_t* dst    = out_bf16 + int64_t(n0) * K + int64_t(kb) * 32;
+            write4(dst + lgrp * 4,      w2.x, sc);
+            write4(dst + 16 + lgrp * 4, w2.y, sc);
+        } else {
+            const int32_t n0  = ng * 32 + lcol;
+            const int32_t n1  = n0 + 16;
+            const uint4 w4    = reinterpret_cast<const uint4*>(w_packed)[blk * 64 + lane];
+            const uint16_t sp = reinterpret_cast<const uint16_t*>(s_packed)[blk * 16 + lcol];
+            const float sc0   = core::ue8m0_to_f32(uint8_t(sp & 0xFFu));
+            const float sc1   = core::ue8m0_to_f32(uint8_t(sp >> 8));
+            uint16_t* dst0    = out_bf16 + int64_t(n0) * K + int64_t(kb) * 32;
+            uint16_t* dst1    = out_bf16 + int64_t(n1) * K + int64_t(kb) * 32;
+            write4(dst0 + lgrp * 4,      w4.x, sc0);
+            write4(dst0 + 16 + lgrp * 4, w4.y, sc0);
+            write4(dst1 + lgrp * 4,      w4.z, sc1);
+            write4(dst1 + 16 + lgrp * 4, w4.w, sc1);
+        }
+    }
+}
+
+__global__ void generic_gemm_mxfp8_packed_medm_kernel(
+    const uint16_t* __restrict__ X,
+    const void*     __restrict__ w_packed,
+    const void*     __restrict__ s_packed,
+    void*           __restrict__ C_out,
+    int32_t M, int32_t N, int32_t K, int32_t layout_nt, int32_t out_is_f32
+) {
+    const int m = int(blockIdx.y) * 16 + int(threadIdx.y);
+    const int n = int(blockIdx.x) * 16 + int(threadIdx.x);
+    if (m >= M || n >= N) return;
+    const int kb_tot = K >> 5;
+    float acc = 0.0f;
+    for (int kb = 0; kb < kb_tot; ++kb) {
+        const uint16_t* xk = X + int64_t(m) * K + kb * 32;
+        if (layout_nt == 1) {
+            const int ng16 = n >> 4;
+            const int lcol = n & 15;
+            const int64_t blk = int64_t(ng16) * kb_tot + kb;
+            const float sc = core::ue8m0_to_f32(reinterpret_cast<const uint8_t*>(s_packed)[blk * 16 + lcol]);
+            float bsum = 0.0f;
+            for (int lgrp = 0; lgrp < 4; ++lgrp) {
+                const uint2 w2 = reinterpret_cast<const uint2*>(w_packed)[blk * 64 + lgrp * 16 + lcol];
+                for (int i = 0; i < 4; ++i) {
+                    bsum = fmaf(core::bf16_to_f32(xk[lgrp * 4 + i]),      core::fp8_e4m3fn_to_f32(uint8_t(w2.x >> (i * 8))), bsum);
+                    bsum = fmaf(core::bf16_to_f32(xk[16 + lgrp * 4 + i]), core::fp8_e4m3fn_to_f32(uint8_t(w2.y >> (i * 8))), bsum);
+                }
+            }
+            acc = fmaf(bsum, sc, acc);
+        } else {
+            const int ng32 = n >> 5;
+            const int sub  = (n >> 4) & 1;
+            const int lcol = n & 15;
+            const int64_t blk = int64_t(ng32) * kb_tot + kb;
+            const uint16_t sp = reinterpret_cast<const uint16_t*>(s_packed)[blk * 16 + lcol];
+            const float sc = core::ue8m0_to_f32(uint8_t(sub ? (sp >> 8) : (sp & 0xFFu)));
+            float bsum = 0.0f;
+            for (int lgrp = 0; lgrp < 4; ++lgrp) {
+                const uint4 w4 = reinterpret_cast<const uint4*>(w_packed)[blk * 64 + lgrp * 16 + lcol];
+                const uint32_t p0 = sub ? w4.z : w4.x;
+                const uint32_t p1 = sub ? w4.w : w4.y;
+                for (int i = 0; i < 4; ++i) {
+                    bsum = fmaf(core::bf16_to_f32(xk[lgrp * 4 + i]),      core::fp8_e4m3fn_to_f32(uint8_t(p0 >> (i * 8))), bsum);
+                    bsum = fmaf(core::bf16_to_f32(xk[16 + lgrp * 4 + i]), core::fp8_e4m3fn_to_f32(uint8_t(p1 >> (i * 8))), bsum);
+                }
+            }
+            acc = fmaf(bsum, sc, acc);
+        }
+    }
+    if (out_is_f32) reinterpret_cast<float*>(C_out)[int64_t(m) * N + n] = acc;
+    else            reinterpret_cast<uint16_t*>(C_out)[int64_t(m) * N + n] = core::f32_to_bf16_rne(acc);
+}
+
+} // namespace
+
+void sybila_prepack_mxfp8_nt2(
+    const void* w_in, const void* s_in,
+    void* w_out, void* s_out,
+    int32_t N, int32_t K, hipStream_t stream
+) {
+    if (N <= 0 || K <= 0 || (N & 31) != 0 || (K & 31) != 0 || !w_in || !s_in || !w_out || !s_out) return;
+    const int32_t ng = N >> 5;
+    const unsigned gy = static_cast<unsigned>((ng > 65535) ? 65535 : ng);
+    generic_prepack_mxfp8_nt2_kernel<<<dim3(static_cast<unsigned>(K >> 5), gy), 64, 0, stream>>>(
+        static_cast<const uint8_t*>(w_in), static_cast<const uint8_t*>(s_in),
+        static_cast<uint4*>(w_out), static_cast<uint16_t*>(s_out), N, K);
+}
+
+void sybila_dequant_mxfp8_packed_to_bf16(
+    const void* w_packed, const void* s_packed,
+    void* out_bf16, int32_t N, int32_t K, int32_t layout_nt, hipStream_t stream
+) {
+    if (N <= 0 || K <= 0 || (K & 31) != 0 || !w_packed || !s_packed || !out_bf16) return;
+    const int32_t ng = (layout_nt == 1) ? (N >> 4) : (N >> 5);
+    if (ng <= 0) return;
+    const unsigned gy = static_cast<unsigned>((ng > 65535) ? 65535 : ng);
+    generic_dequant_mxfp8_packed_kernel<<<dim3(static_cast<unsigned>(K >> 5), gy), 64, 0, stream>>>(
+        w_packed, s_packed, static_cast<uint16_t*>(out_bf16), N, K, layout_nt);
+}
+
+void sybila_gemm_mxfp8_packed_medm(
+    const void* x_bf16, const void* w_packed, const void* s_packed,
+    void* out_ptr, int32_t M, int32_t N, int32_t K,
+    int32_t layout_nt, int32_t out_is_f32, hipStream_t stream
+) {
+    if (M <= 0 || N <= 0 || K <= 0 || (K & 31) != 0 || !x_bf16 || !w_packed || !s_packed || !out_ptr) return;
+    dim3 grid(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>((M + 15) / 16));
+    generic_gemm_mxfp8_packed_medm_kernel<<<grid, dim3(16, 16), 0, stream>>>(
+        static_cast<const uint16_t*>(x_bf16), w_packed, s_packed, out_ptr, M, N, K, layout_nt, out_is_f32);
+}
+
 } // namespace sybila::kernels::generic

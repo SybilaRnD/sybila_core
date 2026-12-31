@@ -1893,6 +1893,463 @@ void test_security_hardening_arch(hipStream_t stream) {
     }
 }
 
+// ============================================================================
+// SUITE 10: DSV4.1 Tier-2 gfx90a Ops + Live Level-3 .hsaco Parity (ALL 3 TIERS!)
+// ============================================================================
+void test_dsv41_gfx90a_hsaco_ops(hipStream_t stream) {
+    std::printf("[Suite 10] DSV4.1 Tier-2/3 Ops (prepack NT1/NT2/FP4/p16, medM, router plan, fused SWA, Markov256, .hsaco)\n");
+    Rng rng(10010);
+
+    // 10A. prepack_mxfp8_nt1 & nt2 + dequant_mxfp8_packed_to_bf16 (0-ULP vs raw dequant!)
+    //      + gemm_mxfp8_packed_medm (NT=1 & NT=2, BF16 & FP32) vs CPU FP32 reference!
+    {
+        constexpr int M = 33, N = 128, K = 256;
+        std::vector<uint16_t> h_x(static_cast<size_t>(M) * K);
+        std::vector<uint8_t>  h_w(static_cast<size_t>(N) * K);
+        std::vector<uint8_t>  h_s(static_cast<size_t>(N) * (K / 32));
+        for (auto& v : h_x) v = f32_to_bf16_rne(rng.uniform(-0.8f, 0.8f));
+        for (auto& b : h_w) b = f32_to_fp8_e4m3fn_rne(rng.uniform(-8.0f, 8.0f));
+        for (auto& s : h_s) s = static_cast<uint8_t>(rng.randint(123, 130));
+
+        GpuBuf<uint16_t> d_x(h_x.size()), d_dq_ref(N * K), d_dq_nt1(N * K), d_dq_nt2(N * K);
+        GpuBuf<uint8_t>  d_w(h_w.size()), d_s(h_s.size());
+        GpuBuf<uint8_t>  d_w1(h_w.size()), d_s1(h_s.size()), d_w2(h_w.size()), d_s2(h_s.size());
+        GpuBuf<uint16_t> d_c1_bf(M * N), d_c2_bf(M * N);
+        GpuBuf<float>    d_c1_f32(M * N), d_c2_f32(M * N);
+        d_x.upload(h_x); d_w.upload(h_w); d_s.upload(h_s);
+
+        sybila_dequant_mxfp8_to_bf16(d_w.ptr, d_s.ptr, d_dq_ref.ptr, N, K, 0, stream);
+        sybila_prepack_mxfp8_nt1(d_w.ptr, d_s.ptr, d_w1.ptr, d_s1.ptr, N, K, stream);
+        sybila_prepack_mxfp8_nt2(d_w.ptr, d_s.ptr, d_w2.ptr, d_s2.ptr, N, K, stream);
+        sybila_dequant_mxfp8_packed_to_bf16(d_w1.ptr, d_s1.ptr, d_dq_nt1.ptr, N, K, 1, stream);
+        sybila_dequant_mxfp8_packed_to_bf16(d_w2.ptr, d_s2.ptr, d_dq_nt2.ptr, N, K, 2, stream);
+        sybila_gemm_mxfp8_packed_medm(d_x.ptr, d_w1.ptr, d_s1.ptr, d_c1_bf.ptr,  M, N, K, 1, 0, stream);
+        sybila_gemm_mxfp8_packed_medm(d_x.ptr, d_w2.ptr, d_s2.ptr, d_c2_bf.ptr,  M, N, K, 2, 0, stream);
+        sybila_gemm_mxfp8_packed_medm(d_x.ptr, d_w1.ptr, d_s1.ptr, d_c1_f32.ptr, M, N, K, 1, 1, stream);
+        sybila_gemm_mxfp8_packed_medm(d_x.ptr, d_w2.ptr, d_s2.ptr, d_c2_f32.ptr, M, N, K, 2, 1, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        const auto h_ref = d_dq_ref.download();
+        const auto h_d1  = d_dq_nt1.download();
+        const auto h_d2  = d_dq_nt2.download();
+        CHECK(h_d1 == h_ref, "10A: dequant_mxfp8_packed_to_bf16 NT=1 0-ULP bit-exact vs raw dequant");
+        CHECK(h_d2 == h_ref, "10A: dequant_mxfp8_packed_to_bf16 NT=2 0-ULP bit-exact vs raw dequant");
+
+        // CPU FP32 reference GEMM
+        std::vector<float> ref_c(M * N, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    acc += bf16_to_f32(h_x[m * K + k]) * bf16_to_f32(h_ref[n * K + k]);
+                }
+                ref_c[m * N + n] = acc;
+            }
+        }
+        const auto s1_bf  = compare_f32(bf16_vec_to_f32(d_c1_bf.download()), ref_c);
+        const auto s2_bf  = compare_f32(bf16_vec_to_f32(d_c2_bf.download()), ref_c);
+        const auto s1_f32 = compare_f32(d_c1_f32.download(), ref_c);
+        const auto s2_f32 = compare_f32(d_c2_f32.download(), ref_c);
+        CHECK(s1_bf.nonfinite == 0 && s1_bf.cos_sim > 0.9999 && s2_bf.cos_sim > 0.9999,
+              "10A: gemm_mxfp8_packed_medm BF16 NT1/NT2: cos1=%.6f cos2=%.6f", s1_bf.cos_sim, s2_bf.cos_sim);
+        CHECK(s1_f32.nonfinite == 0 && s1_f32.cos_sim > 0.99999 && s2_f32.cos_sim > 0.99999,
+              "10A: gemm_mxfp8_packed_medm FP32 NT1/NT2: cos1=%.6f cos2=%.6f", s1_f32.cos_sim, s2_f32.cos_sim);
+    }
+
+    // 10B. prepack_mxfp4_unified & prepack_bf16_p16 exact layout verification
+    {
+        constexpr int E = 2, N = 64, K = 64;
+        std::vector<uint8_t> h_w(E * N * (K / 2)), h_s(E * N * (K / 32));
+        for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+        for (size_t i = 0; i < h_s.size(); ++i) h_s[i] = static_cast<uint8_t>(120u + (i % 15u));
+        GpuBuf<uint8_t> d_wi(h_w.size()), d_si(h_s.size()), d_wo(h_w.size()), d_so(h_s.size());
+        d_wi.upload(h_w); d_si.upload(h_s);
+        sybila_prepack_mxfp4_unified(d_wi.ptr, d_si.ptr, d_wo.ptr, d_so.ptr, E, N, K, stream);
+
+        constexpr int PN = 32, PK = 64;
+        std::vector<uint16_t> h_bw(PN * PK);
+        for (size_t i = 0; i < h_bw.size(); ++i) h_bw[i] = static_cast<uint16_t>(0x3C00u + (i & 0xFFu));
+        GpuBuf<uint16_t> d_bwi(h_bw.size()), d_bwo(h_bw.size());
+        d_bwi.upload(h_bw);
+        sybila_prepack_bf16_p16(d_bwi.ptr, d_bwo.ptr, PN, PK, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        const auto g_wo = d_wo.download();
+        const auto g_so = d_so.download();
+        int fp4_err = 0;
+        for (int e = 0; e < E; ++e) {
+            for (int ng = 0; ng < N / 32; ++ng) {
+                for (int kb = 0; kb < K / 32; ++kb) {
+                    const size_t blk = (size_t(e) * (N / 32) + ng) * (K / 32) + kb;
+                    for (int col = 0; col < 32; ++col) {
+                        const size_t row = size_t(e) * N + ng * 32 + col;
+                        if (g_so[blk * 32 + col] != h_s[row * (K / 32) + kb]) ++fp4_err;
+                        const uint16_t* src = reinterpret_cast<const uint16_t*>(h_w.data() + row * (K / 2) + kb * 16);
+                        const uint32_t exp_lo0 = uint32_t(src[0]) | (uint32_t(src[2]) << 16);
+                        const uint32_t exp_lo1 = uint32_t(src[4]) | (uint32_t(src[6]) << 16);
+                        const uint32_t exp_hi0 = uint32_t(src[1]) | (uint32_t(src[3]) << 16);
+                        const uint32_t exp_hi1 = uint32_t(src[5]) | (uint32_t(src[7]) << 16);
+                        const uint32_t* got = reinterpret_cast<const uint32_t*>(g_wo.data() + blk * 512);
+                        if (got[col * 2] != exp_lo0 || got[col * 2 + 1] != exp_lo1 ||
+                            got[(32 + col) * 2] != exp_hi0 || got[(32 + col) * 2 + 1] != exp_hi1) ++fp4_err;
+                    }
+                }
+            }
+        }
+        CHECK(fp4_err == 0, "10B: prepack_mxfp4_unified exact bit layout (err=%d)", fp4_err);
+
+        const auto g_bwo = d_bwo.download();
+        int p16_err = 0;
+        for (int nt = 0; nt < PN / 16; ++nt) {
+            for (int kb = 0; kb < PK / 32; ++kb) {
+                for (int lane = 0; lane < 64; ++lane) {
+                    const int lcol = lane & 15, lgrp = lane >> 4;
+                    const uint16_t* src = h_bw.data() + size_t(nt * 16 + lcol) * PK + kb * 32;
+                    const uint16_t* dst = g_bwo.data() + ((size_t(nt) * (PK / 32) + kb) * 64 + lane) * 8;
+                    for (int j = 0; j < 4; ++j) {
+                        if (dst[j] != src[lgrp * 4 + j] || dst[4 + j] != src[16 + lgrp * 4 + j]) ++p16_err;
+                    }
+                }
+            }
+        }
+        CHECK(p16_err == 0, "10B: prepack_bf16_p16 exact bit layout (err=%d)", p16_err);
+    }
+
+    // 10C. dsv41_router_topk_plan (wave64 TL=48 & 512-thr TL=384 & prefill tile_m=64 TL=1200)
+    {
+        auto check_plan = [&](int T, int E, int topk, int splits, int tile_m, int max_tiles, const char* tag) {
+            const int TL = T * topk;
+            std::vector<float> h_part(static_cast<size_t>(splits) * T * E);
+            std::vector<float> h_bias(E);
+            for (auto& v : h_part) v = rng.uniform(-0.8f, 0.8f);
+            for (auto& v : h_bias) v = rng.uniform(-0.2f, 0.2f);
+
+            GpuBuf<float>   d_part(h_part.size()), d_bias(E), d_tw(TL);
+            GpuBuf<int32_t> d_tid(TL), d_eid(max_tiles), d_goff(max_tiles), d_gcnt(max_tiles);
+            GpuBuf<int32_t> d_ord(TL), d_ec(E), d_eo(E + 1);
+            d_part.upload(h_part); d_bias.upload(h_bias);
+            sybila_dsv41_router_topk_plan(
+                d_part.ptr, d_bias.ptr, d_tid.ptr, d_tw.ptr,
+                d_eid.ptr, d_goff.ptr, d_gcnt.ptr, d_ord.ptr, d_ec.ptr, d_eo.ptr,
+                T, E, topk, splits, tile_m, max_tiles, 1.5f, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+
+            const auto g_tid  = d_tid.download();
+            const auto g_tw   = d_tw.download();
+            const auto g_eid  = d_eid.download();
+            const auto g_goff = d_goff.download();
+            const auto g_gcnt = d_gcnt.download();
+            const auto g_ord  = d_ord.download();
+
+            // Verify TopK against CPU FP32 reference
+            int id_err = 0; float max_w_err = 0.0f;
+            for (int t = 0; t < T; ++t) {
+                std::vector<std::tuple<float, int32_t, float>> scores(E);
+                for (int e = 0; e < E; ++e) {
+                    float acc = 0.0f;
+                    for (int s = 0; s < splits; ++s) acc += h_part[(size_t(s) * T + t) * E + e];
+                    const float spv = (acc > 20.0f) ? acc : std::log1p(std::exp(-std::fabs(acc))) + std::max(acc, 0.0f);
+                    const float wt  = std::sqrt(spv);
+                    scores[e] = {wt + h_bias[e], e, wt};
+                }
+                std::sort(scores.begin(), scores.end(), [](const auto& a, const auto& b) {
+                    if (std::get<0>(a) != std::get<0>(b)) return std::get<0>(a) > std::get<0>(b);
+                    return std::get<1>(a) < std::get<1>(b);
+                });
+                float wsum = 0.0f;
+                for (int k = 0; k < topk; ++k) wsum += std::get<2>(scores[k]);
+                for (int k = 0; k < topk; ++k) {
+                    if (g_tid[t * topk + k] != std::get<1>(scores[k])) ++id_err;
+                    const float rw = (wsum > 0.0f) ? (std::get<2>(scores[k]) * 1.5f / wsum) : 0.0f;
+                    max_w_err = std::max(max_w_err, std::fabs(g_tw[t * topk + k] - rw));
+                }
+            }
+
+            // Verify planner invariants: every slot in 0..TL-1 covered exactly once, exp matches, -1 tail pad!
+            std::vector<int> seen(TL, 0);
+            int plan_err = 0, covered = 0;
+            bool hit_pad = false;
+            for (int g = 0; g < max_tiles; ++g) {
+                if (g_eid[g] < 0) {
+                    hit_pad = true;
+                    if (g_eid[g] != -1 || g_gcnt[g] != 0) ++plan_err;
+                    continue;
+                }
+                if (hit_pad || g_gcnt[g] <= 0 || g_gcnt[g] > tile_m) ++plan_err;
+                for (int j = 0; j < g_gcnt[g]; ++j) {
+                    const int pos = g_goff[g] + j;
+                    if (pos < 0 || pos >= TL) { ++plan_err; continue; }
+                    const int sl = g_ord[pos];
+                    if (sl < 0 || sl >= TL || g_tid[sl] != g_eid[g]) ++plan_err;
+                    else ++seen[sl];
+                    ++covered;
+                }
+            }
+            for (int s : seen) if (s != 1) ++plan_err;
+            CHECK(id_err == 0 && max_w_err < 1e-4f && plan_err == 0 && covered == TL,
+                  "10C (%s): id_err=%d max_w_err=%.2e plan_err=%d covered=%d/%d",
+                  tag, id_err, max_w_err, plan_err, covered, TL);
+        };
+        check_plan(8,   384, 6, 8,  8,  64,  "wave64_T8_K6");
+        check_plan(64,  384, 6, 1,  8,  432, "plan512_T64_K6");
+        check_plan(200, 384, 6, 1,  64, 420, "prefill_T200_K6");
+        check_plan(8,   128, 3, 8,  8,  32,  "wave64_T8_K3");
+    }
+
+    // 10D. reduce_splitk_wqa_qkv_norm_swa & reduce_splitk_dspark_ctx_kv_3layer vs reference!
+    {
+        constexpr int M = 8, SP = 10, BS = 32, BLK_STR = BS * 584;
+        std::vector<float> h_part(SP * M * 1792);
+        std::vector<uint16_t> h_qw(1280), h_kvw(512);
+        for (auto& v : h_part) v = rng.uniform(-0.3f, 0.3f);
+        for (auto& v : h_qw)   v = f32_to_bf16_rne(rng.uniform(0.5f, 1.5f));
+        for (auto& v : h_kvw)  v = f32_to_bf16_rne(rng.uniform(0.5f, 1.5f));
+        std::vector<float> h_cs;
+        build_rope_table(64, 64, 10000.0, h_cs);
+        std::vector<int64_t> h_slots(M), h_pos(M);
+        for (int i = 0; i < M; ++i) { h_slots[i] = i; h_pos[i] = i + 5; }
+
+        GpuBuf<float>    d_part(h_part.size()), d_cs(h_cs.size());
+        GpuBuf<uint16_t> d_qw(1280), d_kvw(512), d_qo(M * 1280), d_kvo(M * 512);
+        GpuBuf<uint8_t>  d_swa_fused(BLK_STR), d_swa_ref(BLK_STR);
+        GpuBuf<int64_t>  d_slots(M), d_pos(M);
+        d_part.upload(h_part); d_cs.upload(h_cs); d_qw.upload(h_qw); d_kvw.upload(h_kvw);
+        d_slots.upload(h_slots); d_pos.upload(h_pos);
+        d_swa_fused.zero(); d_swa_ref.zero();
+
+        sybila_dsv41_reduce_splitk_wqa_qkv_norm_swa(
+            d_part.ptr, d_qw.ptr, d_kvw.ptr, d_qo.ptr, d_kvo.ptr,
+            d_swa_fused.ptr, d_slots.ptr, d_pos.ptr, d_cs.ptr,
+            M, SP, BS, BLK_STR, 64, 1e-20f, 1e-20f, stream);
+        sybila_mla_qrope_swa_insert_nh(
+            nullptr, d_kvo.ptr, d_swa_ref.ptr, d_slots.ptr, d_pos.ptr, d_cs.ptr,
+            M, 8, BS, BLK_STR, 64, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        const auto g_sf = d_swa_fused.download();
+        const auto g_sr = d_swa_ref.download();
+        CHECK(g_sf == g_sr, "10D: reduce_splitk_wqa_qkv_norm_swa SWA cache 100%% bit-exact vs mla_qrope_swa_insert_nh");
+
+        // 3-layer DSpark Context-KV fused reduce vs 3x mla_qrope_swa_insert_nh
+        constexpr int DSP = 8;
+        std::vector<float> h_dp(DSP * M * 1536);
+        for (auto& v : h_dp) v = rng.uniform(-0.3f, 0.3f);
+        GpuBuf<float>   d_dp(h_dp.size()); d_dp.upload(h_dp);
+        GpuBuf<uint8_t> d_s0(BLK_STR), d_s1(BLK_STR), d_s2(BLK_STR);
+        d_s0.zero(); d_s1.zero(); d_s2.zero();
+        sybila_dsv41_reduce_splitk_dspark_ctx_kv_3layer(
+            d_dp.ptr, d_kvw.ptr, d_kvw.ptr, d_kvw.ptr,
+            d_s0.ptr, d_s1.ptr, d_s2.ptr, d_slots.ptr, d_pos.ptr, d_cs.ptr,
+            M, DSP, BS, BLK_STR, 64, 1e-20f, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        // Compare layer 1 against CPU-normed reference through mla_qrope_swa_insert_nh
+        std::vector<uint16_t> h_kv1(M * 512);
+        for (int m = 0; m < M; ++m) {
+            float v[512], sq = 0.0f;
+            for (int c = 0; c < 512; ++c) {
+                float a = 0.0f;
+                for (int s = 0; s < DSP; ++s) a += h_dp[(size_t(s) * M + m) * 1536 + 512 + c];
+                v[c] = bf16_to_f32(f32_to_bf16_rne(a));
+                sq += v[c] * v[c];
+            }
+            const float rstd = 1.0f / std::sqrt(sq / 512.0f + 1e-20f);
+            for (int c = 0; c < 512; ++c) h_kv1[m * 512 + c] = f32_to_bf16_rne(v[c] * rstd * bf16_to_f32(h_kvw[c]));
+        }
+        d_kvo.upload(h_kv1); d_swa_ref.zero();
+        sybila_mla_qrope_swa_insert_nh(
+            nullptr, d_kvo.ptr, d_swa_ref.ptr, d_slots.ptr, d_pos.ptr, d_cs.ptr,
+            M, 8, BS, BLK_STR, 64, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        CHECK(d_s1.download() == d_swa_ref.download(),
+              "10D: reduce_splitk_dspark_ctx_kv_3layer 100%% bit-exact SWA cache match");
+    }
+
+    // 10E. dspark_markov_step (rank=256 coalesced half-warp DPP vs exact CPU reference!)
+    {
+        constexpr int B = 3, K = 4, V = 4096, VL = 1024, VOFF = 1024, MR = 256;
+        std::vector<float>    h_log(B * K * VL);
+        std::vector<uint16_t> h_emb(V * MR), h_hd(VL * MR);
+        for (auto& v : h_log) v = rng.uniform(-2.0f, 2.0f);
+        for (auto& v : h_emb) v = f32_to_bf16_rne(rng.uniform(-0.3f, 0.3f));
+        for (auto& v : h_hd)  v = f32_to_bf16_rne(rng.uniform(-0.3f, 0.3f));
+        std::vector<int32_t> h_prev = {17, 513, 2049};
+
+        GpuBuf<float>    d_log_g(h_log.size()), d_log_w(h_log.size());
+        GpuBuf<uint16_t> d_emb(h_emb.size()), d_hd(h_hd.size());
+        GpuBuf<int32_t>  d_prev(B), d_drafts(B * K);
+        GpuBuf<uint64_t> d_best(B);
+        d_log_g.upload(h_log); d_log_w.upload(h_log);
+        d_emb.upload(h_emb); d_hd.upload(h_hd);
+        d_prev.upload(h_prev); d_drafts.zero(); d_best.zero();
+
+        sybila_dspark_markov_step(
+            d_log_g.ptr, d_emb.ptr, d_hd.ptr, d_prev.ptr, d_drafts.ptr, d_best.ptr,
+            B, K, /*step_idx=*/1, V, VL, VOFF, MR, /*commit_prev=*/1, /*write_logits_only=*/0, stream);
+        sybila_dspark_markov_step(
+            d_log_w.ptr, d_emb.ptr, d_hd.ptr, d_prev.ptr, d_drafts.ptr, nullptr,
+            B, K, /*step_idx=*/1, V, VL, VOFF, MR, /*commit_prev=*/0, /*write_logits_only=*/1, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        const auto g_best = d_best.download();
+        const auto g_logw = d_log_w.download();
+        const auto g_dr   = d_drafts.download();
+        int argmax_err = 0, commit_err = 0;
+        float max_l_err = 0.0f;
+        for (int r = 0; r < B; ++r) {
+            if (g_dr[r * K + 0] != h_prev[r]) ++commit_err;
+            float best_v = -1e30f; int best_id = -1;
+            for (int v = 0; v < VL; ++v) {
+                float dot = 0.0f;
+                for (int d = 0; d < MR; ++d) {
+                    dot += bf16_to_f32(h_hd[v * MR + d]) * bf16_to_f32(h_emb[h_prev[r] * MR + d]);
+                }
+                const float bias = bf16_to_f32(f32_to_bf16_rne(dot));
+                const float sc   = bf16_to_f32(f32_to_bf16_rne(h_log[(r * K + 1) * VL + v] + bias));
+                max_l_err = std::max(max_l_err, std::fabs(g_logw[(r * K + 1) * VL + v] - sc));
+                if (sc > best_v) { best_v = sc; best_id = VOFF + v; }
+            }
+            const int got_id = static_cast<int>(0xFFFFFFFFu - static_cast<uint32_t>(g_best[r] & 0xFFFFFFFFull));
+            if (got_id != best_id) ++argmax_err;
+        }
+        CHECK(argmax_err == 0 && commit_err == 0 && max_l_err < 1e-2f,
+              "10E: dspark_markov_step rank=256 (argmax_err=%d commit_err=%d max_logit_err=%.4f)",
+              argmax_err, commit_err, max_l_err);
+    }
+
+    // 10F. Live gfx90a Level-3 .hsaco parity vs portable kernels (only when active backend == gfx90a!)
+    if (std::strcmp(sybila_kernel_active_backend(), "gfx90a") == 0) {
+        const std::string hsaco_dir = "./hsaco/gfx90a";
+        hipModule_t m_g1 = nullptr, m_g2 = nullptr, m_pg1 = nullptr, m_pg2 = nullptr;
+        const bool have_hsaco =
+            (hipModuleLoad(&m_g1,  (hsaco_dir + "/dec_g1_x9_w8_lut_v22_k6_kp.hsaco").c_str()) == hipSuccess) &&
+            (hipModuleLoad(&m_g2,  (hsaco_dir + "/dec_g2_w2_lut_v22_at_k6_kp.hsaco").c_str()) == hipSuccess) &&
+            (hipModuleLoad(&m_pg1, (hsaco_dir + "/mxfp4_g1_l2swiz_k6.hsaco").c_str()) == hipSuccess) &&
+            (hipModuleLoad(&m_pg2, (hsaco_dir + "/mxfp4_g2_w8_atomic_k6_w19.hsaco").c_str()) == hipSuccess);
+        if (have_hsaco) {
+            hipFunction_t f_g1 = nullptr, f_g2 = nullptr, f_pg1 = nullptr, f_pg2 = nullptr;
+            HIP_CHECK(hipModuleGetFunction(&f_g1,  m_g1,  "dec_g1_x9_w8_lut_v22_k6_kp"));
+            HIP_CHECK(hipModuleGetFunction(&f_g2,  m_g2,  "dec_g2_w2_lut_v22_at_k6_kp"));
+            HIP_CHECK(hipModuleGetFunction(&f_pg1, m_pg1, "mxfp4_g1_l2swiz_k6"));
+            HIP_CHECK(hipModuleGetFunction(&f_pg2, m_pg2, "mxfp4_g2_w8_atomic_k6_w19"));
+
+            constexpr int E = 16, N13 = 576, K = 5120, INTER = 288, TOPK = 6, T = 8, TL = T * TOPK;
+            static constexpr uint16_t kE2M1Bf16[16] = {
+                0x0000u, 0x3F00u, 0x3F80u, 0x3FC0u, 0x4000u, 0x4040u, 0x4080u, 0x40C0u,
+                0x8000u, 0xBF00u, 0xBF80u, 0xBFC0u, 0xC000u, 0xC040u, 0xC080u, 0xC0C0u
+            };
+            std::vector<uint32_t> h_lut(256);
+            for (int i = 0; i < 256; ++i) h_lut[i] = (uint32_t(kE2M1Bf16[i >> 4]) << 16) | kE2M1Bf16[i & 0xF];
+
+            std::vector<uint16_t> h_x(T * K);
+            std::vector<uint8_t>  h_w13(size_t(E) * N13 * (K / 2)), h_s13(size_t(E) * N13 * (K / 32));
+            std::vector<uint8_t>  h_w2 (size_t(E) * K * (INTER / 2)), h_s2(size_t(E) * K * (INTER / 32));
+            std::vector<int32_t>  h_tid(TL);
+            std::vector<float>    h_tw(TL);
+            for (auto& v : h_x)   v = f32_to_bf16_rne(rng.uniform(-0.2f, 0.2f));
+            for (auto& b : h_w13) b = static_cast<uint8_t>(rng.randint(0, 256));
+            for (auto& b : h_s13) b = static_cast<uint8_t>(rng.randint(122, 126));
+            for (auto& b : h_w2)  b = static_cast<uint8_t>(rng.randint(0, 256));
+            for (auto& b : h_s2)  b = static_cast<uint8_t>(rng.randint(122, 126));
+            for (int t = 0; t < T; ++t) {
+                for (int k = 0; k < TOPK; ++k) {
+                    h_tid[t * TOPK + k] = (t * 3 + k) % E;
+                    h_tw[t * TOPK + k]  = 0.25f;
+                }
+            }
+
+            GpuBuf<uint32_t> d_lut(256); d_lut.upload(h_lut);
+            GpuBuf<uint16_t> d_x(h_x.size()), d_inter_ref(TL * INTER), d_inter_hs(TL * INTER);
+            GpuBuf<uint8_t>  d_w13(h_w13.size()), d_s13(h_s13.size()), d_w2(h_w2.size()), d_s2(h_s2.size());
+            GpuBuf<uint8_t>  d_w13p(h_w13.size()), d_s13p(h_s13.size()), d_w2p(h_w2.size()), d_s2p(h_s2.size());
+            GpuBuf<int32_t>  d_tid(TL), d_eid(64), d_goff(64), d_gcnt(64), d_ord(TL), d_ec(E), d_eo(E + 1);
+            GpuBuf<float>    d_tw(TL), d_out_ref(T * K), d_out_dec(T * K), d_out_pref(T * K);
+            d_x.upload(h_x); d_w13.upload(h_w13); d_s13.upload(h_s13); d_w2.upload(h_w2); d_s2.upload(h_s2);
+            d_tid.upload(h_tid); d_tw.upload(h_tw);
+
+            sybila_prepack_mxfp4_unified(d_w13.ptr, d_s13.ptr, d_w13p.ptr, d_s13p.ptr, E, N13, K, stream);
+            sybila_prepack_mxfp4_unified(d_w2.ptr,  d_s2.ptr,  d_w2p.ptr,  d_s2p.ptr,  E, K, INTER, stream);
+
+            // Portable reference
+            sybila_moe_mxfp4_w1(d_x.ptr, d_w13.ptr, d_s13.ptr, d_tid.ptr, d_inter_ref.ptr,
+                                T, K, INTER, TOPK, SYBILA_MOE_ACT_SWIGLU_CLAMPED, 10.0f, stream);
+            sybila_moe_mxfp4_w2_reduce(d_inter_ref.ptr, d_w2.ptr, d_s2.ptr, d_tid.ptr, d_tw.ptr,
+                                       d_out_ref.ptr, T, K, INTER, TOPK, stream);
+
+            // Build exact router logits so topk_ids match h_tid for planner test, OR plan directly using sybila_moe_plan_groups!
+            // Build dummy partial logits [T, E] with large values at h_tid so dsv41_router_topk_plan selects exact h_tid!
+            std::vector<float> h_rlog(T * E, -10.0f);
+            for (int t = 0; t < T; ++t) for (int k = 0; k < TOPK; ++k) h_rlog[t * E + h_tid[t * TOPK + k]] = 10.0f;
+            GpuBuf<float> d_rlog(h_rlog.size()), d_tw_plan(TL);
+            GpuBuf<int32_t> d_tid_plan(TL);
+            d_rlog.upload(h_rlog);
+
+            // Decode .hsaco (tile_m=8)
+            sybila_dsv41_router_topk_plan(
+                d_rlog.ptr, nullptr, d_tid_plan.ptr, d_tw_plan.ptr,
+                d_eid.ptr, d_goff.ptr, d_gcnt.ptr, d_ord.ptr, d_ec.ptr, d_eo.ptr,
+                T, E, TOPK, 1, 8, 64, 1.5f, stream);
+            struct __attribute__((packed)) {
+                uint64_t a[9]; int32_t tl; float lim;
+            } dg1 = {{uint64_t(d_x.ptr), uint64_t(d_w13p.ptr), uint64_t(d_s13p.ptr),
+                      uint64_t(d_eid.ptr), uint64_t(d_goff.ptr), uint64_t(d_gcnt.ptr),
+                      uint64_t(d_ord.ptr), uint64_t(d_inter_hs.ptr), uint64_t(d_lut.ptr)}, TL, 10.0f};
+            size_t sz1 = sizeof(dg1);
+            void* c1[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &dg1, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz1, HIP_LAUNCH_PARAM_END};
+            HIP_CHECK(hipModuleLaunchKernel(f_g1, 9, 64, 1, 512, 1, 1, 0, stream, nullptr, c1));
+
+            d_out_dec.zero();
+            struct __attribute__((packed)) { uint64_t a[10]; } dg2 = {{
+                uint64_t(d_inter_hs.ptr), uint64_t(d_w2p.ptr), uint64_t(d_s2p.ptr),
+                uint64_t(d_eid.ptr), uint64_t(d_goff.ptr), uint64_t(d_gcnt.ptr),
+                uint64_t(d_ord.ptr), uint64_t(d_tw.ptr), uint64_t(d_out_dec.ptr), uint64_t(d_lut.ptr)}};
+            size_t sz2 = sizeof(dg2);
+            void* c2[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &dg2, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz2, HIP_LAUNCH_PARAM_END};
+            HIP_CHECK(hipModuleLaunchKernel(f_g2, 40, 64, 1, 128, 1, 1, 0, stream, nullptr, c2));
+
+            // Prefill .hsaco (tile_m=64 -> mxfp4_g1_l2swiz_k6 + mxfp4_g2_w8_atomic_k6_w19!)
+            sybila_dsv41_router_topk_plan(
+                d_rlog.ptr, nullptr, d_tid_plan.ptr, d_tw_plan.ptr,
+                d_eid.ptr, d_goff.ptr, d_gcnt.ptr, d_ord.ptr, d_ec.ptr, d_eo.ptr,
+                T, E, TOPK, 1, 64, 32, 1.5f, stream);
+            struct __attribute__((packed)) {
+                uint64_t a[9]; float lim; uint32_t pad;
+            } pg1 = {{uint64_t(d_x.ptr), uint64_t(d_w13p.ptr), uint64_t(d_s13p.ptr),
+                      uint64_t(d_eid.ptr), uint64_t(d_goff.ptr), uint64_t(d_gcnt.ptr),
+                      uint64_t(d_ord.ptr), uint64_t(d_inter_hs.ptr), uint64_t(d_lut.ptr)}, 10.0f, 0u};
+            size_t szp1 = sizeof(pg1);
+            void* cp1[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &pg1, HIP_LAUNCH_PARAM_BUFFER_SIZE, &szp1, HIP_LAUNCH_PARAM_END};
+            HIP_CHECK(hipModuleLaunchKernel(f_pg1, 3, 32, 1, 192, 1, 1, 0, stream, nullptr, cp1));
+
+            d_out_pref.zero();
+            struct __attribute__((packed)) { uint64_t a[10]; } pg2 = {{
+                uint64_t(d_inter_hs.ptr), uint64_t(d_w2p.ptr), uint64_t(d_s2p.ptr),
+                uint64_t(d_eid.ptr), uint64_t(d_goff.ptr), uint64_t(d_gcnt.ptr),
+                uint64_t(d_ord.ptr), uint64_t(d_tw.ptr), uint64_t(d_out_pref.ptr), uint64_t(d_lut.ptr)}};
+            size_t szp2 = sizeof(pg2);
+            void* cp2[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, &pg2, HIP_LAUNCH_PARAM_BUFFER_SIZE, &szp2, HIP_LAUNCH_PARAM_END};
+            HIP_CHECK(hipModuleLaunchKernel(f_pg2, 10, 32, 1, 512, 1, 1, 0, stream, nullptr, cp2));
+            HIP_CHECK(hipStreamSynchronize(stream));
+
+            const auto o_ref  = d_out_ref.download();
+            const auto o_dec  = d_out_dec.download();
+            const auto o_pref = d_out_pref.download();
+            const auto st_dec  = compare_f32(o_dec,  o_ref);
+            const auto st_pref = compare_f32(o_pref, o_ref);
+            CHECK(st_dec.nonfinite == 0 && st_dec.cos_sim > 0.9999 && st_dec.max_abs < 0.05f,
+                  "10F: LIVE .hsaco dec_g1/g2_v22_k6 vs portable MoE: cos=%.6f max_abs=%.5f",
+                  st_dec.cos_sim, st_dec.max_abs);
+            CHECK(st_pref.nonfinite == 0 && st_pref.cos_sim > 0.9999 && st_pref.max_abs < 0.05f,
+                  "10F: LIVE .hsaco prefill mxfp4_g1/g2_atomic_k6 vs portable MoE: cos=%.6f max_abs=%.5f",
+                  st_pref.cos_sim, st_pref.max_abs);
+        }
+        if (m_g1)  (void)hipModuleUnload(m_g1);
+        if (m_g2)  (void)hipModuleUnload(m_g2);
+        if (m_pg1) (void)hipModuleUnload(m_pg1);
+        if (m_pg2) (void)hipModuleUnload(m_pg2);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1915,6 +2372,7 @@ int main() {
     test_engram(stream);
     test_pp_stage_split(stream);
     test_security_hardening_arch(stream);
+    test_dsv41_gfx90a_hsaco_ops(stream);
 
     HIP_CHECK(hipStreamDestroy(stream));
 

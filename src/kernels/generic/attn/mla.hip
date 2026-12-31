@@ -2016,4 +2016,222 @@ void sybila_mla_gather_batch_bt(
             block_table, req_slots, out_batch_bt, bt_stride, cols);
 }
 
+// ============================================================================
+// Portable Tier-0 Split-K WQA+Q/KV Norm+SWA & 3L DSpark Context-KV Fallbacks
+// ============================================================================
+namespace detail_splitk {
+
+__global__ void generic_reduce_splitk_wqa_qkv_norm_swa_kernel(
+    const float*    __restrict__ partial,
+    const uint16_t* __restrict__ q_weight,
+    const uint16_t* __restrict__ kv_weight,
+    uint16_t*       __restrict__ q_out,
+    uint16_t*       __restrict__ kv_out,
+    uint8_t*        __restrict__ swa_cache,
+    const int64_t*  __restrict__ swa_slots,
+    const int64_t*  __restrict__ positions,
+    const float*    __restrict__ cos_sin,
+    int32_t M, int32_t n_splits,
+    int32_t block_size, int64_t blk_stride, int64_t cs_stride,
+    float q_eps, float kv_eps
+) {
+    constexpr int TOTAL_N = 1792;
+    constexpr int Q_DIM   = 1280;
+    constexpr int KV_DIM  = 512;
+    const int row  = int(blockIdx.x);
+    const int kind = int(blockIdx.y);
+    const int tid  = int(threadIdx.x); // 0..255
+    const int64_t sp_stride = int64_t(M) * TOTAL_N;
+
+    __shared__ float s_wave[core::kWavesPerBlock<256>];
+    __shared__ uint16_t s_kv[KV_DIM];
+
+    if (kind == 0) {
+        if (!q_out) return;
+        float vals[5];
+        float sq = 0.0f;
+        for (int u = 0; u < 5; ++u) {
+            const int c = u * 256 + tid;
+            float acc = 0.0f;
+            for (int s = 0; s < n_splits; ++s) acc += partial[int64_t(s) * sp_stride + int64_t(row) * TOTAL_N + c];
+            const float vb = core::bf16_to_f32(core::f32_to_bf16_rne(acc));
+            vals[u] = vb;
+            sq += vb * vb;
+        }
+        const float tot  = core::block_sum_f32<256>(sq, s_wave);
+        const float rstd = rsqrtf(tot * (1.0f / float(Q_DIM)) + q_eps);
+        for (int u = 0; u < 5; ++u) {
+            const int c = u * 256 + tid;
+            q_out[int64_t(row) * Q_DIM + c] = core::f32_to_bf16_rne((vals[u] * rstd) * core::bf16_to_f32(q_weight[c]));
+        }
+    } else {
+        float a0 = 0.0f, a1 = 0.0f;
+        for (int s = 0; s < n_splits; ++s) {
+            const int64_t base = int64_t(s) * sp_stride + int64_t(row) * TOTAL_N + Q_DIM;
+            a0 += partial[base + tid];
+            a1 += partial[base + 256 + tid];
+        }
+        const float v0   = core::bf16_to_f32(core::f32_to_bf16_rne(a0));
+        const float v1   = core::bf16_to_f32(core::f32_to_bf16_rne(a1));
+        const float tot  = core::block_sum_f32<256>(v0 * v0 + v1 * v1, s_wave);
+        const float rstd = rsqrtf(tot * (1.0f / float(KV_DIM)) + kv_eps);
+        const uint16_t b0 = core::f32_to_bf16_rne((v0 * rstd) * core::bf16_to_f32(kv_weight[tid]));
+        const uint16_t b1 = core::f32_to_bf16_rne((v1 * rstd) * core::bf16_to_f32(kv_weight[256 + tid]));
+        if (kv_out) {
+            kv_out[int64_t(row) * KV_DIM + tid]       = b0;
+            kv_out[int64_t(row) * KV_DIM + 256 + tid] = b1;
+        }
+        if (swa_cache && swa_slots && positions && cos_sin && block_size > 0) {
+            const int64_t slot_idx = swa_slots[row];
+            if (slot_idx >= 0) {
+                s_kv[tid] = b0;
+                s_kv[256 + tid] = b1;
+                __syncthreads();
+                if (tid == 0) {
+                    const int64_t blk_idx    = slot_idx / block_size;
+                    const int     pos_in_blk = int(slot_idx - blk_idx * block_size);
+                    uint8_t* blk_ptr  = swa_cache + blk_idx * blk_stride;
+                    uint8_t* tok_data = blk_ptr + int64_t(pos_in_blk) * 576;
+                    uint8_t* tok_sc   = blk_ptr + int64_t(block_size) * 576 + int64_t(pos_in_blk) * 8;
+                    for (int sub = 0; sub < 7; ++sub) {
+                        float am = 1.0e-4f;
+                        for (int j = 0; j < 64; ++j) am = fmaxf(am, fabsf(core::bf16_to_f32(s_kv[sub * 64 + j])));
+                        const int enc_i = detail_mla::encode_ue8m0_ceil(am * (1.0f / 448.0f), 0);
+                        const float inv_sc = (enc_i >= 254) ? 0.0f : __builtin_bit_cast(float, uint32_t(254 - enc_i) << 23);
+                        for (int j = 0; j < 64; ++j) {
+                            const float scv = fminf(fmaxf(core::bf16_to_f32(s_kv[sub * 64 + j]) * inv_sc, -448.0f), 448.0f);
+                            tok_data[sub * 64 + j] = core::f32_to_fp8_e4m3fn_rne(scv);
+                        }
+                        tok_sc[sub] = uint8_t(enc_i);
+                    }
+                    int64_t pos = positions[row];
+                    if (pos < 0) pos = 0;
+                    uint16_t* dst_rope = reinterpret_cast<uint16_t*>(tok_data + 448);
+                    for (int p = 0; p < 32; ++p) {
+                        const float x0 = core::bf16_to_f32(s_kv[448 + 2 * p]);
+                        const float x1 = core::bf16_to_f32(s_kv[448 + 2 * p + 1]);
+                        const float c  = cos_sin[pos * cs_stride + p];
+                        const float s  = cos_sin[pos * cs_stride + 32 + p];
+                        dst_rope[2 * p]     = core::f32_to_bf16_rne(x0 * c - x1 * s);
+                        dst_rope[2 * p + 1] = core::f32_to_bf16_rne(x1 * c + x0 * s);
+                    }
+                    tok_sc[7] = 0;
+                }
+            }
+        }
+    }
+}
+
+__global__ void generic_reduce_splitk_dspark_ctx_kv_3layer_kernel(
+    const float*    __restrict__ partial,
+    const uint16_t* __restrict__ kv_w0,
+    const uint16_t* __restrict__ kv_w1,
+    const uint16_t* __restrict__ kv_w2,
+    uint8_t*        __restrict__ swa0,
+    uint8_t*        __restrict__ swa1,
+    uint8_t*        __restrict__ swa2,
+    const int64_t*  __restrict__ swa_slots,
+    const int64_t*  __restrict__ positions,
+    const float*    __restrict__ cos_sin,
+    int32_t M, int32_t n_splits,
+    int32_t block_size, int64_t blk_stride, int64_t cs_stride,
+    float eps
+) {
+    constexpr int TOTAL_N = 1536;
+    constexpr int KV_DIM  = 512;
+    const int row = int(blockIdx.x);
+    const int dl  = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int64_t slot_idx = swa_slots[row];
+    if (slot_idx < 0) return;
+
+    const uint16_t* kv_w = (dl == 0) ? kv_w0 : ((dl == 1) ? kv_w1 : kv_w2);
+    uint8_t* swa_cache   = (dl == 0) ? swa0  : ((dl == 1) ? swa1  : swa2);
+    if (!kv_w || !swa_cache) return;
+
+    const int64_t sp_stride = int64_t(M) * TOTAL_N;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const int64_t base = int64_t(s) * sp_stride + int64_t(row) * TOTAL_N + dl * KV_DIM;
+        a0 += partial[base + tid];
+        a1 += partial[base + 256 + tid];
+    }
+    const float v0 = core::bf16_to_f32(core::f32_to_bf16_rne(a0));
+    const float v1 = core::bf16_to_f32(core::f32_to_bf16_rne(a1));
+
+    __shared__ float s_wave[core::kWavesPerBlock<256>];
+    __shared__ uint16_t s_kv[KV_DIM];
+    const float tot  = core::block_sum_f32<256>(v0 * v0 + v1 * v1, s_wave);
+    const float rstd = rsqrtf(tot * (1.0f / float(KV_DIM)) + eps);
+    s_kv[tid]       = core::f32_to_bf16_rne((v0 * rstd) * core::bf16_to_f32(kv_w[tid]));
+    s_kv[256 + tid] = core::f32_to_bf16_rne((v1 * rstd) * core::bf16_to_f32(kv_w[256 + tid]));
+    __syncthreads();
+    if (tid == 0) {
+        const int64_t blk_idx    = slot_idx / block_size;
+        const int     pos_in_blk = int(slot_idx - blk_idx * block_size);
+        uint8_t* blk_ptr  = swa_cache + blk_idx * blk_stride;
+        uint8_t* tok_data = blk_ptr + int64_t(pos_in_blk) * 576;
+        uint8_t* tok_sc   = blk_ptr + int64_t(block_size) * 576 + int64_t(pos_in_blk) * 8;
+        for (int sub = 0; sub < 7; ++sub) {
+            float am = 1.0e-4f;
+            for (int j = 0; j < 64; ++j) am = fmaxf(am, fabsf(core::bf16_to_f32(s_kv[sub * 64 + j])));
+            const int enc_i = detail_mla::encode_ue8m0_ceil(am * (1.0f / 448.0f), 0);
+            const float inv_sc = (enc_i >= 254) ? 0.0f : __builtin_bit_cast(float, uint32_t(254 - enc_i) << 23);
+            for (int j = 0; j < 64; ++j) {
+                const float scv = fminf(fmaxf(core::bf16_to_f32(s_kv[sub * 64 + j]) * inv_sc, -448.0f), 448.0f);
+                tok_data[sub * 64 + j] = core::f32_to_fp8_e4m3fn_rne(scv);
+            }
+            tok_sc[sub] = uint8_t(enc_i);
+        }
+        int64_t pos = positions[row];
+        if (pos < 0) pos = 0;
+        uint16_t* dst_rope = reinterpret_cast<uint16_t*>(tok_data + 448);
+        for (int p = 0; p < 32; ++p) {
+            const float x0 = core::bf16_to_f32(s_kv[448 + 2 * p]);
+            const float x1 = core::bf16_to_f32(s_kv[448 + 2 * p + 1]);
+            const float c  = cos_sin[pos * cs_stride + p];
+            const float s  = cos_sin[pos * cs_stride + 32 + p];
+            dst_rope[2 * p]     = core::f32_to_bf16_rne(x0 * c - x1 * s);
+            dst_rope[2 * p + 1] = core::f32_to_bf16_rne(x1 * c + x0 * s);
+        }
+        tok_sc[7] = 0;
+    }
+}
+
+} // namespace detail_splitk
+
+void sybila_dsv41_reduce_splitk_wqa_qkv_norm_swa(
+    const float* partial_f32, const void* q_norm_w, const void* kv_norm_w,
+    void* q_out_bf16, void* kv_out_bf16,
+    void* swa_cache, const int64_t* swa_slots,
+    const int64_t* positions, const float* cos_sin,
+    int32_t M, int32_t n_splits, int32_t block_size,
+    int64_t blk_stride, int64_t cs_stride,
+    float q_eps, float kv_eps, hipStream_t stream
+) {
+    if (M <= 0 || n_splits <= 0 || !partial_f32 || !q_norm_w || !kv_norm_w) return;
+    detail_splitk::generic_reduce_splitk_wqa_qkv_norm_swa_kernel<<<dim3(static_cast<unsigned>(M), 2u), 256, 0, stream>>>(
+        partial_f32, static_cast<const uint16_t*>(q_norm_w), static_cast<const uint16_t*>(kv_norm_w),
+        static_cast<uint16_t*>(q_out_bf16), static_cast<uint16_t*>(kv_out_bf16),
+        static_cast<uint8_t*>(swa_cache), swa_slots, positions, cos_sin,
+        M, n_splits, block_size, blk_stride, cs_stride, q_eps, kv_eps);
+}
+
+void sybila_dsv41_reduce_splitk_dspark_ctx_kv_3layer(
+    const float* partial_f32,
+    const void* kv_norm0, const void* kv_norm1, const void* kv_norm2,
+    void* swa0, void* swa1, void* swa2,
+    const int64_t* swa_slots, const int64_t* positions, const float* cos_sin,
+    int32_t M, int32_t n_splits, int32_t block_size,
+    int64_t blk_stride, int64_t cs_stride,
+    float eps, hipStream_t stream
+) {
+    if (M <= 0 || n_splits <= 0 || !partial_f32 || !swa_slots || !positions || !cos_sin) return;
+    detail_splitk::generic_reduce_splitk_dspark_ctx_kv_3layer_kernel<<<dim3(static_cast<unsigned>(M), 3u), 256, 0, stream>>>(
+        partial_f32,
+        static_cast<const uint16_t*>(kv_norm0), static_cast<const uint16_t*>(kv_norm1), static_cast<const uint16_t*>(kv_norm2),
+        static_cast<uint8_t*>(swa0), static_cast<uint8_t*>(swa1), static_cast<uint8_t*>(swa2),
+        swa_slots, positions, cos_sin, M, n_splits, block_size, blk_stride, cs_stride, eps);
+}
+
 } // namespace sybila::kernels::generic

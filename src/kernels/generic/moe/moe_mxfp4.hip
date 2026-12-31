@@ -954,4 +954,185 @@ void sybila_moe_mxfp4_grouped_w2_reduce(
         tile_exp_id, tile_start, tile_count, num_tiles_dev, out_f32, out_dim, inter_local, topk);
 }
 
+// ============================================================================
+// Portable Tier-0 Prepack MXFP4 Unified / BF16 p16 / DSV4.1 Router+Plan Fallbacks
+// ============================================================================
+namespace {
+
+__global__ void generic_prepack_mxfp4_unified_kernel(
+    const uint8_t* __restrict__ w_in,
+    const uint8_t* __restrict__ s_in,
+    uint2*         __restrict__ w_out,
+    uint8_t*       __restrict__ s_out,
+    int32_t N, int32_t K
+) {
+    const int32_t col = int(threadIdx.x);
+    if (col >= 32) return;
+    const int32_t kb     = int(blockIdx.x);
+    const int32_t ng     = int(blockIdx.y);
+    const int32_t e      = int(blockIdx.z);
+    const int32_t kb_tot = K >> 5;
+    const int32_t ng_tot = N >> 5;
+    const int32_t k_half = K >> 1;
+    const int32_t n      = ng * 32 + col;
+    const int64_t ridx   = int64_t(e) * N + n;
+    const uint16_t* src  = reinterpret_cast<const uint16_t*>(w_in + ridx * k_half + int64_t(kb) * 16);
+    const uint2 lo = make_uint2(uint32_t(src[0]) | (uint32_t(src[2]) << 16), uint32_t(src[4]) | (uint32_t(src[6]) << 16));
+    const uint2 hi = make_uint2(uint32_t(src[1]) | (uint32_t(src[3]) << 16), uint32_t(src[5]) | (uint32_t(src[7]) << 16));
+    const int64_t base = (int64_t(e) * ng_tot + ng) * kb_tot + kb;
+    w_out[base * 64 + col]      = lo;
+    w_out[base * 64 + 32 + col] = hi;
+    s_out[base * 32 + col]      = s_in[ridx * kb_tot + kb];
+}
+
+__global__ void generic_prepack_bf16_p16_kernel(
+    const uint16_t* __restrict__ w_in,
+    uint4*          __restrict__ w_out,
+    int32_t K
+) {
+    const int32_t kb     = int(blockIdx.x);
+    const int32_t nt     = int(blockIdx.y);
+    const int32_t lane   = int(threadIdx.x);
+    const int32_t lcol   = lane & 15;
+    const int32_t lgrp   = lane >> 4;
+    const int32_t kb_tot = K >> 5;
+    const uint16_t* row  = w_in + int64_t(nt * 16 + lcol) * K + int64_t(kb) * 32;
+    const uint2 lo       = *reinterpret_cast<const uint2*>(row + lgrp * 4);
+    const uint2 hi       = *reinterpret_cast<const uint2*>(row + 16 + lgrp * 4);
+    w_out[(int64_t(nt) * kb_tot + kb) * 64 + lane] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
+__global__ void generic_dsv41_router_reduce_topk_kernel(
+    const float* __restrict__ partial_f32,
+    const float* __restrict__ bias_f32,
+    int32_t*     __restrict__ topk_ids,
+    float*       __restrict__ topk_weights,
+    int32_t T, int32_t E, int32_t topk, int32_t n_splits, float routed_scale
+) {
+    const int t = int(blockIdx.x);
+    if (t >= T || threadIdx.x != 0) return;
+    float w_sel[16];
+    int32_t id_sel[16];
+    float scores[512];
+    float weights[512];
+    const int64_t sp_stride = int64_t(T) * E;
+    for (int e = 0; e < E; ++e) {
+        float acc = 0.0f;
+        for (int s = 0; s < n_splits; ++s) acc += partial_f32[int64_t(s) * sp_stride + int64_t(t) * E + e];
+        const float spv = (acc > 20.0f) ? acc : log1pf(expf(acc));
+        const float wt  = sqrtf(spv);
+        float sc = wt + (bias_f32 ? bias_f32[e] : 0.0f);
+        if (sc != sc) sc = -1.0e30f;
+        weights[e] = wt;
+        scores[e]  = sc;
+    }
+    float wsum = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        int best_e = 0;
+        float best_s = -1.0e31f;
+        for (int e = 0; e < E; ++e) {
+            if (scores[e] > best_s) { best_s = scores[e]; best_e = e; }
+        }
+        id_sel[k] = best_e;
+        w_sel[k]  = weights[best_e];
+        wsum     += w_sel[k];
+        scores[best_e] = -1.0e32f;
+    }
+    const float inv = (wsum > 0.0f) ? (routed_scale / wsum) : 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        topk_ids[t * topk + k]     = id_sel[k];
+        topk_weights[t * topk + k] = w_sel[k] * inv;
+    }
+}
+
+__global__ void generic_plan_tiles_hsaco_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int32_t TL, int32_t E, int32_t tile_m, int32_t max_tiles,
+    int32_t* __restrict__ exp_counts,
+    int32_t* __restrict__ exp_offsets,
+    int32_t* __restrict__ exp_ids,
+    int32_t* __restrict__ grp_offs,
+    int32_t* __restrict__ grp_cnts,
+    int32_t* __restrict__ order
+) {
+    if (threadIdx.x != 0) return;
+    for (int e = 0; e < E; ++e) exp_counts[e] = 0;
+    for (int i = 0; i < TL; ++i) {
+        const int e = topk_ids[i];
+        if (e >= 0 && e < E) exp_counts[e] += 1;
+    }
+    int acc = 0, nt = 0;
+    for (int e = 0; e < E; ++e) {
+        const int c = exp_counts[e];
+        exp_offsets[e] = acc;
+        exp_counts[e]  = 0;
+        const int tiles_e = (c > 0) ? ((c + tile_m - 1) / tile_m) : 0;
+        for (int k = 0; k < tiles_e; ++k) {
+            if (nt < max_tiles) {
+                const int rem = c - k * tile_m;
+                exp_ids[nt]  = e;
+                grp_offs[nt] = acc + k * tile_m;
+                grp_cnts[nt] = (rem < tile_m) ? rem : tile_m;
+            }
+            ++nt;
+        }
+        acc += c;
+    }
+    exp_offsets[E] = acc;
+    for (int g = nt; g < max_tiles; ++g) {
+        exp_ids[g]  = -1;
+        grp_offs[g] = 0;
+        grp_cnts[g] = 0;
+    }
+    for (int i = 0; i < TL; ++i) {
+        const int e = topk_ids[i];
+        if (e >= 0 && e < E) {
+            order[exp_offsets[e] + exp_counts[e]] = i;
+            exp_counts[e] += 1;
+        }
+    }
+}
+
+} // namespace
+
+void sybila_prepack_mxfp4_unified(
+    const void* w_in, const void* s_in,
+    void* w_out, void* s_out,
+    int32_t E, int32_t N, int32_t K, hipStream_t stream
+) {
+    if (E <= 0 || N <= 0 || K <= 0 || (N & 31) != 0 || (K & 31) != 0 || !w_in || !s_in || !w_out || !s_out) return;
+    dim3 grid(static_cast<unsigned>(K >> 5), static_cast<unsigned>(N >> 5), static_cast<unsigned>(E));
+    generic_prepack_mxfp4_unified_kernel<<<grid, 32, 0, stream>>>(
+        static_cast<const uint8_t*>(w_in), static_cast<const uint8_t*>(s_in),
+        static_cast<uint2*>(w_out), static_cast<uint8_t*>(s_out), N, K);
+}
+
+void sybila_prepack_bf16_p16(
+    const void* w_in, void* w_out,
+    int32_t N, int32_t K, hipStream_t stream
+) {
+    if (N <= 0 || K <= 0 || (N & 15) != 0 || (K & 31) != 0 || !w_in || !w_out) return;
+    dim3 grid(static_cast<unsigned>(K >> 5), static_cast<unsigned>(N >> 4));
+    generic_prepack_bf16_p16_kernel<<<grid, 64, 0, stream>>>(
+        static_cast<const uint16_t*>(w_in), static_cast<uint4*>(w_out), K);
+}
+
+void sybila_dsv41_router_topk_plan(
+    const float* router_partial_f32, const float* bias_f32,
+    int32_t* topk_ids, float* topk_weights,
+    int32_t* exp_ids, int32_t* grp_offs, int32_t* grp_cnts, int32_t* order,
+    int32_t* exp_counts, int32_t* exp_offsets,
+    int32_t T, int32_t E, int32_t topk, int32_t n_splits,
+    int32_t tile_m, int32_t max_tiles, float routed_scale, hipStream_t stream
+) {
+    if (T <= 0 || E <= 0 || E > 512 || topk <= 0 || topk > 16 || n_splits <= 0 ||
+        !router_partial_f32 || !topk_ids || !topk_weights) return;
+    generic_dsv41_router_reduce_topk_kernel<<<dim3(static_cast<unsigned>(T)), 1, 0, stream>>>(
+        router_partial_f32, bias_f32, topk_ids, topk_weights, T, E, topk, n_splits, routed_scale);
+    if (!exp_ids || !grp_offs || !grp_cnts || !order || !exp_counts || !exp_offsets || max_tiles <= 0) return;
+    generic_plan_tiles_hsaco_kernel<<<1, 1, 0, stream>>>(
+        topk_ids, T * topk, E, (tile_m > 0 ? tile_m : 8), max_tiles,
+        exp_counts, exp_offsets, exp_ids, grp_offs, grp_cnts, order);
+}
+
 } // namespace sybila::kernels::generic

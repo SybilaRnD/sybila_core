@@ -286,11 +286,12 @@ public:
 
 private:
     struct Mxfp8Weight {
-        uint8_t* w     = nullptr; // [N, K] E4M3FN
-        uint8_t* scale = nullptr; // [N, K/32] UE8M0 (expanded from 2D [N/32, K/32])
-        int32_t  N     = 0;
-        int32_t  K     = 0;
-        bool     block2d = false;
+        uint8_t* w         = nullptr; // [N, K] E4M3FN (raw) OR prepacked NT1/NT2 (0 extra VRAM!)
+        uint8_t* scale     = nullptr; // [N, K/32] UE8M0 (raw) OR prepacked NT1/NT2 scales
+        int32_t  N         = 0;
+        int32_t  K         = 0;
+        bool     block2d   = false;
+        int32_t  layout_nt = 0;       // 0 = raw, 1 = prepack_mxfp8_nt1, 2 = prepack_mxfp8_nt2
     };
 
     struct MhcWeights {
@@ -326,8 +327,9 @@ private:
         void*       kv_norm   = nullptr; // [512] BF16
         float*      attn_sink = nullptr; // [heads_local] FP32
 
-        Mxfp8Weight wq_a{};              // [1280, 5120]
-        Mxfp8Weight wkv{};               // [512, 5120]
+        Mxfp8Weight wq_a{};              // [1280, 5120] (raw mode only)
+        Mxfp8Weight wkv{};               // [512, 5120]  (raw mode only)
+        Mxfp8Weight fused_wqa_wkv{};     // [1792, 5120] NT2 (gfx90a HSACO mode, replaces wq_a+wkv!)
         Mxfp8Weight wq_b{};              // [heads_local * 512, 1280]
         std::array<Mxfp8Weight, kOGroups> wo_a{}; // groups_local = 8/tp, each [1024, 4096]
         int32_t     wo_a_groups = 1;
@@ -347,12 +349,14 @@ private:
         Mxfp8Weight sh_w13{};            // [2 * shared_inter_local, 5120]
         Mxfp8Weight sh_w2{};             // [5120, shared_inter_local]
 
-        void*    router_w    = nullptr;  // [384, 5120] BF16
-        float*   router_bias = nullptr;  // [384] FP32
-        uint8_t* w13_fp4     = nullptr;  // [384, 2 * moe_inter_local, 5120/2]
-        uint8_t* w13_scale   = nullptr;  // [384, 2 * moe_inter_local, 5120/32]
-        uint8_t* w2_fp4      = nullptr;  // [384, 5120, moe_inter_local/2]
-        uint8_t* w2_scale    = nullptr;  // [384, 5120, moe_inter_local/32]
+        void*    router_w          = nullptr;  // [384, 5120] BF16
+        void*    router_w_p16      = nullptr;  // [24, 160, 64] uint4 (gfx90a Zero-LDS router v22!)
+        float*   router_bias       = nullptr;  // [384] FP32
+        uint8_t* w13_fp4           = nullptr;  // [384, 2 * moe_inter_local, 5120/2] (raw or prepack_unified)
+        uint8_t* w13_scale         = nullptr;  // [384, 2 * moe_inter_local, 5120/32]
+        uint8_t* w2_fp4            = nullptr;  // [384, 5120, moe_inter_local/2]
+        uint8_t* w2_scale          = nullptr;  // [384, 5120, moe_inter_local/32]
+        bool     experts_prepacked = false;
     };
 
     struct DraftLayerWeights {
@@ -361,8 +365,9 @@ private:
         void*       q_norm    = nullptr; // [1280] BF16
         void*       kv_norm   = nullptr; // [512] BF16
         float*      attn_sink = nullptr; // [heads_local] FP32
-        Mxfp8Weight wq_a{};              // [1280, 5120]
-        Mxfp8Weight wkv{};               // [512, 5120]
+        Mxfp8Weight wq_a{};              // [1280, 5120] (raw mode only)
+        Mxfp8Weight wkv{};               // [512, 5120]  (raw mode only)
+        Mxfp8Weight fused_wqa_wkv{};     // [1792, 5120] NT2 (gfx90a HSACO mode!)
         Mxfp8Weight wq_b{};              // [heads_local * 512, 1280]
         std::array<Mxfp8Weight, kOGroups> wo_a{}; // groups_local = 8/tp, each [1024, 4096]
         int32_t     wo_a_groups = 1;
@@ -371,12 +376,14 @@ private:
         MhcWeights  hc_ffn{};
         Mxfp8Weight sh_w13{};            // [2 * shared_inter_local, 5120]
         Mxfp8Weight sh_w2{};             // [5120, shared_inter_local]
-        void*       router_w    = nullptr; // [128, 5120] BF16
-        float*      router_bias = nullptr; // [128] FP32
-        uint8_t*    w13_fp4     = nullptr; // [128, 2 * moe_inter_local, 5120/2]
-        uint8_t*    w13_scale   = nullptr; // [128, 2 * moe_inter_local, 5120/32]
-        uint8_t*    w2_fp4      = nullptr; // [128, 5120, moe_inter_local/2]
-        uint8_t*    w2_scale    = nullptr; // [128, 5120, moe_inter_local/32]
+        void*       router_w          = nullptr; // [128, 5120] BF16
+        void*       router_w_p16      = nullptr; // [8, 160, 64] uint4 (gfx90a Zero-LDS router v22!)
+        float*      router_bias       = nullptr; // [128] FP32
+        uint8_t*    w13_fp4           = nullptr; // [128, 2 * moe_inter_local, 5120/2]
+        uint8_t*    w13_scale         = nullptr; // [128, 2 * moe_inter_local, 5120/32]
+        uint8_t*    w2_fp4            = nullptr; // [128, 5120, moe_inter_local/2]
+        uint8_t*    w2_scale          = nullptr; // [128, 5120, moe_inter_local/32]
+        bool        experts_prepacked = false;
     };
 
     struct HsacoCache {
@@ -397,14 +404,18 @@ private:
         std::array<LayerWeights, kNumTargetLayers> layers{};
 
         // DSpark MTP-0..2 + Rank-256 Markov Head (last stage only)
-        Mxfp8Weight mtp_main_proj{};     // [5120, 15360] MXFP8
+        Mxfp8Weight mtp_main_proj{};     // [5120, 15360] raw OR [640, 15360] NT1 TP8-sharded!
+        bool        mtp_main_proj_sharded = false;
+        Mxfp8Weight dspark_ctx_wkv3{};   // [1536, 5120] NT2 fused 3-layer DSpark ctx wkv!
         void*       mtp_main_norm = nullptr; // [5120] BF16
         void*       mtp_out_norm  = nullptr; // [5120] BF16
         void*       markov_embed  = nullptr; // [129280, 256] BF16 (replicated, 66 MB)
         void*       markov_head   = nullptr; // [vocab_local, 256] BF16 (vocab-sharded)
         std::array<DraftLayerWeights, kNumDraftLayers> draft_layers{};
 
-        HsacoCache hsaco{};
+        uint32_t*   fp4_lut          = nullptr; // [256] E2M1 -> BF16x2 LUT for gfx90a .hsaco MoE
+        bool        use_gfx90a_hsaco = false;
+        HsacoCache  hsaco{};
     };
 
     struct RankStatePool {
@@ -523,6 +534,12 @@ private:
         int32_t*  dspark_q_treq       = nullptr; // [T_dec]
         int64_t*  dspark_ctx_swa_slots = nullptr; // [T]
 
+        // Level-3 gfx90a HSACO scratch (split-K FP32, auto-resetting fsk_done_cnt, router partials)
+        float*    hsaco_splitk_f32    = nullptr; // [10 * 16 * 1792] / [8 * 128 * 1792] FP32
+        uint32_t* hsaco_fsk_done_cnt  = nullptr; // [64] pre-zeroed, auto-reset by .hsaco!
+        float*    router_partial_f32  = nullptr; // [max(8 * T_dec, T) * 384] FP32
+        void*     mtp_main_shard_out  = nullptr; // [T, 640] BF16 (TP8-sharded mtp_main_proj!)
+
         int32_t*  oob_flag       = nullptr; // [1]
     };
 
@@ -530,6 +547,33 @@ private:
     void run_mxfp8_linear(GpuContext& ctx, int rank,
                           const void* x_bf16, const Mxfp8Weight& w, void* out_bf16,
                           int M, hipStream_t stream) const;
+    void run_mxfp8_wqa_wkv(GpuContext& ctx, int rank,
+                           const void* x_bf16, const Mxfp8Weight& fused_w,
+                           const Mxfp8Weight& wq_a, const Mxfp8Weight& wkv,
+                           const void* q_norm_w, const void* kv_norm_w,
+                           void* q_out_bf16, void* kv_out_bf16,
+                           void* swa_cache, const int64_t* swa_slots,
+                           const int64_t* positions, const float* cos_sin,
+                           int M, int block_size, int64_t blk_stride,
+                           bool& out_fused_swa_done, hipStream_t stream) const;
+    bool run_mxfp8_wqb_qrope(GpuContext& ctx, int rank,
+                             const void* q_lora_bf16, const Mxfp8Weight& wq_b,
+                             void* q_full_out_bf16,
+                             const int64_t* positions, const float* cos_sin,
+                             int M, bool try_fuse_qrope, hipStream_t stream) const;
+    void run_mxfp8_sh_w13_swiglu(GpuContext& ctx, int rank,
+                                 const void* x_bf16, const Mxfp8Weight& sh_w13,
+                                 void* sh_act_bf16, int M, int sh_inter_l,
+                                 hipStream_t stream) const;
+    void run_bf16_linear_hsaco(GpuContext& ctx, int rank,
+                               const void* A_bf16, const void* B_bf16, void* C_out,
+                               int M, int N, int K, bool out_f32, hipStream_t stream) const;
+    void run_mxfp4_moe_hsaco(GpuContext& ctx, int rank,
+                             const void* x_bf16,
+                             const void* router_w, const void* router_w_p16, const float* router_bias,
+                             const uint8_t* w13_u, const uint8_t* s13_u,
+                             const uint8_t* w2_u,  const uint8_t* s2_u,
+                             int T, int E, int topk, hipStream_t stream) const;
     void run_grouped_wo_a(GpuContext& ctx, int rank,
                           const void* attn_out_bf16,
                           const std::array<Mxfp8Weight, kOGroups>& wo_a_grps,

@@ -222,6 +222,38 @@ void sybila_prepack_mxfp8_nt1(const void* w_in, const void* s_in, void* w_out, v
     sybila::kernels::active_ops().prepack_mxfp8_nt1(w_in, s_in, w_out, s_out, N, K, stream);
 }
 
+void sybila_prepack_mxfp8_nt2(const void* w_in, const void* s_in, void* w_out, void* s_out, int32_t N, int32_t K, hipStream_t stream) {
+    sybila::kernels::active_ops().prepack_mxfp8_nt2(w_in, s_in, w_out, s_out, N, K, stream);
+}
+
+void sybila_dequant_mxfp8_packed_to_bf16(const void* w_packed, const void* s_packed, void* out_bf16, int32_t N, int32_t K, int32_t layout_nt, hipStream_t stream) {
+    sybila::kernels::active_ops().dequant_mxfp8_packed_to_bf16(w_packed, s_packed, out_bf16, N, K, layout_nt, stream);
+}
+
+void sybila_gemm_mxfp8_packed_medm(const void* x_bf16, const void* w_packed, const void* s_packed, void* out_ptr, int32_t M, int32_t N, int32_t K, int32_t layout_nt, int32_t out_is_f32, hipStream_t stream) {
+    sybila::kernels::active_ops().gemm_mxfp8_packed_medm(x_bf16, w_packed, s_packed, out_ptr, M, N, K, layout_nt, out_is_f32, stream);
+}
+
+void sybila_prepack_mxfp4_unified(const void* w_in, const void* s_in, void* w_out, void* s_out, int32_t E, int32_t N, int32_t K, hipStream_t stream) {
+    sybila::kernels::active_ops().prepack_mxfp4_unified(w_in, s_in, w_out, s_out, E, N, K, stream);
+}
+
+void sybila_prepack_bf16_p16(const void* w_in, void* w_out, int32_t N, int32_t K, hipStream_t stream) {
+    sybila::kernels::active_ops().prepack_bf16_p16(w_in, w_out, N, K, stream);
+}
+
+void sybila_dsv41_router_topk_plan(const float* router_partial_f32, const float* bias_f32, int32_t* topk_ids, float* topk_weights, int32_t* exp_ids, int32_t* grp_offs, int32_t* grp_cnts, int32_t* order, int32_t* exp_counts, int32_t* exp_offsets, int32_t T, int32_t E, int32_t topk, int32_t n_splits, int32_t tile_m, int32_t max_tiles, float routed_scale, hipStream_t stream) {
+    sybila::kernels::active_ops().dsv41_router_topk_plan(router_partial_f32, bias_f32, topk_ids, topk_weights, exp_ids, grp_offs, grp_cnts, order, exp_counts, exp_offsets, T, E, topk, n_splits, tile_m, max_tiles, routed_scale, stream);
+}
+
+void sybila_dsv41_reduce_splitk_wqa_qkv_norm_swa(const float* partial_f32, const void* q_norm_w, const void* kv_norm_w, void* q_out_bf16, void* kv_out_bf16, void* swa_cache, const int64_t* swa_slots, const int64_t* positions, const float* cos_sin, int32_t M, int32_t n_splits, int32_t block_size, int64_t blk_stride, int64_t cs_stride, float q_eps, float kv_eps, hipStream_t stream) {
+    sybila::kernels::active_ops().dsv41_reduce_splitk_wqa_qkv_norm_swa(partial_f32, q_norm_w, kv_norm_w, q_out_bf16, kv_out_bf16, swa_cache, swa_slots, positions, cos_sin, M, n_splits, block_size, blk_stride, cs_stride, q_eps, kv_eps, stream);
+}
+
+void sybila_dsv41_reduce_splitk_dspark_ctx_kv_3layer(const float* partial_f32, const void* kv_norm0, const void* kv_norm1, const void* kv_norm2, void* swa0, void* swa1, void* swa2, const int64_t* swa_slots, const int64_t* positions, const float* cos_sin, int32_t M, int32_t n_splits, int32_t block_size, int64_t blk_stride, int64_t cs_stride, float eps, hipStream_t stream) {
+    sybila::kernels::active_ops().dsv41_reduce_splitk_dspark_ctx_kv_3layer(partial_f32, kv_norm0, kv_norm1, kv_norm2, swa0, swa1, swa2, swa_slots, positions, cos_sin, M, n_splits, block_size, blk_stride, cs_stride, eps, stream);
+}
+
 void sybila_lm_head_greedy_argmax_f32(const void* x_bf16, const void* lm_head_bf16, uint64_t* row_best_u64, int32_t num_tokens, int32_t hidden_size, int32_t vocab_local, int32_t vocab_offset, hipStream_t stream) {
     sybila::kernels::active_ops().lm_head_greedy_argmax_f32(x_bf16, lm_head_bf16, row_best_u64, num_tokens, hidden_size, vocab_local, vocab_offset, stream);
 }

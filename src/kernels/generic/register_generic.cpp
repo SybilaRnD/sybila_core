@@ -16,6 +16,14 @@ void register_generic_ops(OpTable& t) noexcept {
     t.gemm_mxfp8_small_m = &generic::sybila_gemm_mxfp8_small_m;
     t.dequant_mxfp8_to_bf16 = &generic::sybila_dequant_mxfp8_to_bf16;
     t.prepack_mxfp8_nt1 = &generic::sybila_prepack_mxfp8_nt1;
+    t.prepack_mxfp8_nt2 = &generic::sybila_prepack_mxfp8_nt2;
+    t.dequant_mxfp8_packed_to_bf16 = &generic::sybila_dequant_mxfp8_packed_to_bf16;
+    t.gemm_mxfp8_packed_medm = &generic::sybila_gemm_mxfp8_packed_medm;
+    t.prepack_mxfp4_unified = &generic::sybila_prepack_mxfp4_unified;
+    t.prepack_bf16_p16 = &generic::sybila_prepack_bf16_p16;
+    t.dsv41_router_topk_plan = &generic::sybila_dsv41_router_topk_plan;
+    t.dsv41_reduce_splitk_wqa_qkv_norm_swa = &generic::sybila_dsv41_reduce_splitk_wqa_qkv_norm_swa;
+    t.dsv41_reduce_splitk_dspark_ctx_kv_3layer = &generic::sybila_dsv41_reduce_splitk_dspark_ctx_kv_3layer;
     t.lm_head_greedy_argmax_f32 = &generic::sybila_lm_head_greedy_argmax_f32;
     t.lm_head_logits_f32 = &generic::sybila_lm_head_logits_f32;
     t.lm_head_mxfp8_greedy_argmax_f32 = &generic::sybila_lm_head_mxfp8_greedy_argmax_f32;
