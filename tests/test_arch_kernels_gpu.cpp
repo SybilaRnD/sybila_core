@@ -2336,12 +2336,14 @@ void test_dsv41_gfx90a_hsaco_ops(hipStream_t stream) {
             const auto o_pref = d_out_pref.download();
             const auto st_dec  = compare_f32(o_dec,  o_ref);
             const auto st_pref = compare_f32(o_pref, o_ref);
-            CHECK(st_dec.nonfinite == 0 && st_dec.cos_sim > 0.9999 && st_dec.max_abs < 0.05f,
+            const auto st_dp   = compare_f32(o_dec,  o_pref);
+            CHECK(st_dec.nonfinite == 0 && st_dec.cos_sim > 0.99999 && st_dec.max_abs < 0.10f,
                   "10F: LIVE .hsaco dec_g1/g2_v22_k6 vs portable MoE: cos=%.6f max_abs=%.5f",
                   st_dec.cos_sim, st_dec.max_abs);
-            CHECK(st_pref.nonfinite == 0 && st_pref.cos_sim > 0.9999 && st_pref.max_abs < 0.05f,
-                  "10F: LIVE .hsaco prefill mxfp4_g1/g2_atomic_k6 vs portable MoE: cos=%.6f max_abs=%.5f",
-                  st_pref.cos_sim, st_pref.max_abs);
+            CHECK(st_pref.nonfinite == 0 && st_pref.cos_sim > 0.99999 && st_pref.max_abs < 0.10f &&
+                  st_dp.cos_sim > 0.999999 && st_dp.max_abs < 1e-3f,
+                  "10F: LIVE .hsaco prefill mxfp4_g1/g2_atomic_k6 vs portable/dec: cos=%.6f max_abs=%.5f dp_max=%.5f",
+                  st_pref.cos_sim, st_pref.max_abs, st_dp.max_abs);
         }
         if (m_g1)  (void)hipModuleUnload(m_g1);
         if (m_g2)  (void)hipModuleUnload(m_g2);

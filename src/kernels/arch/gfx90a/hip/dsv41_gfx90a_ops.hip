@@ -401,8 +401,8 @@ void gemm_mxfp8_packed_medm_kernel(
                 const Bf16x4 b0 = unpack_4fp8_to_bf16x4(w2.x);
                 const Bf16x4 b1 = unpack_4fp8_to_bf16x4(w2.y);
                 Float4 t0 = {0.f, 0.f, 0.f, 0.f};
-                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(b0, a0, t0, 0, 0, 0);
-                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(b1, a1, t0, 0, 0, 0);
+                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a0, b0, t0, 0, 0, 0);
+                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a1, b1, t0, 0, 0, 0);
                 acc0[0] = fmaf(t0[0], sc, acc0[0]);
                 acc0[1] = fmaf(t0[1], sc, acc0[1]);
                 acc0[2] = fmaf(t0[2], sc, acc0[2]);
@@ -413,11 +413,11 @@ void gemm_mxfp8_packed_medm_kernel(
                 const float sc0   = ue8m0_to_f32_exact(static_cast<uint8_t>(sp & 0xFFu));
                 const float sc1   = ue8m0_to_f32_exact(static_cast<uint8_t>(sp >> 8));
                 Float4 t0 = {0.f, 0.f, 0.f, 0.f};
-                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(unpack_4fp8_to_bf16x4(w4.x), a0, t0, 0, 0, 0);
-                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(unpack_4fp8_to_bf16x4(w4.y), a1, t0, 0, 0, 0);
+                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a0, unpack_4fp8_to_bf16x4(w4.x), t0, 0, 0, 0);
+                t0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a1, unpack_4fp8_to_bf16x4(w4.y), t0, 0, 0, 0);
                 Float4 t1 = {0.f, 0.f, 0.f, 0.f};
-                t1 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(unpack_4fp8_to_bf16x4(w4.z), a0, t1, 0, 0, 0);
-                t1 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(unpack_4fp8_to_bf16x4(w4.w), a1, t1, 0, 0, 0);
+                t1 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a0, unpack_4fp8_to_bf16x4(w4.z), t1, 0, 0, 0);
+                t1 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a1, unpack_4fp8_to_bf16x4(w4.w), t1, 0, 0, 0);
                 acc0[0] = fmaf(t0[0], sc0, acc0[0]);
                 acc0[1] = fmaf(t0[1], sc0, acc0[1]);
                 acc0[2] = fmaf(t0[2], sc0, acc0[2]);
