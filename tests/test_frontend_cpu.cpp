@@ -820,16 +820,22 @@ int main() {
         CHECK_EQ(sm.matched_stop(), std::string("STOP"));
         CHECK_EQ(s_out, std::string("Hello "));
 
-        // Safe default GPU selection NEVER touches GPUs 0, 1, or 7 on 8-GPU rack!
+        // Portable default GPU selection: sequential 0..N-1 unless explicit --devices are passed
         std::array<int, kMaxTp> devs{};
         CHECK(server::select_safe_default_devices(1, 8, {}, devs));
-        CHECK_EQ(devs[0], 6);
+        CHECK_EQ(devs[0], 0);
         CHECK(server::select_safe_default_devices(2, 8, {}, devs));
-        CHECK_EQ(devs[0], 2);
-        CHECK_EQ(devs[1], 3);
+        CHECK_EQ(devs[0], 0);
+        CHECK_EQ(devs[1], 1);
         CHECK(server::select_safe_default_devices(4, 8, {}, devs));
-        CHECK_EQ(devs[0], 2); CHECK_EQ(devs[1], 3); CHECK_EQ(devs[2], 4); CHECK_EQ(devs[3], 5);
-        // When ROCR_VISIBLE_DEVICES=6 exposes 1 GPU -> logical device 0
+        CHECK_EQ(devs[0], 0); CHECK_EQ(devs[1], 1); CHECK_EQ(devs[2], 2); CHECK_EQ(devs[3], 3);
+        // Explicit devices always take precedence
+        CHECK(server::select_safe_default_devices(2, 8, {4, 5}, devs));
+        CHECK_EQ(devs[0], 4); CHECK_EQ(devs[1], 5);
+        // Reject when pp * tp exceeds visible_dev_count
+        std::string dev_err;
+        CHECK(!server::select_safe_default_devices(4, 2, {}, devs, &dev_err));
+        // When ROCR_VISIBLE_DEVICES exposes 1 GPU -> logical device 0
         CHECK(server::select_safe_default_devices(1, 1, {}, devs));
         CHECK_EQ(devs[0], 0);
     }
@@ -872,18 +878,32 @@ int main() {
             }
         }
 
-        // 8c. Adaptive mode family adaptation (multiagent -> pp=2/tp=2 NC, pp=4/tp=2 DSV, pp=1/tp=2 Qwen4)
+        // 8c. Adaptive mode family + VRAM adaptation (64 GiB MI250 vs 192 GiB MI300X)
         {
+            constexpr size_t kMi250Vram  = 64ULL  << 30;
+            constexpr size_t kMi300xVram = 192ULL << 30;
             PresetConfig p_nc, p_q4, p_ds;
             CHECK(resolve_preset("multiagent", p_nc, nullptr, prof_dirs));
             p_q4 = p_nc;
             p_ds = p_nc;
-            adapt_preset_for_family(p_nc, ModelFamily::kNemoChonk, 8);
-            adapt_preset_for_family(p_q4, ModelFamily::kQwen4,     8);
-            adapt_preset_for_family(p_ds, ModelFamily::kDsv41,     8);
+            adapt_preset_for_family(p_nc, ModelFamily::kNemoChonk, 8, kMi250Vram);
+            adapt_preset_for_family(p_q4, ModelFamily::kQwen4,     8, kMi250Vram);
+            adapt_preset_for_family(p_ds, ModelFamily::kDsv41,     8, kMi250Vram);
             CHECK(p_nc.pp_size == 2 && p_nc.tp_size == 2 && p_nc.max_batch_size == 32 && p_nc.max_seq_len == 1048576);
             CHECK(p_q4.pp_size == 1 && p_q4.tp_size == 2 && p_q4.ple_on_host == true);
             CHECK(p_ds.pp_size == 4 && p_ds.tp_size == 2 && p_ds.load_engram == true);
+
+            // On 192 GiB MI300X: Qwen4 fits TP=1 with PLE in VRAM; NemoChonk/DSV4.1 avoid PP bubble!
+            PresetConfig m_nc, m_q4, m_ds;
+            CHECK(resolve_preset("multiagent", m_nc, nullptr, prof_dirs));
+            m_q4 = m_nc;
+            m_ds = m_nc;
+            adapt_preset_for_family(m_nc, ModelFamily::kNemoChonk, 1, kMi300xVram);
+            adapt_preset_for_family(m_q4, ModelFamily::kQwen4,     1, kMi300xVram);
+            adapt_preset_for_family(m_ds, ModelFamily::kDsv41,     4, kMi300xVram);
+            CHECK(m_nc.pp_size == 1 && m_nc.tp_size == 1);
+            CHECK(m_q4.pp_size == 1 && m_q4.tp_size == 1 && m_q4.ple_on_host == false);
+            CHECK(m_ds.pp_size == 1 && m_ds.tp_size == 4);
         }
 
         // 8d. Strict 3-layer CLI precedence: Defaults -> --preset -> Explicit CLI flags!

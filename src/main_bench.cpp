@@ -165,7 +165,7 @@ void apply_preset_to_bench_opts(const sybila::PresetConfig& p, CliOpts& o) {
     if (p.verbose)               o.verbose               = *p.verbose;
 }
 
-bool parse_args(int argc, char** argv, CliOpts& o, int visible_dev_count) {
+bool parse_args(int argc, char** argv, CliOpts& o, int visible_dev_count, size_t vram_bytes_per_gpu = 0) {
     // Pass 1: --help, --list-presets, --preset, --profile-file, --model
     std::string preset_name, profile_file, cli_model_dir;
     for (int i = 1; i < argc; ++i) {
@@ -214,7 +214,7 @@ bool parse_args(int argc, char** argv, CliOpts& o, int visible_dev_count) {
         if (active_preset.is_adaptive_mode && !probe_model.empty()) {
             sybila::ModelManifest tmp_m;
             if (sybila::ModelManifest::detect_and_load(probe_model, tmp_m, nullptr)) {
-                sybila::adapt_preset_for_family(active_preset, tmp_m.family, visible_dev_count);
+                sybila::adapt_preset_for_family(active_preset, tmp_m.family, visible_dev_count, vram_bytes_per_gpu);
             }
         }
         apply_preset_to_bench_opts(active_preset, o);
@@ -363,9 +363,16 @@ void print_result(const char* label, const sybila::GenerateResult& res,
 int main(int argc, char** argv) {
     int dev_cnt = 0;
     (void)hipGetDeviceCount(&dev_cnt);
+    size_t vram_per_gpu = 0;
+    if (dev_cnt > 0) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
+            vram_per_gpu = prop.totalGlobalMem;
+        }
+    }
 
     CliOpts opt;
-    if (!parse_args(argc, argv, opt, dev_cnt)) return 1;
+    if (!parse_args(argc, argv, opt, dev_cnt, vram_per_gpu)) return 1;
 
     sybila::ModelManifest manifest;
     std::string err;

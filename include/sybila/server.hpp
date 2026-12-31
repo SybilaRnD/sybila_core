@@ -168,11 +168,9 @@ inline bool check_bearer_auth(
     return secure_equals(std::string_view(it->second.data() + b, e - b), expected_api_key);
 }
 
-// Safe default GPU selection for total_ranks = pp_size * tp_size:
-//   - Respects explicit `--devices` when provided.
-//   - On an unmasked 8-GPU rack (`visible_dev_count >= 7`): TP=1 defaults to GPU 6,
-//     total_ranks <= 4 defaults to {2,3,4,5} (never puts live :8000 GPUs 0,1 or sibling GPU 7 first!).
-//   - When ROCR_VISIBLE_DEVICES already pins a subset (`visible_dev_count < 6`): uses 0..total_ranks-1.
+// Default GPU selection for total_ranks = pp_size * tp_size:
+//   - Respects explicit `--devices` (or profile `devices`) when provided.
+//   - Otherwise selects sequential logical GPUs 0..total_ranks-1 (respecting ROCR_VISIBLE_DEVICES).
 inline bool select_safe_default_devices(
     int total_ranks,
     int visible_dev_count,
@@ -194,17 +192,13 @@ inline bool select_safe_default_devices(
         }
         return true;
     }
-    if (visible_dev_count >= 7 && total_ranks == 1) {
-        out_devices[0] = 6; // GPU 6 dedicated 1-GPU slot (never touches 0,1,2,3,4,5,7!)
-    } else if (visible_dev_count >= 6 && total_ranks <= 4) {
-        for (int i = 0; i < total_ranks; ++i) {
-            out_devices[static_cast<size_t>(i)] = 2 + i; // GPUs 2, 3, 4, 5 (never 0, 1, 7!)
-        }
-    } else if (visible_dev_count >= 8 && total_ranks == 8) {
-        static constexpr int kSafeOrder8[8] = {2, 3, 4, 5, 6, 7, 0, 1};
-        for (int i = 0; i < 8; ++i) out_devices[static_cast<size_t>(i)] = kSafeOrder8[i];
-    } else {
-        for (int i = 0; i < total_ranks; ++i) out_devices[static_cast<size_t>(i)] = i;
+    if (visible_dev_count > 0 && total_ranks > visible_dev_count) {
+        if (err) *err = "Not enough visible GPUs (" + std::to_string(visible_dev_count) +
+                        ") for pp * tp = " + std::to_string(total_ranks);
+        return false;
+    }
+    for (int i = 0; i < total_ranks; ++i) {
+        out_devices[static_cast<size_t>(i)] = i;
     }
     return true;
 }
@@ -367,9 +361,10 @@ inline bool parse_server_args(
     bool& out_list_presets,
     bool& out_show_help,
     std::string* err = nullptr,
-    int visible_dev_count = 8,
+    int visible_dev_count = 1,
     const std::vector<std::string>& search_dirs_override = {},
-    bool read_env_api_key = true)
+    bool read_env_api_key = true,
+    size_t vram_bytes_per_gpu = 0)
 {
     out_list_presets = false;
     out_show_help    = false;
@@ -432,7 +427,7 @@ inline bool parse_server_args(
         if (active_preset.is_adaptive_mode && !probe_model.empty()) {
             ModelManifest tmp_m;
             if (ModelManifest::detect_and_load(probe_model, tmp_m, nullptr)) {
-                adapt_preset_for_family(active_preset, tmp_m.family, visible_dev_count);
+                adapt_preset_for_family(active_preset, tmp_m.family, visible_dev_count, vram_bytes_per_gpu);
             }
         }
         apply_preset_to_server_opts(active_preset, o);

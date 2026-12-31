@@ -1211,9 +1211,16 @@ int main(int argc, char** argv) {
 
     int dev_cnt = 0;
     (void)hipGetDeviceCount(&dev_cnt);
+    size_t vram_per_gpu = 0;
+    if (dev_cnt > 0) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
+            vram_per_gpu = prop.totalGlobalMem;
+        }
+    }
     bool list_presets = false, show_help = false;
     std::string err;
-    if (!parse_server_args(argc, argv, sctx.opt, list_presets, show_help, &err, dev_cnt)) {
+    if (!parse_server_args(argc, argv, sctx.opt, list_presets, show_help, &err, dev_cnt, {}, true, vram_per_gpu)) {
         std::fprintf(stderr, "[sybila_server] ERROR: %s\n", err.c_str());
         return 1;
     }
@@ -1247,7 +1254,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 3. Configure EngineConfig with safe default GPU selection (PP x TP <= 8, NEVER 0,1,7 by default!)
+    // 3. Configure EngineConfig with sequential/explicit GPU selection (PP x TP <= 8)
     sybila::EngineConfig cfg;
     cfg.model_dir      = sctx.opt.model_dir;
     cfg.opt_dir        = sctx.opt.opt_dir;

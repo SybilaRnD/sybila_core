@@ -619,21 +619,38 @@ void merge_preset_overlay(PresetConfig& base, const PresetConfig& ov) {
     take(base.default_min_p,         ov.default_min_p);
 }
 
-void adapt_preset_for_family(PresetConfig& preset, ModelFamily family, int visible_dev_count) {
+void adapt_preset_for_family(
+    PresetConfig& preset,
+    ModelFamily family,
+    int visible_dev_count,
+    size_t vram_bytes_per_gpu)
+{
     if (!preset.is_adaptive_mode) return;
     const std::string nm = to_lower_ascii(preset.name);
+    const int avail = std::max(1, visible_dev_count);
+    const size_t vram_gib = (vram_bytes_per_gpu > 0)
+        ? std::max<size_t>(1, vram_bytes_per_gpu / (1024ULL * 1024ULL * 1024ULL))
+        : 64ULL;
+
+    auto floor_pow2_cap = [](int n, int cap) -> int {
+        const int lim = std::min(std::max(1, n), cap);
+        if (lim >= 8) return 8;
+        if (lim >= 4) return 4;
+        if (lim >= 2) return 2;
+        return 1;
+    };
 
     if (nm == "speed") {
         if (!preset.pp_size) preset.pp_size = 1;
         if (family == ModelFamily::kNemoChonk) {
-            if (!preset.tp_size) preset.tp_size = (visible_dev_count >= 4) ? 4 : (visible_dev_count >= 2 ? 2 : 1);
+            if (!preset.tp_size) preset.tp_size = floor_pow2_cap(avail, 4);
             if (!preset.spec_k) preset.spec_k = 3;
         } else if (family == ModelFamily::kQwen4) {
-            if (!preset.tp_size) preset.tp_size = (visible_dev_count >= 2) ? 2 : 1;
+            if (!preset.tp_size) preset.tp_size = floor_pow2_cap(avail, 2);
             if (!preset.spec_k) preset.spec_k = 3;
-            if (!preset.ple_on_host) preset.ple_on_host = true;
+            if (!preset.ple_on_host) preset.ple_on_host = (vram_gib < 96ULL);
         } else if (family == ModelFamily::kDsv41) {
-            if (!preset.tp_size) preset.tp_size = (visible_dev_count >= 8) ? 8 : (visible_dev_count >= 4 ? 4 : 2);
+            if (!preset.tp_size) preset.tp_size = floor_pow2_cap(avail, 8);
             if (!preset.spec_k) preset.spec_k = 4;
             if (!preset.load_engram) preset.load_engram = true;
             if (!preset.enable_hsaco) preset.enable_hsaco = true;
@@ -641,27 +658,45 @@ void adapt_preset_for_family(PresetConfig& preset, ModelFamily family, int visib
     } else if (nm == "multiagent") {
         if (family == ModelFamily::kNemoChonk) {
             if (!preset.pp_size && !preset.tp_size) {
-                if (visible_dev_count >= 4) { preset.pp_size = 2; preset.tp_size = 2; }
-                else { preset.pp_size = 1; preset.tp_size = (visible_dev_count >= 2) ? 2 : 1; }
+                if (vram_gib >= 128ULL) {
+                    preset.pp_size = 1;
+                    preset.tp_size = floor_pow2_cap(avail, 2);
+                } else if (avail >= 4) {
+                    preset.pp_size = 2;
+                    preset.tp_size = 2;
+                } else {
+                    preset.pp_size = 1;
+                    preset.tp_size = floor_pow2_cap(avail, 2);
+                }
             }
             if (!preset.spec_k) preset.spec_k = 3;
         } else if (family == ModelFamily::kQwen4) {
             if (!preset.pp_size) preset.pp_size = 1;
-            if (!preset.tp_size) preset.tp_size = (visible_dev_count >= 2) ? 2 : 1;
+            if (!preset.tp_size) preset.tp_size = (vram_gib >= 96ULL) ? 1 : floor_pow2_cap(avail, 2);
             if (!preset.spec_k) preset.spec_k = 3;
-            if (!preset.ple_on_host) preset.ple_on_host = true;
+            if (!preset.ple_on_host) preset.ple_on_host = (vram_gib < 96ULL);
         } else if (family == ModelFamily::kDsv41) {
             if (!preset.pp_size && !preset.tp_size) {
-                if (visible_dev_count >= 8) { preset.pp_size = 4; preset.tp_size = 2; }
-                else if (visible_dev_count >= 4) { preset.pp_size = 2; preset.tp_size = 2; }
-                else { preset.pp_size = 1; preset.tp_size = (visible_dev_count >= 2) ? 2 : 1; }
+                if (vram_gib >= 160ULL) {
+                    preset.pp_size = 1;
+                    preset.tp_size = floor_pow2_cap(avail, 8);
+                } else if (avail >= 8) {
+                    preset.pp_size = 4;
+                    preset.tp_size = 2;
+                } else if (avail >= 4) {
+                    preset.pp_size = 2;
+                    preset.tp_size = 2;
+                } else {
+                    preset.pp_size = 1;
+                    preset.tp_size = floor_pow2_cap(avail, 2);
+                }
             }
             if (!preset.spec_k) preset.spec_k = 4;
             if (!preset.load_engram) preset.load_engram = true;
         }
     } else if (nm == "longctx") {
         if (family == ModelFamily::kQwen4) {
-            if (!preset.ple_on_host) preset.ple_on_host = true;
+            if (!preset.ple_on_host) preset.ple_on_host = (vram_gib < 96ULL);
             if (!preset.spec_k) preset.spec_k = 3;
         } else if (family == ModelFamily::kNemoChonk) {
             if (!preset.spec_k) preset.spec_k = 3;

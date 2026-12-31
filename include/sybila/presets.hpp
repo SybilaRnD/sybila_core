@@ -2,6 +2,7 @@
 
 #include "sybila/types.hpp"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -99,12 +100,13 @@ bool resolve_preset(
 // Merge `overlay` onto `base` (only fields set in `overlay` overwrite `base`).
 void merge_preset_overlay(PresetConfig& base, const PresetConfig& overlay);
 
-// Adapt generic mode presets (`speed`, `multiagent`, `longctx`, `debug`) to the auto-detected ModelFamily
-// and visible GPU count (only fills fields not already explicitly pinned in `preset`).
+// Adapt generic mode presets (`speed`, `multiagent`, `longctx`, `debug`) to the auto-detected ModelFamily,
+// visible GPU count, and per-GPU VRAM capacity (only fills fields not already explicitly pinned in `preset`).
 void adapt_preset_for_family(
     PresetConfig& preset,
     ModelFamily family,
-    int visible_dev_count = 8);
+    int visible_dev_count = 1,
+    size_t vram_bytes_per_gpu = 0);
 
 // Discover & return all available presets (built-ins merged with any `profiles/*.json` overrides/extras).
 std::vector<PresetConfig> list_all_presets(const std::vector<std::string>& search_dirs = {});
