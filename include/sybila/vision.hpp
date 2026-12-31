@@ -194,8 +194,9 @@ bool decode_image_data_uri(
     std::string* err = nullptr,
     bool allow_local_files = false);
 
-// Lock-free CPU stb_image decode with `stbi_info_from_memory` decompression-bomb guard
-// (raw <= 128 MiB, w,h <= 16384, w*h <= 64M pixels) + RGBA-over-white RGB compositing!
+// Lock-free CPU Google Wuffs v0.4 memory-safe decode (PNG, JPEG, GIF, BMP, WebP)
+// with pre-allocation decompression-bomb guard (raw <= 128 MiB, w,h <= 16384, w*h <= 64M pixels)
+// + RGBA-over-white RGB compositing!
 bool decode_raw_image_to_rgb(
     const std::vector<uint8_t>& raw_bytes,
     std::vector<uint8_t>& out_rgb,

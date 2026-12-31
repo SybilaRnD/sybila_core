@@ -679,6 +679,82 @@ int main() {
             CHECK(decode_image_data_uri(nc_dir + "/params.json", raw, &err, /*allow_local_files=*/true));
             CHECK(!raw.empty());
         }
+
+        // Google Wuffs v0.4 memory-safe image decoder tests (BMP, PNG+alpha, GIF, bomb & fuzz rejection!)
+        {
+            std::vector<uint8_t> rgb;
+            int iw = 0, ih = 0;
+
+            // 1) Valid 2x1 24-bit BMP: pixel0=(255,0,0) red, pixel1=(0,128,255) sky-blue
+            const std::vector<uint8_t> bmp_2x1 = {
+                'B','M', 62,0,0,0, 0,0,0,0, 54,0,0,0,
+                40,0,0,0, 2,0,0,0, 1,0,0,0, 1,0, 24,0,
+                0,0,0,0, 8,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+                0,0,255, 255,128,0, 0,0
+            };
+            CHECK(decode_raw_image_to_rgb(bmp_2x1, rgb, iw, ih, &err));
+            CHECK_EQ(iw, 2);
+            CHECK_EQ(ih, 1);
+            CHECK_EQ(rgb.size(), 6u);
+            CHECK_EQ(rgb[0], 255); CHECK_EQ(rgb[1], 0);   CHECK_EQ(rgb[2], 0);
+            CHECK_EQ(rgb[3], 0);   CHECK_EQ(rgb[4], 128); CHECK_EQ(rgb[5], 255);
+
+            // 2) Valid 1x1 RGBA PNG (200, 0, 0, 128) -> composites over white to (228, 127, 127)
+            // Uncompressed zlib stored block: filter=0, R=200, G=0, B=0, A=128
+            // Adler32 of {0x00, 0xC8, 0x00, 0x00, 0x80}: s1=1+200+128=329 (0x0149), s2=1+201+201+201+329=933? Let's compute:
+            //   b=0x00: s1=1,   s2=1
+            //   b=0xC8: s1=201, s2=202
+            //   b=0x00: s1=201, s2=403
+            //   b=0x00: s1=201, s2=604
+            //   b=0x80: s1=329, s2=933 (0x03A5) -> adler32 = 0x03A50149!
+            const std::vector<uint8_t> png_1x1_rgba = {
+                0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A,
+                0,0,0,13,'I','H','D','R', 0,0,0,1, 0,0,0,1, 8,6,0,0,0, 0x1F,0x15,0xC4,0x89,
+                0,0,0,16,'I','D','A','T',
+                0x78,0x01, 0x01,0x05,0x00,0xFA,0xFF, 0x00,0xC8,0x00,0x00,0x80, 0x03,0xA5,0x01,0x49,
+                0,0,0,0, // CRC ignored by Wuffs default quirk
+                0,0,0,0,'I','E','N','D', 0xAE,0x42,0x60,0x82
+            };
+            CHECK(decode_raw_image_to_rgb(png_1x1_rgba, rgb, iw, ih, &err));
+            CHECK_EQ(iw, 1);
+            CHECK_EQ(ih, 1);
+            CHECK_EQ(rgb.size(), 3u);
+            CHECK_EQ(rgb[0], 227); // (200*128 + 255*127 + 127)/255 = (25600 + 32385 + 127)/255 = 58112/255 = 227
+            CHECK_EQ(rgb[1], 127);
+            CHECK_EQ(rgb[2], 127);
+
+            // 3) Valid 1x1 GIF89a opaque green (0, 255, 0)
+            const std::vector<uint8_t> gif_1x1 = {
+                'G','I','F','8','9','a', 1,0, 1,0, 0x80,0,0,
+                0,255,0, 0,0,0,
+                ',', 0,0, 0,0, 1,0, 1,0, 0,
+                2, 2, 0x44, 0x01, 0, ';'
+            };
+            CHECK(decode_raw_image_to_rgb(gif_1x1, rgb, iw, ih, &err));
+            CHECK_EQ(iw, 1);
+            CHECK_EQ(ih, 1);
+            CHECK_EQ(rgb.size(), 3u);
+            CHECK_EQ(rgb[0], 0); CHECK_EQ(rgb[1], 255); CHECK_EQ(rgb[2], 0);
+
+            // 4) Decompression bomb #1: PNG claiming 32768x32768 (> kVisionMaxImageDim=16384)
+            std::vector<uint8_t> png_dim_bomb = png_1x1_rgba;
+            png_dim_bomb[18] = 0x80; png_dim_bomb[19] = 0x00; // w = 32768
+            png_dim_bomb[22] = 0x80; png_dim_bomb[23] = 0x00; // h = 32768
+            CHECK(!decode_raw_image_to_rgb(png_dim_bomb, rgb, iw, ih, &err));
+
+            // 5) Decompression bomb #2: BMP claiming 16000x16000 (each <= 16384, but 256M > 64M cap!)
+            std::vector<uint8_t> bmp_pix_bomb = bmp_2x1;
+            bmp_pix_bomb[18] = 0x80; bmp_pix_bomb[19] = 0x3E; // w = 16000
+            bmp_pix_bomb[22] = 0x80; bmp_pix_bomb[23] = 0x3E; // h = 16000
+            CHECK(!decode_raw_image_to_rgb(bmp_pix_bomb, rgb, iw, ih, &err));
+
+            // 6) Truncated / garbage / empty inputs cleanly rejected
+            CHECK(!decode_raw_image_to_rgb({}, rgb, iw, ih, &err));
+            CHECK(!decode_raw_image_to_rgb({0x01, 0x02, 0x03, 0x04}, rgb, iw, ih, &err));
+            CHECK(!decode_raw_image_to_rgb({0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10}, rgb, iw, ih, &err));
+            std::vector<uint8_t> png_trunc(png_1x1_rgba.begin(), png_1x1_rgba.begin() + 42);
+            CHECK(!decode_raw_image_to_rgb(png_trunc, rgb, iw, ih, &err));
+        }
     }
 
     // ========================================================================

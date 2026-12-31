@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <utility>
@@ -16,23 +17,36 @@
 #include <sys/stat.h>
 #endif
 
-// Embed stb_image ONCE in vision_cache.cpp (decode from memory only — zero external image libs!)
+// Embed Google Wuffs v0.4 ONCE in vision_cache.cpp (compile-time memory-safe, zero-UB
+// image decoding for PNG, JPEG, GIF, BMP & WebP — zero external image libraries!).
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wall"
 #pragma GCC diagnostic ignored "-Wextra"
 #pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
 #endif
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_STDIO
-#define STBI_MAX_DIMENSIONS 16384
-#define STBI_ONLY_PNG
-#define STBI_ONLY_JPEG
-#define STBI_ONLY_GIF
-#define STBI_ONLY_BMP
-#include "stb_image.h"
+#define WUFFS_IMPLEMENTATION
+#define WUFFS_CONFIG__STATIC_FUNCTIONS
+#define WUFFS_CONFIG__MODULES
+#define WUFFS_CONFIG__MODULE__BASE
+#define WUFFS_CONFIG__MODULE__AUX__BASE
+#define WUFFS_CONFIG__MODULE__AUX__IMAGE
+#define WUFFS_CONFIG__MODULE__ADLER32
+#define WUFFS_CONFIG__MODULE__CRC32
+#define WUFFS_CONFIG__MODULE__DEFLATE
+#define WUFFS_CONFIG__MODULE__ZLIB
+#define WUFFS_CONFIG__MODULE__LZW
+#define WUFFS_CONFIG__MODULE__VP8
+#define WUFFS_CONFIG__MODULE__PNG
+#define WUFFS_CONFIG__MODULE__JPEG
+#define WUFFS_CONFIG__MODULE__GIF
+#define WUFFS_CONFIG__MODULE__BMP
+#define WUFFS_CONFIG__MODULE__WEBP
+#include "wuffs-v0.4.c"
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -134,9 +148,48 @@ inline double cubic_keys_m05(double x) {
     return 0.0;
 }
 
-struct StbiFreeGuard {
-    unsigned char* ptr = nullptr;
-    ~StbiFreeGuard() { if (ptr) stbi_image_free(ptr); }
+class SybilaWuffsImageCallbacks final : public wuffs_aux::DecodeImageCallbacks {
+public:
+    wuffs_base__pixel_format SelectPixfmt(const wuffs_base__image_config&) override {
+        return wuffs_base__make_pixel_format(WUFFS_BASE__PIXEL_FORMAT__RGBA_NONPREMUL);
+    }
+
+    AllocPixbufResult AllocPixbuf(const wuffs_base__image_config& image_config,
+                                  bool allow_uninitialized_memory) override {
+        const uint32_t w = image_config.pixcfg.width();
+        const uint32_t h = image_config.pixcfg.height();
+        if (w == 0 || h == 0 ||
+            w > static_cast<uint32_t>(kVisionMaxImageDim) ||
+            h > static_cast<uint32_t>(kVisionMaxImageDim) ||
+            static_cast<uint64_t>(w) * static_cast<uint64_t>(h) >
+                static_cast<uint64_t>(kVisionMaxImagePixelsCap)) {
+            return AllocPixbufResult("Image dimensions exceed 16384 / 64M pixel safety limit");
+        }
+        return wuffs_aux::DecodeImageCallbacks::AllocPixbuf(image_config, allow_uninitialized_memory);
+    }
+
+    AllocWorkbufResult AllocWorkbuf(wuffs_base__range_ii_u64 len_range,
+                                    bool allow_uninitialized_memory) override {
+        if (len_range.min_incl > static_cast<uint64_t>(kVisionMaxRawImageBytes)) {
+            return AllocWorkbufResult("Image decoder workbuf exceeds 128 MiB safety limit");
+        }
+        constexpr uint64_t kPreferredWorkbufCap = 16ULL * 1024ULL * 1024ULL;
+        const uint64_t alloc_len = std::min<uint64_t>(
+            len_range.max_incl, std::max<uint64_t>(len_range.min_incl, kPreferredWorkbufCap));
+        if (alloc_len == 0) {
+            return AllocWorkbufResult(wuffs_aux::MemOwner(nullptr, &std::free),
+                                      wuffs_base__empty_slice_u8());
+        }
+        void* ptr = allow_uninitialized_memory
+            ? std::malloc(static_cast<size_t>(alloc_len))
+            : std::calloc(1, static_cast<size_t>(alloc_len));
+        if (!ptr) {
+            return AllocWorkbufResult(wuffs_aux::DecodeImage_OutOfMemory);
+        }
+        return AllocWorkbufResult(
+            wuffs_aux::MemOwner(ptr, &std::free),
+            wuffs_base__make_slice_u8(static_cast<uint8_t*>(ptr), static_cast<size_t>(alloc_len)));
+    }
 };
 
 struct Resample1DPlan {
@@ -258,7 +311,7 @@ uint64_t VisionEmbeddingCache::misses() const {
 }
 
 // ============================================================================
-// Security-Hardened URI Decode + Decompression-Bomb-Safe stb_image Decode
+// Security-Hardened URI Decode + Memory-Safe Google Wuffs v0.4 Image Decode
 // ============================================================================
 
 bool decode_image_data_uri(
@@ -365,44 +418,69 @@ bool decode_raw_image_to_rgb(
         return false;
     }
 
-    // Decompression-bomb guard BEFORE allocating full RGBA buffer (Audit Fix Q3!)
-    int info_w = 0, info_h = 0, info_ch = 0;
-    if (!stbi_info_from_memory(raw_bytes.data(), static_cast<int>(raw_bytes.size()),
-                               &info_w, &info_h, &info_ch) ||
-        info_w <= 0 || info_h <= 0 ||
-        info_w > kVisionMaxImageDim || info_h > kVisionMaxImageDim ||
-        static_cast<int64_t>(info_w) * static_cast<int64_t>(info_h) > kVisionMaxImagePixelsCap) {
-        if (err) *err = "Unsupported image format or dimensions exceed 16384 / 64M pixel safety limit";
+    // Memory-safe Google Wuffs v0.4 decode (PNG, JPEG, GIF, BMP, WebP):
+    //   - Compile-time bounds-verified decoder (zero OOB/UB!)
+    //   - Enforces max_incl_dimension <= 16384, pixels <= 64M, workbuf <= 128 MiB BEFORE alloc!
+    wuffs_aux::sync_io::MemoryInput input(raw_bytes.data(), raw_bytes.size());
+    SybilaWuffsImageCallbacks callbacks;
+    wuffs_aux::DecodeImageResult res = wuffs_aux::DecodeImage(
+        callbacks,
+        input,
+        wuffs_aux::DecodeImageArgQuirks::DefaultValue(),
+        wuffs_aux::DecodeImageArgFlags::DefaultValue(),
+        wuffs_aux::DecodeImageArgPixelBlend(WUFFS_BASE__PIXEL_BLEND__SRC),
+        wuffs_aux::DecodeImageArgBackgroundColor(0x00000000u),
+        wuffs_aux::DecodeImageArgMaxInclDimension(static_cast<uint32_t>(kVisionMaxImageDim)));
+
+    if (!res.error_message.empty() || !res.pixbuf.pixcfg.is_valid()) {
+        if (err) {
+            *err = "Wuffs image decode failed: " +
+                   (res.error_message.empty() ? std::string("invalid pixel buffer") : res.error_message);
+        }
         return false;
     }
 
-    int w = 0, h = 0, ch = 0;
-    StbiFreeGuard rgba;
-    rgba.ptr = stbi_load_from_memory(
-        raw_bytes.data(), static_cast<int>(raw_bytes.size()), &w, &h, &ch, 4);
-    if (!rgba.ptr || w <= 0 || h <= 0 ||
-        w > kVisionMaxImageDim || h > kVisionMaxImageDim ||
-        static_cast<int64_t>(w) * static_cast<int64_t>(h) > kVisionMaxImagePixelsCap) {
-        if (err) *err = std::string("stb_image decode failed: ") + (stbi_failure_reason() ? stbi_failure_reason() : "dimensions out of bounds");
+    const uint32_t w_u32 = res.pixbuf.pixcfg.width();
+    const uint32_t h_u32 = res.pixbuf.pixcfg.height();
+    if (w_u32 == 0 || h_u32 == 0 ||
+        w_u32 > static_cast<uint32_t>(kVisionMaxImageDim) ||
+        h_u32 > static_cast<uint32_t>(kVisionMaxImageDim) ||
+        static_cast<uint64_t>(w_u32) * static_cast<uint64_t>(h_u32) >
+            static_cast<uint64_t>(kVisionMaxImagePixelsCap)) {
+        if (err) *err = "Wuffs decoded dimensions exceed 16384 / 64M pixel safety limit";
         return false;
     }
 
-    // Composite RGBA over white background (exact PIL/mistral_common/HF behavior!)
-    const size_t npix = static_cast<size_t>(w) * static_cast<size_t>(h);
-    out_rgb.resize(npix * 3);
-    const uint8_t* src = rgba.ptr;
+    const wuffs_base__table_u8 tab = res.pixbuf.plane(0);
+    if (!tab.ptr || tab.width < static_cast<size_t>(w_u32) * 4u || tab.height < static_cast<size_t>(h_u32)) {
+        if (err) *err = "Wuffs decoded plane layout invalid";
+        return false;
+    }
+
+    const int w = static_cast<int>(w_u32);
+    const int h = static_cast<int>(h_u32);
+
+    // Composite RGBA_NONPREMUL over white background (exact PIL/mistral_common/HF behavior!)
+    out_rgb.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
     uint8_t* dst = out_rgb.data();
-    for (size_t p = 0; p < npix; ++p) {
-        const uint32_t a = src[p * 4 + 3];
-        if (a == 255u) {
-            dst[p * 3 + 0] = src[p * 4 + 0];
-            dst[p * 3 + 1] = src[p * 4 + 1];
-            dst[p * 3 + 2] = src[p * 4 + 2];
-        } else {
-            const uint32_t inv_a = 255u - a;
-            dst[p * 3 + 0] = static_cast<uint8_t>((src[p * 4 + 0] * a + 255u * inv_a + 127u) / 255u);
-            dst[p * 3 + 1] = static_cast<uint8_t>((src[p * 4 + 1] * a + 255u * inv_a + 127u) / 255u);
-            dst[p * 3 + 2] = static_cast<uint8_t>((src[p * 4 + 2] * a + 255u * inv_a + 127u) / 255u);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* src = tab.ptr + static_cast<size_t>(y) * tab.stride;
+        for (int x = 0; x < w; ++x) {
+            const uint32_t r = src[static_cast<size_t>(x) * 4u + 0u];
+            const uint32_t g = src[static_cast<size_t>(x) * 4u + 1u];
+            const uint32_t b = src[static_cast<size_t>(x) * 4u + 2u];
+            const uint32_t a = src[static_cast<size_t>(x) * 4u + 3u];
+            if (a == 255u) {
+                dst[0] = static_cast<uint8_t>(r);
+                dst[1] = static_cast<uint8_t>(g);
+                dst[2] = static_cast<uint8_t>(b);
+            } else {
+                const uint32_t inv_a = 255u - a;
+                dst[0] = static_cast<uint8_t>((r * a + 255u * inv_a + 127u) / 255u);
+                dst[1] = static_cast<uint8_t>((g * a + 255u * inv_a + 127u) / 255u);
+                dst[2] = static_cast<uint8_t>((b * a + 255u * inv_a + 127u) / 255u);
+            }
+            dst += 3;
         }
     }
     out_w = w;
