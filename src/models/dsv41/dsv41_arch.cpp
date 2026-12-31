@@ -2591,7 +2591,7 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
             sc.moe_exp_counts, sc.moe_exp_offs,
             T, E, topk, r_splits, /*tile_m=*/8, max_g, kRoutedScale, stream);
 
-        const bool use_v22 = (T == 1 || T >= 48);
+        const bool use_v22 = (T >= 48);
         const char* g1_stem = use_v22
             ? ((topk == 6) ? "dec_g1_x9_w8_lut_v22_k6_kp"      : "dec_g1_x9_w8_lut_v22_k3_kp")
             : ((topk == 6) ? "dec_g1_x9_w8_lut_s1_p2_k6_v21_kp" : "dec_g1_x9_w8_lut_s1_p2_k3_v21_kp");
