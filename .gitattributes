@@ -1,0 +1,3 @@
+# Exclude offline ISA generators and vendored third-party libraries from GitHub language stats
+src/kernels/arch/*/asm_gen/** linguist-vendored
+third_party/** linguist-vendored
