@@ -430,6 +430,8 @@ bool mmap_tensor_slice(const SafetensorsIndex& ckpt,
         ::close(fd);
         return false;
     }
+    // Disable Linux 128 KB sequential readahead on random 256-byte Engram hash lookups (32x less NVMe I/O!)
+    (void)::madvise(p, static_cast<size_t>(map_len), MADV_RANDOM);
     out.fd        = fd;
     out.map_base  = p;
     out.map_bytes = static_cast<size_t>(map_len);
@@ -707,10 +709,10 @@ void Dsv41Arch::EngramHost::gather_layer_host(
         }
     };
 
-    if (num_tokens < 32) {
+    if (num_tokens < 2) {
         process_range(0, num_tokens);
     } else {
-        const int nthreads = std::min(16, (num_tokens + 15) / 16);
+        const int nthreads = std::min(16, num_tokens);
         std::vector<std::thread> workers;
         workers.reserve(static_cast<size_t>(nthreads - 1));
         const int chunk = (num_tokens + nthreads - 1) / nthreads;
@@ -1991,10 +1993,15 @@ void Dsv41Arch::prepare_host_step(GpuContext& ctx,
         }
     }
 
-    if (need_l1) {
+    if (need_l1 && need_l14) {
+        std::thread t14([&]() {
+            engram_host_.gather_layer_host(1, input_ids, positions, tok_req_slots, num_tokens, buf_l14, msk_l14);
+        });
         engram_host_.gather_layer_host(0, input_ids, positions, tok_req_slots, num_tokens, buf_l1, msk_l1);
-    }
-    if (need_l14) {
+        t14.join();
+    } else if (need_l1) {
+        engram_host_.gather_layer_host(0, input_ids, positions, tok_req_slots, num_tokens, buf_l1, msk_l1);
+    } else if (need_l14) {
         engram_host_.gather_layer_host(1, input_ids, positions, tok_req_slots, num_tokens, buf_l14, msk_l14);
     }
 

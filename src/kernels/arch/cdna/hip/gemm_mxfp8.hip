@@ -121,6 +121,12 @@ __device__ __forceinline__ uint2 load_u2_opt(const uint2* ptr) {
 }
 
 template <int NT_LOAD>
+__device__ __forceinline__ uint32_t load_u32_opt(const uint32_t* ptr) {
+    if constexpr (NT_LOAD) return __builtin_nontemporal_load(ptr);
+    return *ptr;
+}
+
+template <int NT_LOAD>
 __device__ __forceinline__ uint8_t load_u8_opt(const uint8_t* ptr) {
     if constexpr (NT_LOAD) return __builtin_nontemporal_load(ptr);
     return *ptr;
@@ -1147,6 +1153,77 @@ void lm_head_mxfp8_argmax_generic_kernel(
     }
 }
 
+__device__ __forceinline__ float group8_sum_dpp(float v) {
+    int i0 = __builtin_bit_cast(int, v);
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(i0, 0x0B1, 0xF, 0xF, true));
+    int i1 = __builtin_bit_cast(int, v);
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(i1, 0x04E, 0xF, 0xF, true));
+    int i2 = __builtin_bit_cast(int, v);
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(i2, 0x141, 0xF, 0xF, true));
+    return v;
+}
+
+// Path M2b (K % 32 == 0, M <= 4, e.g. DSV4.1 shared_w2 [5120, 288]): 4 waves/CTA, 8 lanes/row, 0 LDS!
+template <int M_FIXED, int OUT_F32, int FUSE_RELU2, int NT_LOAD>
+__global__ __launch_bounds__(256, 4)
+void mxfp8_gemv_k32_kernel(
+    const uint16_t* __restrict__ A_bf16,
+    const uint8_t*  __restrict__ W_fp8,
+    const uint8_t*  __restrict__ W_scale,
+    void*           __restrict__ C_out,
+    int32_t N, int32_t K,
+    float clamp_scale, float inv_scale
+) {
+    const int tid   = int(threadIdx.x);
+    const int wave  = tid >> 6;
+    const int lane  = tid & 63;
+    const int rgrp  = lane >> 3; // 0..7 (8 rows/wave = 32 rows/CTA)
+    const int klane = lane & 7;  // 0..7 (each reads 4 FP8 = 32 elems/block!)
+    const int row   = int(blockIdx.x) * 32 + wave * 8 + rgrp;
+    if (row >= N) return;
+
+    const int n_blk = K >> 5;
+    const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(W_fp8 + int64_t(row) * K);
+    const uint8_t*  s_row = W_scale + int64_t(row) * n_blk;
+
+    float acc[M_FIXED];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
+
+    for (int b = 0; b < n_blk; ++b) {
+        const uint32_t wu = load_u32_opt<NT_LOAD>(w_u32 + b * 8 + klane);
+        const float    sc = ue8m0_to_f32_exact(load_u8_opt<NT_LOAD>(s_row + b));
+        Fp16x2 we0, wo0;
+        unpack4_fp8_exact_evenodd(wu, we0, wo0);
+
+        const int col0 = b * 32 + klane * 4;
+        #pragma unroll
+        for (int m = 0; m < M_FIXED; ++m) {
+            const uint2 x2 = *reinterpret_cast<const uint2*>(A_bf16 + int64_t(m) * K + col0);
+            Fp16x2 xe0 = {(_Float16)bf16_lo_f32(x2.x), (_Float16)bf16_lo_f32(x2.y)};
+            Fp16x2 xo0 = {(_Float16)bf16_hi_f32(x2.x), (_Float16)bf16_hi_f32(x2.y)};
+            float d = __builtin_amdgcn_fdot2(xe0, we0, 0.0f, false);
+            d = __builtin_amdgcn_fdot2(xo0, wo0, d, false);
+            acc[m] = fmaf(d, sc, acc[m]);
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) {
+        const float sum = group8_sum_dpp(acc[m]);
+        if (klane == 0) {
+            if constexpr (OUT_F32) {
+                reinterpret_cast<float*>(C_out)[int64_t(m) * N + row] =
+                    FUSE_RELU2 ? clamped_relu2_dense_f32(sum, clamp_scale, inv_scale) : sum;
+            } else {
+                reinterpret_cast<uint16_t*>(C_out)[int64_t(m) * N + row] =
+                    FUSE_RELU2 ? clamped_relu2_dense_f32_to_bf16(sum, clamp_scale, inv_scale)
+                               : f32_to_bf16_rne(sum);
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 5. Host Dispatch Helpers
 // ============================================================================
@@ -1175,6 +1252,16 @@ static void dispatch_mxfp8_small_m_impl(
             case 2: mxfp8_gemv_k128_kernel<2, OUT_F32, FUSE_RELU2, NT_LOAD><<<grid, 256, 0, stream>>>(A, W, S, C, N, K, clamp_scale, inv_scale); return;
             case 3: mxfp8_gemv_k128_kernel<3, OUT_F32, FUSE_RELU2, NT_LOAD><<<grid, 256, 0, stream>>>(A, W, S, C, N, K, clamp_scale, inv_scale); return;
             case 4: mxfp8_gemv_k128_kernel<4, OUT_F32, FUSE_RELU2, NT_LOAD><<<grid, 256, 0, stream>>>(A, W, S, C, N, K, clamp_scale, inv_scale); return;
+            default: break;
+        }
+    }
+    if (aligned16 && M <= 4 && (K & 31) == 0) {
+        dim3 grid((N + 31) / 32);
+        switch (M) {
+            case 1: mxfp8_gemv_k32_kernel<1, OUT_F32, FUSE_RELU2, NT_LOAD><<<grid, 256, 0, stream>>>(A, W, S, C, N, K, clamp_scale, inv_scale); return;
+            case 2: mxfp8_gemv_k32_kernel<2, OUT_F32, FUSE_RELU2, NT_LOAD><<<grid, 256, 0, stream>>>(A, W, S, C, N, K, clamp_scale, inv_scale); return;
+            case 3: mxfp8_gemv_k32_kernel<3, OUT_F32, FUSE_RELU2, NT_LOAD><<<grid, 256, 0, stream>>>(A, W, S, C, N, K, clamp_scale, inv_scale); return;
+            case 4: mxfp8_gemv_k32_kernel<4, OUT_F32, FUSE_RELU2, NT_LOAD><<<grid, 256, 0, stream>>>(A, W, S, C, N, K, clamp_scale, inv_scale); return;
             default: break;
         }
     }

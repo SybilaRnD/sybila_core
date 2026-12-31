@@ -310,6 +310,8 @@ __device__ uint32_t g_syb_router_done_nc[32];
 __device__ float    g_syb_router_logits_q4[32][256];
 __device__ uint32_t g_syb_router_done_q4[32];
 
+__device__ float    g_syb_router_logits_dsv[64][384];
+
 // 1A. NemoChonk Fast Path (H=3072, E=512, K=10, NORM_SIGMOID_BIAS, T<=32)
 template <int NCTA>
 __global__ __launch_bounds__(256, 4)
@@ -661,6 +663,249 @@ void moe_router_q4_small_t_kernel(
                     owt[k] = bf16_to_f32(f32_to_bf16_rne(win_val[k] * scale));
                 }
                 __hip_atomic_store(&g_syb_router_done_q4[tok], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+    }
+}
+
+// 1C-DSV. DeepSeek-V4.1 High-Occupancy Router (H=5120, E=384/128, SQRTSOFTPLUS_BIAS, 0 spills!)
+template <int NT_LOAD>
+__global__ __launch_bounds__(256, 4)
+void moe_router_dsv41_gemv_kernel(
+    const uint4* __restrict__ x_bf16,
+    const uint4* __restrict__ gate_w_bf16,
+    int32_t E
+) {
+    constexpr int K8 = 640; // 5120 / 8
+    const int tok  = int(blockIdx.x);
+    const int e    = int(blockIdx.y) * 4 + (int(threadIdx.x) >> 6);
+    const int tid  = int(threadIdx.x);
+    const int lane = tid & 63;
+
+    __shared__ uint4 s_x[K8];
+    const uint4* x_row = x_bf16 + int64_t(tok) * K8;
+    for (int i = tid; i < K8; i += 256) s_x[i] = x_row[i];
+    __syncthreads();
+
+    if (e >= E) return;
+    const uint4* w_row = gate_w_bf16 + int64_t(e) * K8;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        const int idx = k * 64 + lane;
+        const uint4 wv = NT_LOAD ? nt_load_u4(w_row + idx) : w_row[idx];
+        acc = dot8_bf16_u4(s_x[idx], wv, acc);
+    }
+    acc = wave64_sum_dpp(acc);
+    if (lane == 0) g_syb_router_logits_dsv[tok][e] = acc;
+}
+
+__global__ __launch_bounds__(64, 8)
+void moe_router_dsv41_topk_kernel(
+    const float* __restrict__ router_biases_f32,
+    int32_t*     __restrict__ topk_ids,
+    float*       __restrict__ topk_weights,
+    int32_t E,
+    int32_t topk,
+    int32_t norm_topk_prob,
+    float   routed_scale
+) {
+    const int tok  = int(blockIdx.x);
+    const int lane = int(threadIdx.x);
+    const int n_chunks = E >> 6; // 6 for E=384, 2 for E=128
+
+    float    wt_r[6];
+    uint64_t pk_r[6];
+    #pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        if (j < n_chunks) {
+            const int e = lane + j * 64;
+            const float bv = (router_biases_f32 != nullptr) ? router_biases_f32[e] : 0.0f;
+            float wt, sc;
+            eval_dsv41_sqrtsoftplus_bias(g_syb_router_logits_dsv[tok][e], bv, wt, sc);
+            wt_r[j] = wt;
+            pk_r[j] = pack_router_key_exp(sc, e, false);
+        } else {
+            wt_r[j] = 0.0f;
+            pk_r[j] = 0ull;
+        }
+    }
+
+    int32_t sel_e[8];
+    float   sel_w[8];
+    const int K_eff = (topk <= 8) ? topk : 8;
+    for (int k = 0; k < K_eff; ++k) {
+        uint64_t m = pk_r[0];
+        #pragma unroll
+        for (int j = 1; j < 6; ++j) {
+            if (pk_r[j] > m) m = pk_r[j];
+        }
+        const uint64_t g = wave64_max_u64_dpp(m);
+        const int32_t be = (g != 0ull) ? unpack_router_exp(g) : 0;
+        sel_e[k] = be;
+        float picked_w = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 6; ++j) {
+            if (pk_r[j] == g && g != 0ull) {
+                picked_w = wt_r[j];
+                pk_r[j]  = 0ull;
+            }
+        }
+        sel_w[k] = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, picked_w), be & 63));
+    }
+
+    if (lane == 0) {
+        float wsum = 0.0f;
+        for (int k = 0; k < K_eff; ++k) wsum += sel_w[k];
+        float scale = routed_scale;
+        if (norm_topk_prob) {
+            const float denom = (wsum > 0.0f) ? wsum : 1.0f;
+            scale = routed_scale / denom;
+        }
+        int32_t* oid = topk_ids + int64_t(tok) * topk;
+        float*   owt = topk_weights + int64_t(tok) * topk;
+        for (int k = 0; k < K_eff; ++k) {
+            oid[k] = sel_e[k];
+            owt[k] = sel_w[k] * scale;
+        }
+    }
+}
+
+template <int E_FIXED>
+__global__ __launch_bounds__(256, 1)
+void moe_router_dsv41_mfma_large_t_kernel(
+    const uint4* __restrict__ x_bf16,
+    const uint4* __restrict__ gate_w_bf16,
+    const float* __restrict__ router_biases_f32,
+    int32_t*     __restrict__ topk_ids,
+    float*       __restrict__ topk_weights,
+    int32_t T,
+    int32_t topk,
+    int32_t norm_topk_prob,
+    float   routed_scale
+) {
+    constexpr int K8      = 640; // 5120 / 8
+    constexpr int BK8     = 16;
+    constexpr int STR     = 132;
+    constexpr int NTILES  = E_FIXED / 64; // 6 for 384, 2 for 128
+    constexpr int NCHUNKS = E_FIXED / 64;
+    const int tid    = int(threadIdx.x);
+    const int wave   = tid >> 6;
+    const int lane   = tid & 63;
+    const int r4     = lane >> 4;
+    const int k16    = lane & 15;
+    const int lcol   = lane & 15;
+    const int lgrp   = lane >> 4;
+    const int m_base = int(blockIdx.x) * 16;
+
+    __shared__ union {
+        struct {
+            uint16_t x[16][STR];
+            uint16_t w[4][16][STR];
+        } gemm;
+        float logits[16][E_FIXED];
+    } smem;
+
+    Float4 acc[NTILES];
+    #pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) acc[nt] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int kb = 0; kb < K8; kb += BK8) {
+        const int xr = tid >> 4;
+        const int xk = tid & 15;
+        const int mr = m_base + xr;
+        const uint4 xv = (mr < T) ? x_bf16[int64_t(mr) * K8 + kb + xk] : make_uint4(0u, 0u, 0u, 0u);
+        lds_store_u4_as_u2(&smem.gemm.x[xr][xk * 8], xv);
+        __syncthreads();
+
+        Bf16x4 a_reg[8];
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            uint2 au = *reinterpret_cast<const uint2*>(&smem.gemm.x[lcol][ks * 16 + lgrp * 4]);
+            a_reg[ks] = __builtin_bit_cast(Bf16x4, au);
+        }
+
+        #pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int e_base = wave * (NTILES * 16) + nt * 16;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int wr = s * 4 + r4;
+                const uint4 wv = gate_w_bf16[int64_t(e_base + wr) * K8 + kb + k16];
+                lds_store_u4_as_u2(&smem.gemm.w[wave][wr][k16 * 8], wv);
+            }
+            __builtin_amdgcn_wave_barrier();
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                uint2 bu = *reinterpret_cast<const uint2*>(&smem.gemm.w[wave][lcol][ks * 16 + lgrp * 4]);
+                acc[nt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(
+                    a_reg[ks], __builtin_bit_cast(Bf16x4, bu), acc[nt], 0, 0, 0);
+            }
+            __builtin_amdgcn_wave_barrier();
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        const int col = wave * (NTILES * 16) + nt * 16 + lcol;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) smem.logits[lgrp * 4 + i][col] = acc[nt][i];
+    }
+    __syncthreads();
+
+    const int K_eff = (topk <= 8) ? topk : 8;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int tl  = wave * 4 + i;
+        const int tok = m_base + tl;
+        if (tok < T) {
+            float    wt_r[NCHUNKS];
+            uint64_t pk_r[NCHUNKS];
+            #pragma unroll
+            for (int j = 0; j < NCHUNKS; ++j) {
+                const int e = lane + j * 64;
+                const float bv = (router_biases_f32 != nullptr) ? router_biases_f32[e] : 0.0f;
+                float wt, sc;
+                eval_dsv41_sqrtsoftplus_bias(smem.logits[tl][e], bv, wt, sc);
+                wt_r[j] = wt;
+                pk_r[j] = pack_router_key_exp(sc, e, false);
+            }
+            int32_t sel_e[8];
+            float   sel_w[8];
+            for (int k = 0; k < K_eff; ++k) {
+                uint64_t m = pk_r[0];
+                #pragma unroll
+                for (int j = 1; j < NCHUNKS; ++j) {
+                    if (pk_r[j] > m) m = pk_r[j];
+                }
+                const uint64_t g = wave64_max_u64_dpp(m);
+                const int32_t be = (g != 0ull) ? unpack_router_exp(g) : 0;
+                sel_e[k] = be;
+                float picked_w = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < NCHUNKS; ++j) {
+                    if (pk_r[j] == g && g != 0ull) {
+                        picked_w = wt_r[j];
+                        pk_r[j]  = 0ull;
+                    }
+                }
+                sel_w[k] = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, picked_w), be & 63));
+            }
+            if (lane == 0) {
+                float wsum = 0.0f;
+                for (int k = 0; k < K_eff; ++k) wsum += sel_w[k];
+                float scale = routed_scale;
+                if (norm_topk_prob) {
+                    const float denom = (wsum > 0.0f) ? wsum : 1.0f;
+                    scale = routed_scale / denom;
+                }
+                int32_t* oid = topk_ids + int64_t(tok) * topk;
+                float*   owt = topk_weights + int64_t(tok) * topk;
+                for (int k = 0; k < K_eff; ++k) {
+                    oid[k] = sel_e[k];
+                    owt[k] = sel_w[k] * scale;
+                }
             }
         }
     }
@@ -2451,6 +2696,35 @@ void sybila_moe_router_topk(
             reinterpret_cast<const uint4*>(x_bf16),
             reinterpret_cast<const uint4*>(gate_w_bf16),
             topk_ids, topk_weights, norm_topk_prob, routed_scale);
+        return;
+    }
+
+    // Fastpath 3: DeepSeek-V4.1 (H=5120, E=384 target / E=128 DSpark, K<=8, SQRTSOFTPLUS_BIAS!)
+    if (hidden_size == 5120 && (num_experts == 384 || num_experts == 128) &&
+        topk <= 8 && score_mode == SYBILA_ROUTER_SQRTSOFTPLUS_BIAS &&
+        ((reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(gate_w_bf16) & 15u) == 0u)) {
+        const uint4* xu = reinterpret_cast<const uint4*>(x_bf16);
+        const uint4* wu = reinterpret_cast<const uint4*>(gate_w_bf16);
+        if (num_tokens <= 64) {
+            const dim3 g_gemv(static_cast<unsigned>(num_tokens), static_cast<unsigned>(num_experts / 4));
+            if (num_tokens <= 8) {
+                sybila_moe_mxfp4::moe_router_dsv41_gemv_kernel<1><<<g_gemv, 256, 0, stream>>>(xu, wu, num_experts);
+            } else {
+                sybila_moe_mxfp4::moe_router_dsv41_gemv_kernel<0><<<g_gemv, 256, 0, stream>>>(xu, wu, num_experts);
+            }
+            sybila_moe_mxfp4::moe_router_dsv41_topk_kernel<<<dim3(static_cast<unsigned>(num_tokens)), 64, 0, stream>>>(
+                router_biases_f32, topk_ids, topk_weights, num_experts, topk, norm_topk_prob, routed_scale);
+            return;
+        }
+        const dim3 g_mfma(static_cast<unsigned>((num_tokens + 15) / 16));
+        if (num_experts == 384) {
+            sybila_moe_mxfp4::moe_router_dsv41_mfma_large_t_kernel<384><<<g_mfma, 256, 0, stream>>>(
+                xu, wu, router_biases_f32, topk_ids, topk_weights, num_tokens, topk, norm_topk_prob, routed_scale);
+        } else {
+            sybila_moe_mxfp4::moe_router_dsv41_mfma_large_t_kernel<128><<<g_mfma, 256, 0, stream>>>(
+                xu, wu, router_biases_f32, topk_ids, topk_weights, num_tokens, topk, norm_topk_prob, routed_scale);
+        }
         return;
     }
 

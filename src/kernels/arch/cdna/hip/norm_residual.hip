@@ -2267,6 +2267,96 @@ void mhc_prenorm_sinkhorn_zlds_kernel(
 }
 
 // Generic per-token fallback for T > 16 or K % 4 != 0 (0 scratch needed!)
+// Batched Prefill mHC Prenorm+Sinkhorn (8 tokens/CTA, float4 fn_w reuse = 8x less HBM traffic, 0 spills!)
+__global__ __launch_bounds__(384, 2)
+void mhc_prenorm_sinkhorn_batched8_kernel(
+    const uint2*  __restrict__ x_4h_u2,
+    const float4* __restrict__ fn_w_f4,
+    const float*  __restrict__ hc_scale,
+    const float*  __restrict__ hc_base,
+    float*        __restrict__ pre_out,
+    float*        __restrict__ post_out,
+    float*        __restrict__ comb_out,
+    int32_t T, int32_t K,
+    float inv_rms_numel, float rms_eps,
+    float hc_pre_eps, float hc_sinkhorn_eps, float hc_post_mult, int32_t sinkhorn_repeat
+) {
+    const int t0   = int(blockIdx.x) * 8;
+    const int n_t  = (T - t0 < 8) ? (T - t0) : 8;
+    if (n_t <= 0) return;
+
+    const int tid  = int(threadIdx.x);
+    const int w    = tid >> 6; // 0..5 (each handles 4 of the 24 fn_w rows)
+    const int lane = tid & 63;
+    const int k4   = K >> 2;
+
+    const float4* fn0 = fn_w_f4 + int64_t(4 * w + 0) * k4;
+    const float4* fn1 = fn_w_f4 + int64_t(4 * w + 1) * k4;
+    const float4* fn2 = fn_w_f4 + int64_t(4 * w + 2) * k4;
+    const float4* fn3 = fn_w_f4 + int64_t(4 * w + 3) * k4;
+
+    float a0[8], a1[8], a2[8], a3[8], sq[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        a0[i] = 0.0f; a1[i] = 0.0f; a2[i] = 0.0f; a3[i] = 0.0f; sq[i] = 0.0f;
+    }
+
+    for (int c = lane; c < k4; c += 64) {
+        const float4 w0 = fn0[c];
+        const float4 w1 = fn1[c];
+        const float4 w2 = fn2[c];
+        const float4 w3 = fn3[c];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (i < n_t) {
+                const uint2 xv = x_4h_u2[int64_t(t0 + i) * k4 + c];
+                const float x0 = bf16_to_f32(uint16_t(xv.x & 0xFFFFu));
+                const float x1 = bf16_to_f32(uint16_t(xv.x >> 16));
+                const float x2 = bf16_to_f32(uint16_t(xv.y & 0xFFFFu));
+                const float x3 = bf16_to_f32(uint16_t(xv.y >> 16));
+                a0[i] = fmaf(x0, w0.x, fmaf(x1, w0.y, fmaf(x2, w0.z, fmaf(x3, w0.w, a0[i]))));
+                a1[i] = fmaf(x0, w1.x, fmaf(x1, w1.y, fmaf(x2, w1.z, fmaf(x3, w1.w, a1[i]))));
+                a2[i] = fmaf(x0, w2.x, fmaf(x1, w2.y, fmaf(x2, w2.z, fmaf(x3, w2.w, a2[i]))));
+                a3[i] = fmaf(x0, w3.x, fmaf(x1, w3.y, fmaf(x2, w3.z, fmaf(x3, w3.w, a3[i]))));
+                if (w == 0) {
+                    sq[i] = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, fmaf(x3, x3, sq[i]))));
+                }
+            }
+        }
+    }
+
+    __shared__ float s_tot[8][25];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (i < n_t) {
+            const float s0 = warp_sum_f32(a0[i]);
+            const float s1 = warp_sum_f32(a1[i]);
+            const float s2 = warp_sum_f32(a2[i]);
+            const float s3 = warp_sum_f32(a3[i]);
+            if (lane == 0) {
+                s_tot[i][4 * w + 0] = s0;
+                s_tot[i][4 * w + 1] = s1;
+                s_tot[i][4 * w + 2] = s2;
+                s_tot[i][4 * w + 3] = s3;
+            }
+            if (w == 0) {
+                const float ss = warp_sum_f32(sq[i]);
+                if (lane == 0) s_tot[i][24] = ss;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int tok_i = tid >> 4;
+    const int sub16 = tid & 15;
+    if (tok_i < n_t) {
+        sinkhorn_token_16lane(
+            s_tot[tok_i], s_tot[tok_i][24], hc_scale, hc_base,
+            pre_out, post_out, comb_out, t0 + tok_i, sub16,
+            inv_rms_numel, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult, sinkhorn_repeat);
+    }
+}
+
 __global__ __launch_bounds__(384)
 void mhc_prenorm_sinkhorn_generic_kernel(
     const uint16_t* __restrict__ x_4h,
@@ -3008,6 +3098,18 @@ void sybila_mhc_prenorm_sinkhorn(
                 pre_out, post_out, comb_out, num_tokens, k_dim, sp,
                 inv_rms, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult, sr);
         }
+        return;
+    }
+
+    if (((k_dim & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(x_4h_bf16) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(fn_w_f32) & 15u) == 0u)) {
+        sybila_norm_res::mhc_prenorm_sinkhorn_batched8_kernel
+            <<<static_cast<unsigned int>((num_tokens + 7) / 8), 384, 0, stream>>>(
+                reinterpret_cast<const uint2*>(x_4h_bf16),
+                reinterpret_cast<const float4*>(fn_w_f32),
+                hc_scale_f32, hc_base_f32, pre_out, post_out, comb_out,
+                num_tokens, k_dim, inv_rms, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult, sr);
         return;
     }
 
