@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -935,8 +936,14 @@ size_t Dsv41Arch::estimate_non_kv_vram_bytes(const EngineConfig& cfg, const Mode
         ? (moe_per_layer_b + 3ULL * dense_per_layer_b + 256ULL * 1024ULL * 1024ULL)
         : 0ULL;
 
-    // Arena + SWA rings + xGMI + rocBLAS + HIP allocator headroom
-    const size_t overhead_b = 5ULL * 1024ULL * 1024ULL * 1024ULL;
+    // Arena + SWA rings + xGMI + rocBLAS + HIP allocator headroom (+ full moe_inter delta when EP active)
+    const int max_toks = std::max({cfg.max_batched_tokens, cfg.prefill_chunk_size,
+                                   std::max(cfg.max_batch_size, 1) * (kMaxSpecK + 1), kRingMinRows});
+    const size_t ep_arena_delta = cfg.is_ep_active()
+        ? (static_cast<size_t>(max_toks) * static_cast<size_t>(kTopKExperts) *
+           static_cast<size_t>(kMoeInterSize - kMoeInterSize / tp) * 2ULL)
+        : 0ULL;
+    const size_t overhead_b = 5ULL * 1024ULL * 1024ULL * 1024ULL + ep_arena_delta;
 
     size_t max_stage_b = 0;
     for (int st = 0; st < pp; ++st) {
@@ -953,15 +960,16 @@ size_t Dsv41Arch::estimate_non_kv_vram_bytes(const EngineConfig& cfg, const Mode
 }
 
 Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
-    void* base, int tp_size, int max_toks, int max_dec_toks
+    void* base, int tp_size, int ep_size, int max_toks, int max_dec_toks
 ) const {
     ArchScratchView v{};
     v.base = static_cast<uint8_t*>(base);
     const int tp           = std::max(1, tp_size);
+    const bool ep_active   = (ep_size > 1 && ep_size == tp);
     const int heads_local  = kNumHeads / tp;
     const int o_lora_local = kOLoraRank / tp;
     const int sh_inter_l   = kSharedInterSize / tp;
-    const int moe_inter_l  = kMoeInterSize / tp;
+    const int moe_inter_l  = ep_active ? kMoeInterSize : (kMoeInterSize / tp);
     const int T            = std::max(max_toks, max_dec_toks);
     const int T_dec        = std::max(max_dec_toks, 64);
     const int max_tiles    = std::max(512, (T * kTopKExperts + 7) / 8 + kNumExperts);
@@ -1039,9 +1047,10 @@ Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
     v.sh_act         = alloc(static_cast<size_t>(T) * static_cast<size_t>(sh_inter_l) * 2);
     v.sh_out         = alloc(static_cast<size_t>(T) * kHiddenSize * 2);
     v.moe_out_f32    = static_cast<float*>(alloc(static_cast<size_t>(T) * kHiddenSize * 4));
-    v.moe_inter_bf16 = alloc(static_cast<size_t>(T) * kTopKExperts * static_cast<size_t>(moe_inter_l) * 2);
-    v.moe_topk_ids   = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
-    v.moe_topk_w     = static_cast<float*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
+    v.moe_inter_bf16        = alloc(static_cast<size_t>(T) * kTopKExperts * static_cast<size_t>(moe_inter_l) * 2);
+    v.moe_topk_ids          = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
+    v.moe_ep_local_topk_ids = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
+    v.moe_topk_w            = static_cast<float*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
     v.moe_exp_counts = static_cast<int32_t*>(alloc(kNumExperts * 4));
     v.moe_exp_offs   = static_cast<int32_t*>(alloc((kNumExperts + 1) * 4));
     v.moe_sorted     = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kTopKExperts * 4));
@@ -1082,7 +1091,7 @@ Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
 
 size_t Dsv41Arch::extra_arena_bytes(const EngineConfig& cfg, const ModelManifest&,
                                     int max_toks, int max_dec_toks) const {
-    return plan_scratch(nullptr, cfg.tp_size, max_toks, max_dec_toks).total_bytes;
+    return plan_scratch(nullptr, cfg.tp_size, cfg.ep_size, max_toks, max_dec_toks).total_bytes;
 }
 
 // ============================================================================
@@ -1133,11 +1142,25 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     total_ranks_ = ctx.total_ranks;
     max_pos_     = std::max(ctx.cfg.max_seq_len + 1024, 131072);
 
+    if (ctx.cfg.ep_size != 1 && ctx.cfg.ep_size != tp_size_) {
+        std::fprintf(stderr, "[sybila][dsv41] ERROR: ep_size=%d must be 1 or equal to tp_size=%d\n",
+                     ctx.cfg.ep_size, tp_size_);
+        return false;
+    }
+    if (ctx.cfg.is_ep_active() &&
+        ((kNumExperts % ctx.cfg.ep_size != 0) || (kDraftExperts % ctx.cfg.ep_size != 0))) {
+        std::fprintf(stderr, "[sybila][dsv41] ERROR: ep_size=%d does not evenly divide DSV4.1 expert counts\n",
+                     ctx.cfg.ep_size);
+        return false;
+    }
+    ep_size_ = ctx.cfg.is_ep_active() ? ctx.cfg.ep_size : 1;
+    const bool ep_active = (ep_size_ > 1);
+
     const int heads_local  = kNumHeads / tp_size_;
     const int o_lora_local = kOLoraRank / tp_size_;
     const int groups_local = kOGroups / tp_size_;
     const int sh_inter_l   = kSharedInterSize / tp_size_;
-    const int moe_inter_l  = kMoeInterSize / tp_size_;
+    const int moe_inter_l  = ep_active ? kMoeInterSize : (kMoeInterSize / tp_size_);
     const int vocab_local  = kVocabSize / tp_size_;
 
     if (kNumHeads % tp_size_ != 0 || kOLoraRank % tp_size_ != 0 || kOGroups % tp_size_ != 0 ||
@@ -1539,19 +1562,21 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                                       uint8_t*& w2_fp4,  uint8_t*& w2_sc,
                                       bool& out_prepacked) -> bool {
             out_prepacked = false;
+            const ExpertRange er = ep_expert_range(num_exp, ep_size_, tp_rank);
+            const int local_e    = er.count;
             const size_t w13_e_b = static_cast<size_t>(2 * moe_inter_l) * (kHiddenSize / 2);
             const size_t s13_e_b = static_cast<size_t>(2 * moe_inter_l) * (kHiddenSize / 32);
             const size_t w2_e_b  = static_cast<size_t>(kHiddenSize) * static_cast<size_t>(moe_inter_l / 2);
             const size_t s2_e_b  = static_cast<size_t>(kHiddenSize) * static_cast<size_t>(moe_inter_l / 32);
 
-            w13_fp4 = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(num_exp) * w13_e_b, false, rank, "w13_fp4"));
-            w13_sc  = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(num_exp) * s13_e_b, false, rank, "w13_sc"));
-            w2_fp4  = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(num_exp) * w2_e_b,  false, rank, "w2_fp4"));
-            w2_sc   = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(num_exp) * s2_e_b,  false, rank, "w2_sc"));
+            w13_fp4 = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(local_e) * w13_e_b, false, rank, "w13_fp4"));
+            w13_sc  = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(local_e) * s13_e_b, false, rank, "w13_sc"));
+            w2_fp4  = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(local_e) * w2_e_b,  false, rank, "w2_fp4"));
+            w2_sc   = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(local_e) * s2_e_b,  false, rank, "w2_sc"));
             if (!w13_fp4 || !w13_sc || !w2_fp4 || !w2_sc) return false;
 
             constexpr int kSliceInter = 288;
-            if (W.use_gfx90a_hsaco && (moe_inter_l % kSliceInter == 0)) {
+            if (!ep_active && W.use_gfx90a_hsaco && (moe_inter_l % kSliceInter == 0)) {
                 // Topology-agnostic 0-extra-VRAM sliced prepack (n_slices = 8/tp: 1 on TP8, 2 on TP4, 4 on TP2, 8 on TP1!)
                 const int n_slices = moe_inter_l / kSliceInter;
                 const size_t w13_sl_e   = static_cast<size_t>(2 * kSliceInter) * (kHiddenSize / 2);
@@ -1650,10 +1675,10 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                 return true;
             }
 
-            std::vector<uint8_t> h_w13(static_cast<size_t>(num_exp) * w13_e_b, 0);
-            std::vector<uint8_t> h_s13(static_cast<size_t>(num_exp) * s13_e_b, 127);
-            std::vector<uint8_t> h_w2 (static_cast<size_t>(num_exp) * w2_e_b,  0);
-            std::vector<uint8_t> h_s2 (static_cast<size_t>(num_exp) * s2_e_b,  127);
+            std::vector<uint8_t> h_w13(static_cast<size_t>(local_e) * w13_e_b, 0);
+            std::vector<uint8_t> h_s13(static_cast<size_t>(local_e) * s13_e_b, 127);
+            std::vector<uint8_t> h_w2 (static_cast<size_t>(local_e) * w2_e_b,  0);
+            std::vector<uint8_t> h_s2 (static_cast<size_t>(local_e) * s2_e_b,  127);
 
             const size_t half_w13  = w13_e_b / 2;
             const size_t half_s13  = s13_e_b / 2;
@@ -1661,48 +1686,56 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             const size_t row_w_l   = static_cast<size_t>(moe_inter_l / 2);
             const size_t row_s_tot = static_cast<size_t>(kMoeInterSize / 32);
             const size_t row_s_l   = static_cast<size_t>(moe_inter_l / 32);
+            const uint64_t w13_rank_off = ep_active ? 0ULL : (static_cast<uint64_t>(tp_rank) * half_w13);
+            const uint64_t s13_rank_off = ep_active ? 0ULL : (static_cast<uint64_t>(tp_rank) * half_s13);
+            const size_t col_w_off = ep_active ? 0ULL : (static_cast<size_t>(tp_rank) * row_w_l);
+            const size_t col_s_off = ep_active ? 0ULL : (static_cast<size_t>(tp_rank) * row_s_l);
 
-            for (int e = 0; e < num_exp; ++e) {
+            for (int le = 0; le < local_e; ++le) {
+                const int e = er.start + le;
                 const std::string ep = pfx + std::to_string(e) + ".";
                 if (const SafetensorEntry* e1 = ckpt.find(ep + "w1.weight")) {
                     const SafetensorEntry* s1 = ckpt.find(ep + "w1.scale");
-                    (void)read_bytes(ep + "w1.weight", e1, static_cast<uint64_t>(tp_rank) * half_w13, half_w13,
-                                     h_w13.data() + static_cast<size_t>(e) * w13_e_b);
+                    (void)read_bytes(ep + "w1.weight", e1, w13_rank_off, half_w13,
+                                     h_w13.data() + static_cast<size_t>(le) * w13_e_b);
                     if (s1) {
-                        (void)read_bytes(ep + "w1.scale", s1, static_cast<uint64_t>(tp_rank) * half_s13, half_s13,
-                                         h_s13.data() + static_cast<size_t>(e) * s13_e_b);
+                        (void)read_bytes(ep + "w1.scale", s1, s13_rank_off, half_s13,
+                                         h_s13.data() + static_cast<size_t>(le) * s13_e_b);
                     }
                 }
                 if (const SafetensorEntry* e3 = ckpt.find(ep + "w3.weight")) {
                     const SafetensorEntry* s3 = ckpt.find(ep + "w3.scale");
-                    (void)read_bytes(ep + "w3.weight", e3, static_cast<uint64_t>(tp_rank) * half_w13, half_w13,
-                                     h_w13.data() + static_cast<size_t>(e) * w13_e_b + half_w13);
+                    (void)read_bytes(ep + "w3.weight", e3, w13_rank_off, half_w13,
+                                     h_w13.data() + static_cast<size_t>(le) * w13_e_b + half_w13);
                     if (s3) {
-                        (void)read_bytes(ep + "w3.scale", s3, static_cast<uint64_t>(tp_rank) * half_s13, half_s13,
-                                         h_s13.data() + static_cast<size_t>(e) * s13_e_b + half_s13);
+                        (void)read_bytes(ep + "w3.scale", s3, s13_rank_off, half_s13,
+                                         h_s13.data() + static_cast<size_t>(le) * s13_e_b + half_s13);
                     }
                 }
                 if (const SafetensorEntry* e2 = ckpt.find(ep + "w2.weight")) {
                     const SafetensorEntry* s2 = ckpt.find(ep + "w2.scale");
-                    const uint8_t* mp_w = smap.ptr_for(e2, 0, e2->byte_size);
-                    const uint8_t* mp_s = s2 ? smap.ptr_for(s2, 0, s2->byte_size) : nullptr;
-                    std::vector<uint8_t> fb_w, fb_s;
-                    if (!mp_w) {
-                        if (ckpt.read_tensor_host(ep + "w2.weight", fb_w)) mp_w = fb_w.data();
-                    }
-                    if (s2 && !mp_s) {
-                        if (ckpt.read_tensor_host(ep + "w2.scale", fb_s)) mp_s = fb_s.data();
-                    }
-                    if (mp_w && mp_s) {
-                        uint8_t* dst_w = h_w2.data() + static_cast<size_t>(e) * w2_e_b;
-                        uint8_t* dst_s = h_s2.data() + static_cast<size_t>(e) * s2_e_b;
-                        const size_t col_w_off = static_cast<size_t>(tp_rank) * row_w_l;
-                        const size_t col_s_off = static_cast<size_t>(tp_rank) * row_s_l;
-                        for (int r = 0; r < kHiddenSize; ++r) {
-                            std::memcpy(dst_w + static_cast<size_t>(r) * row_w_l,
-                                        mp_w  + static_cast<size_t>(r) * row_w_tot + col_w_off, row_w_l);
-                            std::memcpy(dst_s + static_cast<size_t>(r) * row_s_l,
-                                        mp_s  + static_cast<size_t>(r) * row_s_tot + col_s_off, row_s_l);
+                    uint8_t* dst_w = h_w2.data() + static_cast<size_t>(le) * w2_e_b;
+                    uint8_t* dst_s = h_s2.data() + static_cast<size_t>(le) * s2_e_b;
+                    if (row_w_l == row_w_tot && col_w_off == 0) {
+                        (void)read_bytes(ep + "w2.weight", e2, 0, w2_e_b, dst_w);
+                        if (s2) (void)read_bytes(ep + "w2.scale", s2, 0, s2_e_b, dst_s);
+                    } else {
+                        const uint8_t* mp_w = smap.ptr_for(e2, 0, e2->byte_size);
+                        const uint8_t* mp_s = s2 ? smap.ptr_for(s2, 0, s2->byte_size) : nullptr;
+                        std::vector<uint8_t> fb_w, fb_s;
+                        if (!mp_w) {
+                            if (ckpt.read_tensor_host(ep + "w2.weight", fb_w)) mp_w = fb_w.data();
+                        }
+                        if (s2 && !mp_s) {
+                            if (ckpt.read_tensor_host(ep + "w2.scale", fb_s)) mp_s = fb_s.data();
+                        }
+                        if (mp_w && mp_s) {
+                            for (int r = 0; r < kHiddenSize; ++r) {
+                                std::memcpy(dst_w + static_cast<size_t>(r) * row_w_l,
+                                            mp_w  + static_cast<size_t>(r) * row_w_tot + col_w_off, row_w_l);
+                                std::memcpy(dst_s + static_cast<size_t>(r) * row_s_l,
+                                            mp_s  + static_cast<size_t>(r) * row_s_tot + col_s_off, row_s_l);
+                            }
                         }
                     }
                 }
@@ -2025,25 +2058,139 @@ bool Dsv41Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
 
         hip_free_ptr(tmp_fp4_w);
         hip_free_ptr(tmp_fp4_s);
+
+        if (ok.load()) {
+            collect_weight_slots(rank);
+        }
     });
 
     if (!ok.load()) {
-        free_resources(ctx);
+        free_weights(ctx);
         return false;
     }
 
     weights_loaded_ = true;
     dspark_loaded_  = has_mtp;
     markov_loaded_  = has_markov;
+    sleep_level_    = 0;
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const bool hsaco_on = weights_[0].use_gfx90a_hsaco;
     const size_t hsaco_cnt = (weights_[0].hsaco.registry) ? weights_[0].hsaco.registry->size() : 0;
     std::fprintf(stderr,
-        "[sybila][dsv41] Weights loaded in %.2fs: PP=%d x TP=%d backend=%s hsaco=%d (%zu kernels) dspark=%d markov=%d engram=%d\n",
-        dt, pp_size_, tp_size_, sybila_kernel_active_backend(),
+        "[sybila][dsv41] Weights loaded in %.2fs: PP=%d x TP=%d (EP=%d) backend=%s hsaco=%d (%zu kernels) dspark=%d markov=%d engram=%d\n",
+        dt, pp_size_, tp_size_, ep_size_, sybila_kernel_active_backend(),
         hsaco_on ? 1 : 0, hsaco_cnt,
         dspark_loaded_ ? 1 : 0, markov_loaded_ ? 1 : 0, engram_loaded_ ? 1 : 0);
     return true;
+}
+
+void Dsv41Arch::collect_weight_slots(int rank) {
+    auto& slots = weight_slots_[static_cast<size_t>(rank)];
+    slots.clear();
+    std::vector<uint8_t>().swap(host_weight_slab_[static_cast<size_t>(rank)]);
+
+    auto& W = weights_[static_cast<size_t>(rank)];
+    const int tp           = std::max(1, tp_size_);
+    const bool ep_active   = (ep_size_ > 1 && ep_size_ == tp);
+    const int heads_local  = kNumHeads / tp;
+    const int vocab_local  = kVocabSize / tp;
+    const int moe_inter_l  = ep_active ? kMoeInterSize : (kMoeInterSize / tp);
+    const int local_tgt_e  = ep_active ? (kNumExperts / ep_size_) : kNumExperts;
+    const int local_dft_e  = ep_active ? (kDraftExperts / ep_size_) : kDraftExperts;
+
+    auto add_if = [&](auto*& field, size_t bytes) {
+        if (field != nullptr && bytes > 0) {
+            slots.push_back(TrackedWeightBuf::make(field, bytes));
+        }
+    };
+    auto add_mxfp8 = [&](Mxfp8Weight& mw) {
+        if (mw.N <= 0 || mw.K <= 0) return;
+        add_if(mw.w,     static_cast<size_t>(mw.N) * static_cast<size_t>(mw.K));
+        add_if(mw.scale, static_cast<size_t>(mw.N) * static_cast<size_t>(mw.K / 32));
+    };
+    auto add_mhc = [&](MhcWeights& hc) {
+        add_if(hc.fn,    24ULL * kMhcTotalDim * sizeof(float));
+        add_if(hc.base,  24ULL * sizeof(float));
+        add_if(hc.scale, 3ULL * sizeof(float));
+    };
+
+    add_if(W.embed_w,       static_cast<size_t>(vocab_local) * kHiddenSize * 2ULL);
+    add_if(W.final_norm_w,  static_cast<size_t>(kHiddenSize) * 2ULL);
+    add_if(W.lm_head_w,     static_cast<size_t>(vocab_local) * kHiddenSize * 2ULL);
+    add_if(W.cos_sin_swa,   static_cast<size_t>(max_pos_) * kRopeDim * sizeof(float));
+    add_if(W.cos_sin_comp,  static_cast<size_t>(max_pos_) * kRopeDim * sizeof(float));
+    add_mxfp8(W.mtp_main_proj);
+    add_mxfp8(W.dspark_ctx_wkv3);
+    add_if(W.mtp_main_norm, static_cast<size_t>(kHiddenSize) * 2ULL);
+    add_if(W.mtp_out_norm,  static_cast<size_t>(kHiddenSize) * 2ULL);
+    add_if(W.markov_embed,  static_cast<size_t>(kVocabSize) * kMarkovRank * 2ULL);
+    add_if(W.markov_head,   static_cast<size_t>(vocab_local) * kMarkovRank * 2ULL);
+    add_if(W.fp4_lut,       256ULL * sizeof(uint32_t));
+
+    const size_t w13_e_b = static_cast<size_t>(2 * moe_inter_l) * (kHiddenSize / 2);
+    const size_t s13_e_b = static_cast<size_t>(2 * moe_inter_l) * (kHiddenSize / 32);
+    const size_t w2_e_b  = static_cast<size_t>(kHiddenSize) * static_cast<size_t>(moe_inter_l / 2);
+    const size_t s2_e_b  = static_cast<size_t>(kHiddenSize) * static_cast<size_t>(moe_inter_l / 32);
+
+    for (auto& L : W.layers) {
+        add_if(L.attn_norm,  static_cast<size_t>(kHiddenSize) * 2ULL);
+        add_if(L.ffn_norm,   static_cast<size_t>(kHiddenSize) * 2ULL);
+        add_if(L.q_norm,     static_cast<size_t>(kQLoraRank) * 2ULL);
+        add_if(L.kv_norm,    static_cast<size_t>(kKvLoraRank) * 2ULL);
+        add_if(L.attn_sink,  static_cast<size_t>(heads_local) * sizeof(float));
+        add_mxfp8(L.wq_a);
+        add_mxfp8(L.wkv);
+        add_mxfp8(L.fused_wqa_wkv);
+        add_mxfp8(L.wq_b);
+        for (auto& wg : L.wo_a) add_mxfp8(wg);
+        add_mxfp8(L.wo_b);
+        add_mhc(L.hc_attn);
+        add_mhc(L.hc_ffn);
+        add_if(L.comp.wkv_wgate, (L.comp.is_r2 ? 2ULL : 1ULL) * kKvLoraRank * kHiddenSize * 2ULL);
+        add_if(L.comp.norm,      static_cast<size_t>(kKvLoraRank) * 2ULL);
+        add_mxfp8(L.idx.wq_b);
+        add_if(L.idx.weights_proj, static_cast<size_t>(kIdxHeads) * kHiddenSize * 2ULL);
+        add_if(L.idx.wk,           static_cast<size_t>(kIdxHeadDim) * kKvLoraRank * 2ULL);
+        add_if(L.idx.k_norm,       static_cast<size_t>(kIdxHeadDim) * 2ULL);
+        for (auto& eg : L.engram.wkv_grps) add_mxfp8(eg);
+        add_if(L.engram.q_weight, 4ULL * kHiddenSize * 2ULL);
+        add_if(L.engram.k_weight, 4ULL * kHiddenSize * 2ULL);
+        add_mxfp8(L.sh_w13);
+        add_mxfp8(L.sh_w2);
+        add_if(L.router_w,       static_cast<size_t>(kNumExperts) * kHiddenSize * 2ULL);
+        add_if(L.router_w_p16,   static_cast<size_t>(kNumExperts) * kHiddenSize * 2ULL);
+        add_if(L.router_bias,    static_cast<size_t>(kNumExperts) * sizeof(float));
+        add_if(L.router_bias_vl, static_cast<size_t>(kNumExperts) * sizeof(float));
+        add_if(L.w13_fp4,        static_cast<size_t>(local_tgt_e) * w13_e_b);
+        add_if(L.w13_scale,      static_cast<size_t>(local_tgt_e) * s13_e_b);
+        add_if(L.w2_fp4,         static_cast<size_t>(local_tgt_e) * w2_e_b);
+        add_if(L.w2_scale,       static_cast<size_t>(local_tgt_e) * s2_e_b);
+    }
+
+    for (auto& D : W.draft_layers) {
+        add_if(D.attn_norm,  static_cast<size_t>(kHiddenSize) * 2ULL);
+        add_if(D.ffn_norm,   static_cast<size_t>(kHiddenSize) * 2ULL);
+        add_if(D.q_norm,     static_cast<size_t>(kQLoraRank) * 2ULL);
+        add_if(D.kv_norm,    static_cast<size_t>(kKvLoraRank) * 2ULL);
+        add_if(D.attn_sink,  static_cast<size_t>(heads_local) * sizeof(float));
+        add_mxfp8(D.wq_a);
+        add_mxfp8(D.wkv);
+        add_mxfp8(D.fused_wqa_wkv);
+        add_mxfp8(D.wq_b);
+        for (auto& wg : D.wo_a) add_mxfp8(wg);
+        add_mxfp8(D.wo_b);
+        add_mhc(D.hc_attn);
+        add_mhc(D.hc_ffn);
+        add_mxfp8(D.sh_w13);
+        add_mxfp8(D.sh_w2);
+        add_if(D.router_w,     static_cast<size_t>(kDraftExperts) * kHiddenSize * 2ULL);
+        add_if(D.router_w_p16, static_cast<size_t>(kDraftExperts) * kHiddenSize * 2ULL);
+        add_if(D.router_bias,  static_cast<size_t>(kDraftExperts) * sizeof(float));
+        add_if(D.w13_fp4,      static_cast<size_t>(local_dft_e) * w13_e_b);
+        add_if(D.w13_scale,    static_cast<size_t>(local_dft_e) * s13_e_b);
+        add_if(D.w2_fp4,       static_cast<size_t>(local_dft_e) * w2_e_b);
+        add_if(D.w2_scale,     static_cast<size_t>(local_dft_e) * s2_e_b);
+    }
 }
 
 // ============================================================================
@@ -2094,7 +2241,7 @@ bool Dsv41Arch::alloc_state_pools(GpuContext& ctx,
         P.swa_ring_blocks    = 8; // 256 slots/req >= 128 + K + slack
 
         scratch_[static_cast<size_t>(rank)] =
-            plan_scratch(ar.arch_scratch, ctx.tp_size, ar.max_toks, ar.max_dec_toks);
+            plan_scratch(ar.arch_scratch, ctx.tp_size, ctx.cfg.ep_size, ar.max_toks, ar.max_dec_toks);
         {
             const auto& sc = scratch_[static_cast<size_t>(rank)];
             if (sc.hsaco_fsk_done_cnt) (void)hipMemset(sc.hsaco_fsk_done_cnt, 0, 64 * sizeof(uint32_t));
@@ -2195,13 +2342,13 @@ bool Dsv41Arch::alloc_state_pools(GpuContext& ctx,
     });
 
     if (!ok.load()) {
-        free_resources(ctx);
+        free_state_pools(ctx);
         return false;
     }
     return true;
 }
 
-void Dsv41Arch::free_resources(GpuContext& ctx) {
+void Dsv41Arch::free_state_pools(GpuContext& ctx) {
     if (engram_pin_l1_)   { (void)hipHostFree(engram_pin_l1_);   engram_pin_l1_   = nullptr; }
     if (engram_pin_l14_)  { (void)hipHostFree(engram_pin_l14_);  engram_pin_l14_  = nullptr; }
     if (engram_pin_mask_) { (void)hipHostFree(engram_pin_mask_); engram_pin_mask_ = nullptr; }
@@ -2209,12 +2356,38 @@ void Dsv41Arch::free_resources(GpuContext& ctx) {
     engram_pin_ring_    = 1;
     engram_pin_idx_l1_  = 0;
     engram_pin_idx_l14_ = 0;
+
+    ctx.parallel_for_ranks([&](int rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        auto& P = pools_[static_cast<size_t>(rank)];
+        hip_free_ptr(P.block_table);
+        hip_free_ptr(P.batch_block_table);
+        hip_free_ptr(P.committed_slot);
+        hip_free_ptr(P.req_seq_lens);
+        for (auto*& p : P.swa_kv)        hip_free_ptr(p);
+        for (auto*& p : P.comp_kv)       hip_free_ptr(p);
+        for (auto*& p : P.idx_kv_val)    hip_free_ptr(p);
+        for (auto*& p : P.idx_kv_sc)     hip_free_ptr(p);
+        for (auto*& p : P.r2_tail_kv)    hip_free_ptr(p);
+        for (auto*& p : P.r2_tail_score) hip_free_ptr(p);
+        hip_free_ptr(P.pc_r2_tail_kv);
+        hip_free_ptr(P.pc_r2_tail_score);
+        hip_free_ptr(P.engram_send_buf);
+        hip_free_ptr(P.engram_gather_buf);
+        hip_free_ptr(P.mhc_zero_x);
+        hip_free_ptr(P.mhc_zero4);
+        hip_free_ptr(P.mhc_eye16);
+        P = RankStatePool{};
+        scratch_[static_cast<size_t>(rank)] = ArchScratchView{};
+    });
+}
+
+void Dsv41Arch::free_weights(GpuContext& ctx) {
     engram_host_.close_all();
 
     ctx.parallel_for_ranks([&](int rank) {
         (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
         auto& W = weights_[static_cast<size_t>(rank)];
-        auto& P = pools_[static_cast<size_t>(rank)];
 
         auto free_fp8 = [](Mxfp8Weight& w) { hip_free_ptr(w.w); hip_free_ptr(w.scale); w = Mxfp8Weight{}; };
 
@@ -2269,33 +2442,192 @@ void Dsv41Arch::free_resources(GpuContext& ctx) {
         if (W.hsaco.mod_mxfp8) { (void)hipModuleUnload(W.hsaco.mod_mxfp8); W.hsaco.mod_mxfp8 = nullptr; }
         if (W.hsaco.mod_bf16)  { (void)hipModuleUnload(W.hsaco.mod_bf16);  W.hsaco.mod_bf16  = nullptr; }
         W = RankWeights{};
-
-        hip_free_ptr(P.block_table);
-        hip_free_ptr(P.batch_block_table);
-        hip_free_ptr(P.committed_slot);
-        hip_free_ptr(P.req_seq_lens);
-        for (auto*& p : P.swa_kv)        hip_free_ptr(p);
-        for (auto*& p : P.comp_kv)       hip_free_ptr(p);
-        for (auto*& p : P.idx_kv_val)    hip_free_ptr(p);
-        for (auto*& p : P.idx_kv_sc)     hip_free_ptr(p);
-        for (auto*& p : P.r2_tail_kv)    hip_free_ptr(p);
-        for (auto*& p : P.r2_tail_score) hip_free_ptr(p);
-        hip_free_ptr(P.pc_r2_tail_kv);
-        hip_free_ptr(P.pc_r2_tail_score);
-        hip_free_ptr(P.engram_send_buf);
-        hip_free_ptr(P.engram_gather_buf);
-        hip_free_ptr(P.mhc_zero_x);
-        hip_free_ptr(P.mhc_zero4);
-        hip_free_ptr(P.mhc_eye16);
-        P = RankStatePool{};
-        scratch_[static_cast<size_t>(rank)] = ArchScratchView{};
+        weight_slots_[static_cast<size_t>(rank)].clear();
+        std::vector<uint8_t>().swap(host_weight_slab_[static_cast<size_t>(rank)]);
     });
     weights_loaded_ = false;
     dspark_loaded_  = false;
     markov_loaded_  = false;
     engram_loaded_  = false;
-    pp_size_        = 1;
-    total_ranks_    = 1;
+    sleep_level_    = 0;
+}
+
+void Dsv41Arch::free_resources(GpuContext& ctx) {
+    free_state_pools(ctx);
+    free_weights(ctx);
+    pp_size_     = 1;
+    ep_size_     = 1;
+    total_ranks_ = 1;
+}
+
+bool Dsv41Arch::sleep_weights(GpuContext& ctx, int level) {
+    if (level != 1 && level != 2) return false;
+    if (!weights_loaded_ && sleep_level_ == 0) return false;
+    if (sleep_level_ == level) return true;
+    if (sleep_level_ == 2 && level == 1) return false;
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (level == 2) {
+        ctx.parallel_for_ranks([&](int rank) {
+            (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+            (void)hipDeviceSynchronize();
+        });
+        free_weights(ctx);
+        sleep_level_ = 2;
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[sybila][dsv41] Sleep L2 complete in %.2fs (0 VRAM, 0 host backup)\n", dt);
+        return true;
+    }
+
+    // Level 1: two-phase atomic GPU -> Host RAM backup + hipFree
+    std::atomic<bool> copy_ok{true};
+    std::atomic<size_t> total_bytes_all{0};
+    ctx.parallel_for_ranks([&](int rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        (void)hipDeviceSynchronize();
+        hipStream_t st = ctx.dma_streams[rank] ? ctx.dma_streams[rank] : ctx.main_streams[rank];
+        const auto& slots = weight_slots_[static_cast<size_t>(rank)];
+        auto& slab = host_weight_slab_[static_cast<size_t>(rank)];
+
+        size_t total_b = 0;
+        for (const auto& rec : slots) {
+            if (rec.get(rec.slot) != nullptr) total_b += rec.bytes;
+        }
+        try {
+            slab.resize(total_b);
+        } catch (const std::bad_alloc&) {
+            copy_ok.store(false, std::memory_order_release);
+            return;
+        }
+
+        size_t off = 0;
+        bool ok = true;
+        for (const auto& rec : slots) {
+            void* p = rec.get(rec.slot);
+            if (p == nullptr || rec.bytes == 0) continue;
+            if (hipMemcpyAsync(slab.data() + off, p, rec.bytes,
+                               hipMemcpyDeviceToHost, st) != hipSuccess) {
+                ok = false;
+                break;
+            }
+            off += rec.bytes;
+        }
+        if (ok && hipStreamSynchronize(st) != hipSuccess) ok = false;
+        if (!ok) {
+            copy_ok.store(false, std::memory_order_release);
+            return;
+        }
+        total_bytes_all.fetch_add(total_b, std::memory_order_relaxed);
+    });
+
+    if (!copy_ok.load()) {
+        for (int r = 0; r < total_ranks_ && r < kMaxTp; ++r) {
+            std::vector<uint8_t>().swap(host_weight_slab_[static_cast<size_t>(r)]);
+        }
+        return false;
+    }
+
+    ctx.parallel_for_ranks([&](int rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        for (const auto& rec : weight_slots_[static_cast<size_t>(rank)]) {
+            void* p = rec.get(rec.slot);
+            if (p != nullptr) {
+                (void)hipFree(p);
+                rec.set(rec.slot, nullptr);
+            }
+        }
+    });
+
+    sleep_level_ = 1;
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[sybila][dsv41] Sleep L1 complete in %.2fs (%.2f GiB offloaded to host RAM)\n",
+                 dt, static_cast<double>(total_bytes_all.load()) / (1024.0 * 1024.0 * 1024.0));
+    return true;
+}
+
+bool Dsv41Arch::wake_weights(GpuContext& ctx, SafetensorsIndex* ckpt_for_l2) {
+    if (sleep_level_ == 0) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (sleep_level_ == 2) {
+        bool ok = false;
+        if (ckpt_for_l2 != nullptr) {
+            ok = load_weights(ctx, *ckpt_for_l2);
+        } else if (!ctx.cfg.model_dir.empty()) {
+            SafetensorsIndex tmp_ckpt;
+            std::string err;
+            if (tmp_ckpt.open(ctx.cfg.model_dir, &err)) {
+                ok = load_weights(ctx, tmp_ckpt);
+            }
+        }
+        if (!ok) {
+            sleep_level_ = 2;
+            return false;
+        }
+        sleep_level_ = 0;
+        return true;
+    }
+
+    // Level 1 wake: allocate GPU weight buffers & stream H2D in parallel (rollback-safe!)
+    std::atomic<bool> wake_ok{true};
+    std::atomic<size_t> total_bytes_all{0};
+    ctx.parallel_for_ranks([&](int rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        hipStream_t st = ctx.dma_streams[rank] ? ctx.dma_streams[rank] : ctx.main_streams[rank];
+        const auto& slots = weight_slots_[static_cast<size_t>(rank)];
+        const auto& slab  = host_weight_slab_[static_cast<size_t>(rank)];
+        size_t off = 0;
+        bool ok = true;
+        for (const auto& rec : slots) {
+            if (rec.bytes == 0) continue;
+            if (off + rec.bytes > slab.size()) {
+                ok = false;
+                break;
+            }
+            void* p = gpu_alloc(rec.bytes, false, rank, "dsv41_wake");
+            if (p == nullptr) {
+                ok = false;
+                break;
+            }
+            rec.set(rec.slot, p);
+            if (hipMemcpyAsync(p, slab.data() + off, rec.bytes,
+                               hipMemcpyHostToDevice, st) != hipSuccess) {
+                ok = false;
+                break;
+            }
+            off += rec.bytes;
+        }
+        if (ok && hipStreamSynchronize(st) != hipSuccess) ok = false;
+        if (!ok) {
+            wake_ok.store(false, std::memory_order_release);
+            return;
+        }
+        total_bytes_all.fetch_add(off, std::memory_order_relaxed);
+    });
+
+    if (!wake_ok.load()) {
+        ctx.parallel_for_ranks([&](int rank) {
+            (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+            for (const auto& rec : weight_slots_[static_cast<size_t>(rank)]) {
+                void* p = rec.get(rec.slot);
+                if (p != nullptr) {
+                    (void)hipFree(p);
+                    rec.set(rec.slot, nullptr);
+                }
+            }
+        });
+        return false;
+    }
+
+    for (int r = 0; r < total_ranks_ && r < kMaxTp; ++r) {
+        std::vector<uint8_t>().swap(host_weight_slab_[static_cast<size_t>(r)]);
+    }
+    sleep_level_ = 0;
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[sybila][dsv41] Wake L1 complete in %.2fs (%.2f GiB restored to GPU)\n",
+                 dt, static_cast<double>(total_bytes_all.load()) / (1024.0 * 1024.0 * 1024.0));
+    return true;
 }
 
 int32_t* Dsv41Arch::block_table_dev(int rank) const { return pools_[static_cast<size_t>(rank)].block_table; }
@@ -2843,6 +3175,141 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
     }
 }
 
+void Dsv41Arch::run_mxfp4_moe_generic(
+    GpuContext& ctx, int rank,
+    const void* x_bf16,
+    const void* router_w, const void* router_w_p16, const float* router_bias,
+    const uint8_t* w13_fp4, const uint8_t* w13_scale,
+    const uint8_t* w2_fp4,  const uint8_t* w2_scale,
+    int T, int E, int topk, int moe_inter_l, bool ep_active, hipStream_t stream,
+    const float* router_bias_vl, const int32_t* vis_map
+) const {
+    if (T <= 0) return;
+    auto& sc = scratch_[static_cast<size_t>(rank)];
+    const auto& W = weights_[static_cast<size_t>(rank)];
+    const bool use_vl_bias = (router_bias_vl != nullptr && vis_map != nullptr);
+
+    // 1. Router (preserves Zero-LDS gfx90a .hsaco router fastpath when active!)
+    bool router_done = false;
+    if (T <= 16 && W.use_gfx90a_hsaco && W.hsaco.registry &&
+        router_w_p16 != nullptr && (E == 384 || E == 128)) {
+        const char* p16_stem = (E == 384)
+            ? ((T <= 8) ? "bf16_p16_384x5120_wk2_g8_m8_f_v22_kp" : "bf16_p16_384x5120_wk2_g8_m16_f_v22_kp")
+            : ((T <= 8) ? "bf16_p16_128x5120_wk2_g8_m8_f_v22_kp" : "bf16_p16_128x5120_wk2_g8_m16_f_v22_kp");
+        if (hipFunction_t fn = W.hsaco.registry->get(p16_stem)) {
+            sybila::hsaco::DecodeBf16Args ra{};
+            ra.A = reinterpret_cast<uint64_t>(x_bf16);
+            ra.B = reinterpret_cast<uint64_t>(router_w_p16);
+            ra.C = reinterpret_cast<uint64_t>(sc.router_partial_f32);
+            ra.M = T;
+            (void)sybila::hsaco::HsacoRegistry::launch(
+                fn, static_cast<uint32_t>(E / 16), 8, 1, 128, 1, 1, 0, stream, ra);
+            if (use_vl_bias) {
+                sybila_dsv41_router_topk_vl(
+                    sc.router_partial_f32, router_bias, router_bias_vl, vis_map,
+                    sc.moe_topk_ids, sc.moe_topk_w,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    T, E, topk, /*n_splits=*/8, /*tile_m=*/0, /*max_tiles=*/0, kRoutedScale, stream);
+            } else {
+                sybila_dsv41_router_topk_plan(
+                    sc.router_partial_f32, router_bias,
+                    sc.moe_topk_ids, sc.moe_topk_w,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    T, E, topk, /*n_splits=*/8, /*tile_m=*/0, /*max_tiles=*/0, kRoutedScale, stream);
+            }
+            router_done = true;
+        }
+    }
+
+    if (!router_done) {
+        if (use_vl_bias) {
+            if (T <= 16) {
+                sybila_gemm_bf16_small_m(x_bf16, router_w, sc.router_partial_f32,
+                                         T, E, kHiddenSize, 1, 0, stream);
+            } else {
+                ctx.rocblas[rank].gemm_bf16_nt(x_bf16, router_w, sc.router_partial_f32,
+                                               T, E, kHiddenSize, /*out_f32=*/true);
+            }
+            sybila_dsv41_router_topk_vl(
+                sc.router_partial_f32, router_bias, router_bias_vl, vis_map,
+                sc.moe_topk_ids, sc.moe_topk_w,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                T, E, topk, /*n_splits=*/1, /*tile_m=*/0, /*max_tiles=*/0, kRoutedScale, stream);
+        } else {
+            sybila_moe_router_topk(
+                x_bf16, router_w, router_bias,
+                sc.moe_topk_ids, sc.moe_topk_w,
+                T, kHiddenSize, E, topk,
+                SYBILA_ROUTER_SQRTSOFTPLUS_BIAS, /*norm_topk_prob=*/1, kRoutedScale, stream);
+        }
+    }
+
+    // 2. MXFP4 Routed Expert FFN (Zero-All-to-All EP or full-expert generic/cdna)
+    if (ep_active) {
+        const ExpertRange er = ep_expert_range(E, ep_size_, ctx.tp_rank_of(rank));
+        if (T <= 64) {
+            sybila_moe_plan_groups_ep(
+                sc.moe_topk_ids, T, topk,
+                er.start, er.count,
+                sc.moe_ep_local_topk_ids,
+                nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr,
+                0, stream);
+            sybila_moe_mxfp4_w1(
+                x_bf16, w13_fp4, w13_scale, sc.moe_ep_local_topk_ids, sc.moe_inter_bf16,
+                T, kHiddenSize, moe_inter_l, topk,
+                SYBILA_MOE_ACT_SWIGLU_CLAMPED, kSwigluLimit, stream);
+            sybila_moe_mxfp4_w2_reduce(
+                sc.moe_inter_bf16, w2_fp4, w2_scale, sc.moe_ep_local_topk_ids, sc.moe_topk_w,
+                sc.moe_out_f32, T, kHiddenSize, moe_inter_l, topk, stream);
+        } else {
+            (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T) * kHiddenSize * sizeof(float), stream);
+            sybila_moe_plan_groups_ep(
+                sc.moe_topk_ids, T, topk,
+                er.start, er.count,
+                sc.moe_ep_local_topk_ids,
+                sc.moe_exp_counts, sc.moe_exp_offs, sc.moe_sorted,
+                sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt,
+                sc.moe_num_tiles, /*tile_m=*/32, stream);
+            const int max_tiles = std::min(sc.moe_max_tiles, (T * topk + 31) / 32 + er.count);
+            sybila_moe_mxfp4_grouped_w1(
+                x_bf16, w13_fp4, w13_scale, sc.moe_sorted,
+                sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_num_tiles, max_tiles,
+                sc.moe_inter_bf16, kHiddenSize, moe_inter_l, topk,
+                SYBILA_MOE_ACT_SWIGLU_CLAMPED, kSwigluLimit, stream);
+            sybila_moe_mxfp4_grouped_w2_reduce(
+                sc.moe_inter_bf16, w2_fp4, w2_scale, sc.moe_sorted, sc.moe_topk_w,
+                sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_num_tiles, max_tiles,
+                sc.moe_out_f32, kHiddenSize, moe_inter_l, topk, stream);
+        }
+    } else if (T <= 64) {
+        sybila_moe_mxfp4_w1(
+            x_bf16, w13_fp4, w13_scale, sc.moe_topk_ids, sc.moe_inter_bf16,
+            T, kHiddenSize, moe_inter_l, topk,
+            SYBILA_MOE_ACT_SWIGLU_CLAMPED, kSwigluLimit, stream);
+        sybila_moe_mxfp4_w2_reduce(
+            sc.moe_inter_bf16, w2_fp4, w2_scale, sc.moe_topk_ids, sc.moe_topk_w,
+            sc.moe_out_f32, T, kHiddenSize, moe_inter_l, topk, stream);
+    } else {
+        sybila_moe_plan_groups(
+            sc.moe_topk_ids, T, topk, E,
+            sc.moe_exp_counts, sc.moe_exp_offs, sc.moe_sorted,
+            sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt,
+            sc.moe_num_tiles, /*tile_m=*/32, stream);
+        const int max_tiles = std::min(sc.moe_max_tiles, (T * topk + 31) / 32 + E);
+        sybila_moe_mxfp4_grouped_w1(
+            x_bf16, w13_fp4, w13_scale, sc.moe_sorted,
+            sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_num_tiles, max_tiles,
+            sc.moe_inter_bf16, kHiddenSize, moe_inter_l, topk,
+            SYBILA_MOE_ACT_SWIGLU_CLAMPED, kSwigluLimit, stream);
+        (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T) * kHiddenSize * sizeof(float), stream);
+        sybila_moe_mxfp4_grouped_w2_reduce(
+            sc.moe_inter_bf16, w2_fp4, w2_scale, sc.moe_sorted, sc.moe_topk_w,
+            sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_num_tiles, max_tiles,
+            sc.moe_out_f32, kHiddenSize, moe_inter_l, topk, stream);
+    }
+}
+
 void Dsv41Arch::run_grouped_wo_a(
     GpuContext& ctx, int rank,
     const void* attn_out_bf16,
@@ -2903,9 +3370,10 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
     const bool is_last     = ctx.is_last_stage(rank);
     const StageLayerRange range = layer_range_for_stage(kNumTargetLayers, pp, stage);
 
+    const bool ep_active   = (ep_size_ > 1 && ep_size_ == tp);
     const int heads_local  = kNumHeads / tp;
     const int sh_inter_l   = kSharedInterSize / tp;
-    const int moe_inter_l  = kMoeInterSize / tp;
+    const int moe_inter_l  = ep_active ? kMoeInterSize : (kMoeInterSize / tp);
     const int vocab_local  = kVocabSize / tp;
     const int vocab_start  = tp_rank * vocab_local;
     const int vocab_end    = vocab_start + vocab_local;
@@ -3446,9 +3914,9 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         run_mxfp8_sh_w13_swiglu(ctx, rank, sc.x_norm, L.sh_w13, sc.sh_act, T_cur, sh_inter_l, stream);
         run_mxfp8_linear(ctx, rank, sc.sh_act, L.sh_w2, sc.sh_out, T_cur, stream);
 
-        // 2h. 384-Expert MXFP4 Routed MoE (Level-3 gfx90a .hsaco for ALL TP via 288-slices, else Tier-0/1!)
+        // 2h. 384-Expert MXFP4 Routed MoE (Level-3 gfx90a .hsaco on pure-TP 288-slices, else full-inter EP / generic!)
         const bool use_vl_bias = (cur_vis_map != nullptr && L.router_bias_vl != nullptr);
-        if (L.experts_prepacked && W.use_gfx90a_hsaco && W.hsaco.registry && W.fp4_lut) {
+        if (!ep_active && L.experts_prepacked && W.use_gfx90a_hsaco && W.hsaco.registry && W.fp4_lut) {
             run_mxfp4_moe_hsaco(
                 ctx, rank, sc.x_norm, L.router_w, L.router_w_p16, L.router_bias,
                 L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
@@ -3456,54 +3924,12 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                 use_vl_bias ? L.router_bias_vl : nullptr,
                 use_vl_bias ? cur_vis_map : nullptr);
         } else {
-            if (use_vl_bias) {
-                if (T_cur <= 16) {
-                    sybila_gemm_bf16_small_m(sc.x_norm, L.router_w, sc.router_partial_f32,
-                                             T_cur, kNumExperts, kHiddenSize, 1, 0, stream);
-                } else {
-                    ctx.rocblas[rank].gemm_bf16_nt(sc.x_norm, L.router_w, sc.router_partial_f32,
-                                                   T_cur, kNumExperts, kHiddenSize, /*out_f32=*/true);
-                }
-                sybila_dsv41_router_topk_vl(
-                    sc.router_partial_f32, L.router_bias, L.router_bias_vl, cur_vis_map,
-                    sc.moe_topk_ids, sc.moe_topk_w,
-                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                    T_cur, kNumExperts, kTopKExperts, /*n_splits=*/1,
-                    /*tile_m=*/0, /*max_tiles=*/0, kRoutedScale, stream);
-            } else {
-                sybila_moe_router_topk(
-                    sc.x_norm, L.router_w, L.router_bias,
-                    sc.moe_topk_ids, sc.moe_topk_w,
-                    T_cur, kHiddenSize, kNumExperts, kTopKExperts,
-                    SYBILA_ROUTER_SQRTSOFTPLUS_BIAS, /*norm_topk_prob=*/1, kRoutedScale, stream);
-            }
-
-            if (T_cur <= 64) {
-                sybila_moe_mxfp4_w1(
-                    sc.x_norm, L.w13_fp4, L.w13_scale, sc.moe_topk_ids, sc.moe_inter_bf16,
-                    T_cur, kHiddenSize, moe_inter_l, kTopKExperts,
-                    SYBILA_MOE_ACT_SWIGLU_CLAMPED, kSwigluLimit, stream);
-                sybila_moe_mxfp4_w2_reduce(
-                    sc.moe_inter_bf16, L.w2_fp4, L.w2_scale, sc.moe_topk_ids, sc.moe_topk_w,
-                    sc.moe_out_f32, T_cur, kHiddenSize, moe_inter_l, kTopKExperts, stream);
-            } else {
-                sybila_moe_plan_groups(
-                    sc.moe_topk_ids, T_cur, kTopKExperts, kNumExperts,
-                    sc.moe_exp_counts, sc.moe_exp_offs, sc.moe_sorted,
-                    sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt,
-                    sc.moe_num_tiles, /*tile_m=*/32, stream);
-                const int max_tiles = std::min(sc.moe_max_tiles, (T_cur * kTopKExperts + 31) / 32 + kNumExperts);
-                sybila_moe_mxfp4_grouped_w1(
-                    sc.x_norm, L.w13_fp4, L.w13_scale, sc.moe_sorted,
-                    sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_num_tiles, max_tiles,
-                    sc.moe_inter_bf16, kHiddenSize, moe_inter_l, kTopKExperts,
-                    SYBILA_MOE_ACT_SWIGLU_CLAMPED, kSwigluLimit, stream);
-                (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T_cur) * kHiddenSize * sizeof(float), stream);
-                sybila_moe_mxfp4_grouped_w2_reduce(
-                    sc.moe_inter_bf16, L.w2_fp4, L.w2_scale, sc.moe_sorted, sc.moe_topk_w,
-                    sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_num_tiles, max_tiles,
-                    sc.moe_out_f32, kHiddenSize, moe_inter_l, kTopKExperts, stream);
-            }
+            run_mxfp4_moe_generic(
+                ctx, rank, sc.x_norm, L.router_w, L.router_w_p16, L.router_bias,
+                L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
+                T_cur, kNumExperts, kTopKExperts, moe_inter_l, ep_active, stream,
+                use_vl_bias ? L.router_bias_vl : nullptr,
+                use_vl_bias ? cur_vis_map : nullptr);
         }
         timer.mark(StageTag::Moe);
 
@@ -3644,9 +4070,10 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
     const int tp_rank      = ctx.tp_rank_of(rank);
     const int root         = ctx.last_stage_root();
     const bool is_root     = (rank == root);
+    const bool ep_active   = (ep_size_ > 1 && ep_size_ == tp);
     const int heads_local  = kNumHeads / tp;
     const int sh_inter_l   = kSharedInterSize / tp;
-    const int moe_inter_l  = kMoeInterSize / tp;
+    const int moe_inter_l  = ep_active ? kMoeInterSize : (kMoeInterSize / tp);
     const int vocab_local  = kVocabSize / tp;
     const int vocab_start  = tp_rank * vocab_local;
     const int vocab_end    = vocab_start + vocab_local;
@@ -3843,45 +4270,17 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
         run_mxfp8_sh_w13_swiglu(ctx, rank, sc.x_norm, D.sh_w13, sc.sh_act, T_q, sh_inter_l, stream);
         run_mxfp8_linear(ctx, rank, sc.sh_act, D.sh_w2, sc.sh_out, T_q, stream);
 
-        // 128-Expert MXFP4 Routed MoE (Level-3 gfx90a .hsaco for ALL TP via 288-slices, else Tier-0/1!)
-        if (D.experts_prepacked && W.use_gfx90a_hsaco && W.hsaco.registry && W.fp4_lut) {
+        // 128-Expert MXFP4 Routed MoE (Level-3 gfx90a .hsaco on pure-TP 288-slices, else full-inter EP / generic!)
+        if (!ep_active && D.experts_prepacked && W.use_gfx90a_hsaco && W.hsaco.registry && W.fp4_lut) {
             run_mxfp4_moe_hsaco(
                 ctx, rank, sc.x_norm, D.router_w, D.router_w_p16, D.router_bias,
                 D.w13_fp4, D.w13_scale, D.w2_fp4, D.w2_scale,
                 T_q, kDraftExperts, kDraftTopK, moe_inter_l / 288, stream);
         } else {
-            sybila_moe_router_topk(
-                sc.x_norm, D.router_w, D.router_bias,
-                sc.moe_topk_ids, sc.moe_topk_w,
-                T_q, kHiddenSize, kDraftExperts, kDraftTopK,
-                SYBILA_ROUTER_SQRTSOFTPLUS_BIAS, /*norm_topk_prob=*/1, kRoutedScale, stream);
-
-            if (T_q <= 64) {
-                sybila_moe_mxfp4_w1(
-                    sc.x_norm, D.w13_fp4, D.w13_scale, sc.moe_topk_ids, sc.moe_inter_bf16,
-                    T_q, kHiddenSize, moe_inter_l, kDraftTopK,
-                    SYBILA_MOE_ACT_SWIGLU_CLAMPED, kSwigluLimit, stream);
-                sybila_moe_mxfp4_w2_reduce(
-                    sc.moe_inter_bf16, D.w2_fp4, D.w2_scale, sc.moe_topk_ids, sc.moe_topk_w,
-                    sc.moe_out_f32, T_q, kHiddenSize, moe_inter_l, kDraftTopK, stream);
-            } else {
-                sybila_moe_plan_groups(
-                    sc.moe_topk_ids, T_q, kDraftTopK, kDraftExperts,
-                    sc.moe_exp_counts, sc.moe_exp_offs, sc.moe_sorted,
-                    sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt,
-                    sc.moe_num_tiles, /*tile_m=*/32, stream);
-                const int max_tiles = std::min(sc.moe_max_tiles, (T_q * kDraftTopK + 31) / 32 + kDraftExperts);
-                sybila_moe_mxfp4_grouped_w1(
-                    sc.x_norm, D.w13_fp4, D.w13_scale, sc.moe_sorted,
-                    sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_num_tiles, max_tiles,
-                    sc.moe_inter_bf16, kHiddenSize, moe_inter_l, kDraftTopK,
-                    SYBILA_MOE_ACT_SWIGLU_CLAMPED, kSwigluLimit, stream);
-                (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T_q) * kHiddenSize * sizeof(float), stream);
-                sybila_moe_mxfp4_grouped_w2_reduce(
-                    sc.moe_inter_bf16, D.w2_fp4, D.w2_scale, sc.moe_sorted, sc.moe_topk_w,
-                    sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_num_tiles, max_tiles,
-                    sc.moe_out_f32, kHiddenSize, moe_inter_l, kDraftTopK, stream);
-            }
+            run_mxfp4_moe_generic(
+                ctx, rank, sc.x_norm, D.router_w, D.router_w_p16, D.router_bias,
+                D.w13_fp4, D.w13_scale, D.w2_fp4, D.w2_scale,
+                T_q, kDraftExperts, kDraftTopK, moe_inter_l, ep_active, stream);
         }
 
         // Seam 2: AR + mHC + next draft attn_norm (or mtp.2.norm on dl == 2)

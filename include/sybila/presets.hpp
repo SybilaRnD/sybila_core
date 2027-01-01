@@ -34,6 +34,7 @@ struct PresetConfig {
 
     std::optional<int>              tp_size;
     std::optional<int>              pp_size;
+    std::optional<int>              ep_size;
     std::optional<std::vector<int>> devices;
     std::optional<int>              spec_k;
     std::optional<int>              max_batch_size;
@@ -71,9 +72,8 @@ struct PresetConfig {
 // Default directories searched for `profiles/<name>.json` (relative to cwd + exe_dir + repo default).
 std::vector<std::string> default_profile_search_dirs(const char* argv0 = nullptr);
 
-// Built-in presets (4 adaptive modes: speed, multiagent, longctx, debug +
-// 6 ready 1-command rack presets: qwen4-live, qwen4-gpu6, nemochonk-live,
-// nemochonk-multiagent, dsv41-speed, dsv41-multiagent).
+// Built-in universal hardware-/path-agnostic mode presets: speed, multiagent, longctx, debug.
+// Model- & deployment-specific profiles (including TP+EP profiles) live under `profiles/<name>.json`.
 std::vector<PresetConfig> builtin_presets();
 
 // Parse a single JSON profile string (supports optional `"extends": "<preset_name>"`).

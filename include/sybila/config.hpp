@@ -396,6 +396,31 @@ inline constexpr StageLayerRange layer_range_for_stage(int num_layers, int pp_si
 }
 
 // ============================================================================
+// Zero-All-to-All Expert Parallelism (TP+EP, DP=1) Partitioning Helpers
+// When ep_size == tp_size (> 1), each rank owns a contiguous slice of
+// [start, start + count) experts with FULL moe_inter_size (identical VRAM/GPU).
+// ============================================================================
+
+struct ExpertRange {
+    int start = 0; // inclusive first global expert id owned by this rank
+    int count = 0; // number of local experts owned by this rank
+
+    constexpr int  end() const noexcept { return start + count; }
+    constexpr bool contains(int eid) const noexcept { return eid >= start && eid < start + count; }
+};
+
+inline constexpr ExpertRange ep_expert_range(int num_experts, int ep_size, int tp_rank) noexcept {
+    if (num_experts <= 0) return {0, 0};
+    if (ep_size <= 1) return {0, num_experts};
+    if (tp_rank < 0 || tp_rank >= ep_size) return {num_experts, 0};
+    const int base  = num_experts / ep_size;
+    const int rem   = num_experts % ep_size;
+    const int start = tp_rank * base + ((tp_rank < rem) ? tp_rank : rem);
+    const int count = base + ((tp_rank < rem) ? 1 : 0);
+    return {start, count};
+}
+
+// ============================================================================
 // Unified Runtime EngineConfig
 // ============================================================================
 
@@ -407,11 +432,16 @@ struct EngineConfig {
 
     int tp_size = 2;                                    // intra-stage TP: 1, 2, 4, or 8
     int pp_size = 1;                                    // pipeline stages: 1, 2, 4, or 8 (pp*tp <= 8)
-    // Safe default device order: never puts live qwen4 GPUs (0,1) or sibling GPU (7) first!
-    std::array<int, kMaxTp> device_ids = {2, 3, 4, 5, 6, 7, 0, 1};
+    int ep_size = 1;                                    // Zero-All-to-All EP: 1 (off) or == tp_size (DP=1)
+    // Default sequential device order (0..kMaxTp-1); overridden by --devices or profile JSON.
+    std::array<int, kMaxTp> device_ids = {0, 1, 2, 3, 4, 5, 6, 7};
 
     int total_ranks() const noexcept {
         return ((pp_size > 0) ? pp_size : 1) * ((tp_size > 0) ? tp_size : 1);
+    }
+
+    bool is_ep_active() const noexcept {
+        return ep_size > 1 && ep_size == tp_size;
     }
 
     int      max_batch_size     = 16;
@@ -438,6 +468,10 @@ struct EngineConfig {
     bool enable_track_a_cumask  = false;                // optional Track-A-v2 CU-masked decode streams
     int  track_a_main_cus       = 96;                   // 96, 88, or 80 when Track-A-v2 is active
     bool enable_hsaco           = true;                 // DSV4.1 optional Level-3 HSACO fast path
+    bool enable_sliding_k       = false;                // Adaptive Wave 21 Sliding-K speculative depth
+    bool enable_ngram_spec      = true;                 // Zero-weight Prompt Lookup N-gram drafter (when spec_k==0)
+    int  ngram_spec_k           = 5;                    // Max N-gram draft lookahead (0..kMaxSpecK)
+    bool adaptive_prefill_chunk = true;                 // Tighten prefill chunk size under active decode for smooth TBT
     bool profile_stages         = false;
     int  burst_steps            = 1;                    // multi-step GPU burst (1..kRingDepth)
 

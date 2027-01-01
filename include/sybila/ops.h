@@ -22,7 +22,7 @@ extern "C" {
 // sybila_core Unified C ABI Kernel Contract (libsybila_kernels.so)
 //
 // Single-Source-of-Truth ABI:
-//   - All 131 kernel entry points are declared from `sybila/detail/ops_registry.def`
+//   - All 137 kernel entry points are declared from `sybila/detail/ops_registry.def`
 //     across 11 domains (comm, gemm, moe, norm, sampling, gdp, dsa, gdn, qsa,
 //     mla, vision) and dispatched at runtime via a 3-tier OpTable:
 //       Tier 0: generic/  (portable pure HIP, Wave32/64, any GPU)
@@ -129,8 +129,33 @@ typedef struct SybilaPleTablePtrs {
 } SybilaPleTablePtrs;
 
 // ----------------------------------------------------------------------------
-// Section 2: Generated C ABI Kernel Entry Points (11 Domains, 131 Ops)
+// Section 2: Generated C ABI Kernel Entry Points (11 Domains, 137 Ops)
 // Full per-domain signatures live in `include/sybila/detail/ops_registry.def`.
+//
+// Key Behavioral Contracts:
+//   - sybila_apply_vocab_bitmask_and_bias:
+//       * Row `row_idx` maps to `slot = req_slots ? req_slots[row_idx / rows_per_req] : (row_idx / rows_per_req)`.
+//       * When `vocab_bitmask_u32 != nullptr && bitmask_words_per_req > 0`, bit `v` of
+//         `vocab_bitmask_u32[slot * bitmask_words_per_req + (v >> 5)]` must be 1 to keep
+//         token `v`; bit 0 sets `full_logits_f32[row_idx * vocab_size + v] = -INFINITY`.
+//         For unmasked slots in a mixed batch, caller populates all-1s (`0xFFFFFFFFu`) words.
+//       * Sparse bias runs after bitmasking and skips logits equal to `-INFINITY` or NaN.
+//   - sybila_compute_token_logprobs:
+//       * Exact IEEE-754 FP32 log-softmax (`row_max` + FP64-accumulated `log(sum exp)`),
+//         NaN/Inf-safe (handles `-INFINITY` masked logits cleanly).
+//       * `top_k` is clamped to `[0..20]`; writes descending `(id, logprob)` pairs with
+//         deterministic lowest-token-id tie-break and row stride `min(top_k, 20)`.
+//   - sybila_moe_plan_groups_ep & EP `eid < 0` / Grouped MoE contracts:
+//       * Filters global `topk_ids` to `[ep_exp_start, ep_exp_start + ep_exp_count)`:
+//         writes local IDs (`eid - ep_exp_start` or `-1`) when `local_topk_ids_out != nullptr`,
+//         and plans grouped local-expert tiles when `exp_counts != nullptr` (`*num_tiles_out = 0`
+//         when 0 local slots match).
+//       * Decode `moe_mxfp4_w1`/`w2_reduce` and `moe_fp8_g1_swiglu`/`g2_reduce` skip `eid < 0`
+//         without reading expert weights and always write `0.0f` to `out_f32[t, :]` when a token
+//         has zero local experts.
+//       * Grouped `moe_mxfp4_grouped_w2_reduce` and `moe_fp8_grouped_g2_reduce` accumulate via
+//         atomicAdd; caller MUST `hipMemsetAsync(out_f32, 0, ...)` beforehand, and `num_tiles == 0`
+//         is guaranteed to be a clean no-op.
 // ----------------------------------------------------------------------------
 
 #define SYBILA_DECL_C_OP(domain, slot, ret, params, args) \

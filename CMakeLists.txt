@@ -429,6 +429,8 @@ set(SYBILA_CPU_CORE_CANDIDATES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/radix_prefix_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/shm_arc_offload.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/arch_detect.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/sliding_k.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/ngram_spec.cpp
 )
 
 set(SYBILA_CPU_CORE_SRCS "")
@@ -458,6 +460,8 @@ set(SYBILA_REQUIRED_GPU_CORE_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/paged_kv_pool.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/radix_prefix_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/shm_arc_offload.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/sliding_k.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/ngram_spec.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/unified_graph.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/scheduler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/sybila_engine.cpp
@@ -472,6 +476,7 @@ set(SYBILA_OPTIONAL_CORE_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tokenizer_tiktoken.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tokenizer_hf_bpe.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/chat_tools.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/grammar.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/presets.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/vision_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/pixtral_vit.cpp
@@ -558,6 +563,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_frontend_cpu.cpp")
         src/frontend/tokenizer_tiktoken.cpp
         src/frontend/tokenizer_hf_bpe.cpp
         src/frontend/chat_tools.cpp
+        src/frontend/grammar.cpp
         src/frontend/presets.cpp
         src/vision/vision_cache.cpp)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${fsrc}")
@@ -575,6 +581,66 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_frontend_cpu.cpp")
         target_link_libraries(test_frontend_cpu PRIVATE sybila_cpu_core)
     else()
         target_link_libraries(test_frontend_cpu PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_grammar_cpu.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/grammar.cpp")
+    add_executable(test_grammar_cpu
+        tests/test_grammar_cpu.cpp
+        src/frontend/grammar.cpp
+    )
+    target_compile_options(test_grammar_cpu PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter -fno-fast-math)
+    target_include_directories(test_grammar_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    )
+    if(TARGET sybila_cpu_core)
+        target_link_libraries(test_grammar_cpu PRIVATE sybila_cpu_core)
+    else()
+        target_link_libraries(test_grammar_cpu PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spec_metrics_cpu.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/sliding_k.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/ngram_spec.cpp")
+    add_executable(test_spec_metrics_cpu
+        tests/test_spec_metrics_cpu.cpp
+        src/engine/sliding_k.cpp
+        src/engine/ngram_spec.cpp
+    )
+    target_compile_options(test_spec_metrics_cpu PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter -fno-fast-math)
+    target_include_directories(test_spec_metrics_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(test_spec_metrics_cpu PRIVATE Threads::Threads)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_protocols_cpu.cpp")
+    set(PROTOCOLS_CPU_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_protocols_cpu.cpp)
+    foreach(psrc
+        src/frontend/chat_tools.cpp
+        src/frontend/tokenizer_tekken.cpp
+        src/frontend/tokenizer_tiktoken.cpp
+        src/frontend/tokenizer_hf_bpe.cpp)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${psrc}")
+            list(APPEND PROTOCOLS_CPU_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/${psrc}")
+        endif()
+    endforeach()
+    add_executable(test_protocols_cpu ${PROTOCOLS_CPU_SRCS})
+    target_compile_options(test_protocols_cpu PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter -fno-fast-math)
+    target_include_directories(test_protocols_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    )
+    if(TARGET sybila_cpu_core)
+        target_link_libraries(test_protocols_cpu PRIVATE sybila_cpu_core)
+    else()
+        target_link_libraries(test_protocols_cpu PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     endif()
 endif()
 

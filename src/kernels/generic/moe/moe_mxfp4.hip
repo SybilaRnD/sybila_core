@@ -381,6 +381,142 @@ __global__ void moe_plan_scatter_kernel(
     }
 }
 
+__global__ __launch_bounds__(256)
+void moe_plan_ep_filter_only_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int32_t total_slots,
+    int32_t ep_exp_start,
+    int32_t ep_exp_count,
+    int32_t* __restrict__ local_topk_ids_out
+) {
+    const int32_t stride = int32_t(gridDim.x) * 256;
+    for (int32_t i = int32_t(blockIdx.x) * 256 + int32_t(threadIdx.x); i < total_slots; i += stride) {
+        const int32_t eid = topk_ids[i];
+        int32_t le = -1;
+        if (ep_exp_start >= 0 && ep_exp_count > 0 && eid >= ep_exp_start) {
+            const int32_t rel = eid - ep_exp_start;
+            if (rel < ep_exp_count) le = rel;
+        }
+        local_topk_ids_out[i] = le;
+    }
+}
+
+__global__ __launch_bounds__(512)
+void moe_plan_groups_ep_512_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int32_t total_slots,
+    int32_t ep_exp_start,
+    int32_t ep_exp_count,
+    int32_t* __restrict__ local_topk_ids_out,
+    int32_t* __restrict__ exp_counts,
+    int32_t* __restrict__ exp_offsets,
+    int32_t* __restrict__ sorted_slots,
+    int32_t* __restrict__ tile_exp_id,
+    int32_t* __restrict__ tile_start,
+    int32_t* __restrict__ tile_count,
+    int32_t* __restrict__ num_tiles_out,
+    int32_t tile_m
+) {
+    const int tid = int(threadIdx.x);
+    __shared__ int32_t s_cnt[512];
+    __shared__ int32_t s_cur[512];
+    __shared__ int32_t s_wsums[kWavesPerBlock<512>];
+
+    s_cnt[tid] = 0;
+    __syncthreads();
+    for (int i = tid; i < total_slots; i += 512) {
+        const int32_t eid = topk_ids[i];
+        if (eid >= ep_exp_start) {
+            const int32_t rel = eid - ep_exp_start;
+            if (rel < ep_exp_count) atomicAdd(&s_cnt[rel], 1);
+        }
+    }
+    __syncthreads();
+
+    const int cnt = (tid < ep_exp_count) ? s_cnt[tid] : 0;
+    int32_t total_valid = 0;
+    const int off = block_scan_exclusive_i32<512>(cnt, s_wsums, total_valid);
+
+    const int n_tiles_e = (cnt > 0) ? ((cnt + tile_m - 1) / tile_m) : 0;
+    int32_t total_tiles = 0;
+    const int tile_base = block_scan_exclusive_i32<512>(n_tiles_e, s_wsums, total_tiles);
+
+    if (tid < ep_exp_count) {
+        exp_counts[tid]  = cnt;
+        exp_offsets[tid] = off;
+        s_cur[tid]       = off;
+        for (int t = 0; t < n_tiles_e; ++t) {
+            const int idx = tile_base + t;
+            const int rem = cnt - t * tile_m;
+            tile_exp_id[idx] = tid;
+            tile_start[idx]  = off + t * tile_m;
+            tile_count[idx]  = (rem < tile_m) ? rem : tile_m;
+        }
+    }
+    if (tid == 0) {
+        exp_offsets[ep_exp_count] = total_valid;
+        num_tiles_out[0]          = total_tiles;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < total_slots; i += 512) {
+        const int32_t eid = topk_ids[i];
+        int32_t le = -1;
+        if (eid >= ep_exp_start) {
+            const int32_t rel = eid - ep_exp_start;
+            if (rel < ep_exp_count) le = rel;
+        }
+        if (local_topk_ids_out != nullptr) local_topk_ids_out[i] = le;
+        if (le >= 0) {
+            const int pos = atomicAdd(&s_cur[le], 1);
+            sorted_slots[pos] = i;
+        }
+    }
+}
+
+__global__ void moe_plan_ep_histogram_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int32_t total_slots,
+    int32_t ep_exp_start,
+    int32_t ep_exp_count,
+    int32_t* __restrict__ exp_counts
+) {
+    const int i = int(blockIdx.x) * blockDim.x + int(threadIdx.x);
+    if (i < total_slots) {
+        const int32_t eid = topk_ids[i];
+        if (eid >= ep_exp_start) {
+            const int32_t rel = eid - ep_exp_start;
+            if (rel < ep_exp_count) atomicAdd(&exp_counts[rel], 1);
+        }
+    }
+}
+
+__global__ void moe_plan_ep_scatter_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int32_t total_slots,
+    int32_t ep_exp_start,
+    int32_t ep_exp_count,
+    int32_t* __restrict__ local_topk_ids_out,
+    const int32_t* __restrict__ exp_offsets,
+    int32_t* __restrict__ exp_cursors,
+    int32_t* __restrict__ sorted_slots
+) {
+    const int slot = int(blockIdx.x) * blockDim.x + int(threadIdx.x);
+    if (slot < total_slots) {
+        const int32_t eid = topk_ids[slot];
+        int32_t le = -1;
+        if (eid >= ep_exp_start) {
+            const int32_t rel = eid - ep_exp_start;
+            if (rel < ep_exp_count) le = rel;
+        }
+        if (local_topk_ids_out != nullptr) local_topk_ids_out[slot] = le;
+        if (le >= 0) {
+            const int32_t pos = exp_offsets[le] + atomicAdd(&exp_cursors[le], 1);
+            sorted_slots[pos] = slot;
+        }
+    }
+}
+
 // ============================================================================
 // 3. MXFP4 Block-32 Dot Helper (16 bytes = 32 nibbles, exact E2M1 + UE8M0)
 // ============================================================================
@@ -649,6 +785,8 @@ void moe_mxfp4_grouped_w1_kernel(
 
 // ============================================================================
 // 7. Grouped MXFP4 W2 + Weighted Atomic Reduce
+//    NOTE: Caller MUST hipMemsetAsync(out_f32, 0, ...) beforehand.
+//    num_tiles_dev[0] == 0 is a guaranteed clean no-op (EP zero-match safe).
 // ============================================================================
 __global__ __launch_bounds__(256)
 void moe_mxfp4_grouped_w2_reduce_kernel(
@@ -733,7 +871,7 @@ void moe_mxfp4_grouped_w2_reduce_kernel(
 } // namespace
 
 // ============================================================================
-// Public Generic Entry Points (7 ops)
+// Public Generic Entry Points (8 ops)
 // ============================================================================
 
 void sybila_moe_router_topk(
@@ -822,6 +960,77 @@ void sybila_moe_plan_groups(
         exp_counts, exp_offsets, tile_exp_id, tile_start, tile_count, num_tiles_out, num_experts, tm);
     moe_plan_scatter_kernel<<<s_blocks, 256, 0, stream>>>(
         topk_ids, total_slots, num_experts, exp_offsets, exp_counts, sorted_slots);
+}
+
+void sybila_moe_plan_groups_ep(
+    const int32_t* topk_ids,
+    int32_t        num_tokens,
+    int32_t        topk,
+    int32_t        ep_exp_start,
+    int32_t        ep_exp_count,
+    int32_t*       local_topk_ids_out,
+    int32_t*       exp_counts,
+    int32_t*       exp_offsets,
+    int32_t*       sorted_slots,
+    int32_t*       tile_exp_id,
+    int32_t*       tile_start,
+    int32_t*       tile_count,
+    int32_t*       num_tiles_out,
+    int32_t        tile_m,
+    hipStream_t    stream
+) {
+    if (topk_ids == nullptr || num_tokens <= 0 || topk <= 0) {
+        if (num_tiles_out != nullptr) (void)hipMemsetAsync(num_tiles_out, 0, sizeof(int32_t), stream);
+        return;
+    }
+    const int64_t total_slots_i64 = int64_t(num_tokens) * int64_t(topk);
+    if (total_slots_i64 <= 0 || total_slots_i64 > 0x7FFFFFFFLL) return;
+    const int32_t total_slots = static_cast<int32_t>(total_slots_i64);
+
+    if (ep_exp_start < 0 || ep_exp_count <= 0) {
+        if (local_topk_ids_out != nullptr) {
+            const int32_t blocks = (total_slots + 255) / 256;
+            const unsigned gx = static_cast<unsigned>((blocks < 65535) ? blocks : 65535);
+            moe_plan_ep_filter_only_kernel<<<gx, 256, 0, stream>>>(
+                topk_ids, total_slots, ep_exp_start, ep_exp_count, local_topk_ids_out);
+        }
+        if (num_tiles_out != nullptr) (void)hipMemsetAsync(num_tiles_out, 0, sizeof(int32_t), stream);
+        return;
+    }
+
+    const bool do_plan = (exp_counts != nullptr && exp_offsets != nullptr &&
+                          sorted_slots != nullptr && tile_exp_id != nullptr &&
+                          tile_start != nullptr && tile_count != nullptr &&
+                          num_tiles_out != nullptr);
+    if (!do_plan) {
+        if (local_topk_ids_out != nullptr) {
+            const int32_t blocks = (total_slots + 255) / 256;
+            const unsigned gx = static_cast<unsigned>((blocks < 65535) ? blocks : 65535);
+            moe_plan_ep_filter_only_kernel<<<gx, 256, 0, stream>>>(
+                topk_ids, total_slots, ep_exp_start, ep_exp_count, local_topk_ids_out);
+        }
+        return;
+    }
+
+    const int32_t tm = (tile_m <= 0) ? 16 : ((tile_m > 32) ? 32 : tile_m);
+    if (ep_exp_count <= 512) {
+        moe_plan_groups_ep_512_kernel<<<1, 512, 0, stream>>>(
+            topk_ids, total_slots, ep_exp_start, ep_exp_count, local_topk_ids_out,
+            exp_counts, exp_offsets, sorted_slots,
+            tile_exp_id, tile_start, tile_count, num_tiles_out, tm);
+        return;
+    }
+
+    const unsigned z_blocks = static_cast<unsigned>((ep_exp_count + 255) / 256);
+    const unsigned s_blocks = static_cast<unsigned>((total_slots + 255) / 256);
+    moe_plan_zero_counts_kernel<<<z_blocks, 256, 0, stream>>>(exp_counts, ep_exp_count, num_tiles_out);
+    moe_plan_ep_histogram_kernel<<<s_blocks, 256, 0, stream>>>(
+        topk_ids, total_slots, ep_exp_start, ep_exp_count, exp_counts);
+    moe_plan_prefix_large_kernel<<<1, 1, 0, stream>>>(
+        exp_counts, exp_offsets, tile_exp_id, tile_start, tile_count, num_tiles_out, ep_exp_count, tm);
+    moe_plan_ep_scatter_kernel<<<s_blocks, 256, 0, stream>>>(
+        topk_ids, total_slots, ep_exp_start, ep_exp_count, local_topk_ids_out,
+        exp_offsets, exp_counts, sorted_slots);
 }
 
 void sybila_moe_mxfp4_w1(

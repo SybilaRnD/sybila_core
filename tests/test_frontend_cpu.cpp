@@ -1,6 +1,7 @@
 #include "runtime/mini_json.hpp"
 #include "sybila/chat_tools.hpp"
 #include "sybila/config.hpp"
+#include "sybila/grammar.hpp"
 #include "sybila/presets.hpp"
 #include "sybila/server.hpp"
 #include "sybila/tokenizer.hpp"
@@ -60,7 +61,7 @@ int main() {
     // TEST 1: Tekken v15 Tokenizer (Exact 145/145 mistral_common Parity!)
     // ========================================================================
     std::printf("[TEST 1] TekkenTokenizer v15 load, auto-detect, golden IDs, Unicode & roundtrip ...\n");
-    {
+    if (file_exists(nc_dir + "/tekken.json")) {
         auto auto_tok = ITokenizer::load_from_dir(nc_dir);
         CHECK(auto_tok != nullptr);
         CHECK(auto_tok->is_loaded());
@@ -261,6 +262,8 @@ int main() {
             (void)sp->finish();
             CHECK(saw_opening_args);
         }
+    } else {
+        std::printf("  (skipping NemoChonk checkpoint load: %s not found)\n", nc_dir.c_str());
     }
 
     // ========================================================================
@@ -871,22 +874,28 @@ int main() {
     // ========================================================================
     std::printf("[TEST 8] Inference presets (--preset, --profile-file, --list-presets, PPxTP & CLI precedence) ...\n");
     {
-        // 8a. All 10 built-in presets present & well-formed
+        // 8a. Only the 4 universal hardware-/path-agnostic built-in modes live in C++
         auto builtins = builtin_presets();
-        CHECK_EQ(builtins.size(), 10u);
+        CHECK_EQ(builtins.size(), 4u);
+        for (const auto& bp : builtins) {
+            CHECK(bp.is_adaptive_mode);
+            CHECK(!bp.model_dir.has_value());
+            CHECK(!bp.devices.has_value());
+        }
 
         const std::vector<std::string> prof_dirs = {"profiles", "../profiles"};
         auto all_p = list_all_presets(prof_dirs);
-        CHECK(all_p.size() >= 10u);
+        CHECK_EQ(all_p.size(), 14u);
         const std::string tbl = format_presets_table(all_p);
         for (const char* expected_name : {
                  "speed", "multiagent", "longctx", "debug",
-                 "qwen4-live", "qwen4-gpu6", "nemochonk-live",
-                 "nemochonk-multiagent", "dsv41-speed", "dsv41-multiagent"}) {
+                 "qwen4-live", "qwen4-gpu6", "qwen4-ep2",
+                 "nemochonk-live", "nemochonk-multiagent", "nemochonk-ep2", "nemochonk-ep4",
+                 "dsv41-speed", "dsv41-multiagent", "dsv41-ep8"}) {
             CHECK(tbl.find(expected_name) != std::string::npos);
         }
 
-        // 8b. Verify all 6 rack JSON profile files load cleanly if present
+        // 8b. Verify all 6 rack JSON profile files + 4 portable EP JSON profiles load cleanly via profiles/
         const char* rack_files[] = {
             "qwen4-live.json", "qwen4-gpu6.json", "nemochonk-live.json",
             "nemochonk-multiagent.json", "dsv41-speed.json", "dsv41-multiagent.json"
@@ -902,6 +911,17 @@ int main() {
                 CHECK(p.model_dir.has_value() && !p.model_dir->empty());
                 CHECK(p.tp_size.has_value() && p.pp_size.has_value());
             }
+        }
+        struct EpExpect { const char* name; int tp_ep; };
+        for (const EpExpect& ex : std::vector<EpExpect>{
+                 {"qwen4-ep2", 2}, {"nemochonk-ep2", 2}, {"nemochonk-ep4", 4}, {"dsv41-ep8", 8}}) {
+            PresetConfig p;
+            std::string perr;
+            CHECK(resolve_preset(ex.name, p, &perr, prof_dirs));
+            CHECK(p.tp_size.has_value() && *p.tp_size == ex.tp_ep);
+            CHECK(p.ep_size.has_value() && *p.ep_size == ex.tp_ep);
+            CHECK(!p.model_dir.has_value());
+            CHECK(!p.devices.has_value());
         }
 
         // 8c. Adaptive mode family + VRAM adaptation (64 GiB MI250 vs 192 GiB MI300X)
@@ -1074,11 +1094,12 @@ int main() {
             std::printf("[TEST 9] Default sampling (generation_config.json, family defaults, CLI & request overrides) ...\n");
             server::ServerOpts empty_opts;
 
-            // (a) Real Qwen4 generation_config.json on rack
+            // (a) Real Qwen4 generation_config.json on rack (falls back to kQwen4 family defaults off-rack)
+            const bool has_q4_gencfg = file_exists(qwen4_dir + "/generation_config.json");
             bool from_cfg = false;
             SamplingParams sp_q4 = server::resolve_default_sampling(
                 ModelFamily::kQwen4, qwen4_dir, empty_opts, &from_cfg);
-            CHECK(from_cfg);
+            if (has_q4_gencfg) CHECK(from_cfg);
             CHECK(std::fabs(sp_q4.temperature - 1.0f) < 1e-6f);
             CHECK(std::fabs(sp_q4.top_p - 0.95f) < 1e-6f);
             CHECK_EQ(sp_q4.top_k, 20);
@@ -1129,7 +1150,7 @@ int main() {
                             cli_opts, lp, hp, perr));
             SamplingParams sp_cli = server::resolve_default_sampling(
                 ModelFamily::kQwen4, qwen4_dir, cli_opts, &from_cfg);
-            CHECK(from_cfg);
+            if (has_q4_gencfg) CHECK(from_cfg);
             CHECK(std::fabs(sp_cli.temperature - 0.65f) < 1e-5f);
             CHECK(std::fabs(sp_cli.top_p - 0.9f) < 1e-5f);
             CHECK_EQ(sp_cli.top_k, 40);
@@ -1239,12 +1260,13 @@ int main() {
             CHECK(!parse_preset_json(R"({"devices":"0,abc"})", p, &perr, {cyc_dir}));
             std::filesystem::remove_all(cyc_dir, ec);
 
+            const std::vector<std::string> pdirs_10e = {"profiles", "../profiles"};
             std::vector<std::string> bad_args = {"sybila_server", "--preset", "qwen4-live", "--cpu-offload-gib", "1e30"};
             std::vector<char*> argv;
             for (auto& a : bad_args) argv.push_back(a.data());
             server::ServerOpts opts;
             bool lp = false, hp = false;
-            CHECK(!server::parse_server_args(static_cast<int>(argv.size()), argv.data(), opts, lp, hp, &perr, 8, {}, false));
+            CHECK(!server::parse_server_args(static_cast<int>(argv.size()), argv.data(), opts, lp, hp, &perr, 8, pdirs_10e, false));
 
             // 10e-2: kernel_backend preset + CLI override precedence
             PresetConfig pk;
@@ -1254,7 +1276,7 @@ int main() {
             std::vector<char*> kb_argv;
             for (auto& a : kb_args) kb_argv.push_back(a.data());
             server::ServerOpts kb_opts;
-            CHECK(server::parse_server_args(static_cast<int>(kb_argv.size()), kb_argv.data(), kb_opts, lp, hp, &perr, 8, {}, false));
+            CHECK(server::parse_server_args(static_cast<int>(kb_argv.size()), kb_argv.data(), kb_opts, lp, hp, &perr, 8, pdirs_10e, false));
             CHECK(kb_opts.kernel_backend == "generic");
         }
 
@@ -2077,6 +2099,350 @@ int main() {
                     CHECK_EQ(sp3->parsed_calls()[0].arguments, std::string("{\"msg\":\"hi [THINK]x[/THINK]\"}"));
                 }
             }
+        }
+    }
+
+    // ========================================================================
+    // TEST 14: Wave 2 Server Features (logit_bias, logprobs, n/priority, CLI EP/SlidingK/Ngram,
+    //          x-api-key auth, query params, grammar spec builder, logprobs JSON & cached_tokens!)
+    // ========================================================================
+    std::printf("[TEST 14] Wave 2 Server Features (logit_bias, logprobs, n/priority, EP/SlidingK/Ngram CLI, x-api-key, grammar, logprobs JSON) ...\n");
+    {
+        auto parse_j = [](std::string_view sv, json::JsonValue& out) {
+            return json::parse(sv.data(), sv.size(), out);
+        };
+
+        // 14a. logit_bias parsing & strict validation
+        {
+            json::JsonValue jv;
+            std::string err;
+            SamplingParams sp;
+            CHECK(parse_j(R"({"logit_bias":{"42":-100,"0":1.5,"100":100}})", jv));
+            CHECK(server::parse_sampling_params(jv, sp, err, 500));
+            CHECK_EQ(sp.logit_bias.size(), 3u);
+            CHECK_EQ(sp.logit_bias[0].first, 0);
+            CHECK(std::fabs(sp.logit_bias[0].second - 1.5f) < 1e-5f);
+            CHECK_EQ(sp.logit_bias[1].first, 42);
+            CHECK(std::fabs(sp.logit_bias[1].second - (-100.0f)) < 1e-5f);
+            CHECK_EQ(sp.logit_bias[2].first, 100);
+            CHECK(std::fabs(sp.logit_bias[2].second - 100.0f) < 1e-5f);
+            CHECK(sp.needs_full_logits());
+
+            // Out-of-bounds token ID, non-integer key, out-of-range bias, >256 entries, non-object
+            for (const char* bad : {
+                     R"({"logit_bias":{"500":1.0}})",
+                     R"({"logit_bias":{"-1":1.0}})",
+                     R"({"logit_bias":{"abc":1.0}})",
+                     R"({"logit_bias":{"10":100.5}})",
+                     R"({"logit_bias":{"10":-100.5}})",
+                     R"({"logit_bias":{"10":1e100}})",
+                     R"({"logit_bias":{"10":"5"}})",
+                     R"({"logit_bias":[1,2,3]})"}) {
+                json::JsonValue jb;
+                SamplingParams sp_bad;
+                CHECK(parse_j(bad, jb));
+                CHECK(!server::parse_sampling_params(jb, sp_bad, err, 500));
+            }
+            // 257 entries must be rejected (> 256 cap)
+            std::string big_bias = "{\"logit_bias\":{";
+            for (int i = 0; i < 257; ++i) {
+                if (i > 0) big_bias.push_back(',');
+                big_bias += "\"" + std::to_string(i) + "\":1.0";
+            }
+            big_bias += "}}";
+            json::JsonValue jbig;
+            SamplingParams sp_big;
+            CHECK(parse_j(big_bias, jbig));
+            CHECK(!server::parse_sampling_params(jbig, sp_big, err, 500));
+        }
+
+        // 14b. logprobs, top_logprobs, prompt_logprobs, echo_logprobs
+        {
+            json::JsonValue jv;
+            std::string err;
+
+            SamplingParams sp1;
+            CHECK(parse_j(R"({"logprobs":true,"top_logprobs":5})", jv));
+            CHECK(server::parse_sampling_params(jv, sp1, err, 1000));
+            CHECK(sp1.logprobs);
+            CHECK_EQ(sp1.top_logprobs, 5);
+            CHECK(sp1.needs_full_logits());
+
+            // top_logprobs > 0 implies logprobs = true
+            SamplingParams sp2;
+            CHECK(parse_j(R"({"top_logprobs":20})", jv));
+            CHECK(server::parse_sampling_params(jv, sp2, err, 1000));
+            CHECK(sp2.logprobs);
+            CHECK_EQ(sp2.top_logprobs, 20);
+
+            // Legacy integer logprobs 0..5
+            SamplingParams sp3;
+            CHECK(parse_j(R"({"logprobs":5})", jv));
+            CHECK(server::parse_sampling_params(jv, sp3, err, 1000));
+            CHECK(sp3.logprobs);
+            CHECK_EQ(sp3.top_logprobs, 5);
+
+            SamplingParams sp3z;
+            CHECK(parse_j(R"({"logprobs":0})", jv));
+            CHECK(server::parse_sampling_params(jv, sp3z, err, 1000));
+            CHECK(!sp3z.logprobs);
+
+            // prompt_logprobs / echo_logprobs
+            SamplingParams sp4, sp5;
+            CHECK(parse_j(R"({"prompt_logprobs":true})", jv));
+            CHECK(server::parse_sampling_params(jv, sp4, err, 1000));
+            CHECK(sp4.prompt_logprobs);
+            CHECK(parse_j(R"({"echo_logprobs":true})", jv));
+            CHECK(server::parse_sampling_params(jv, sp5, err, 1000));
+            CHECK(sp5.prompt_logprobs);
+
+            // Invalid bounds rejected
+            for (const char* bad : {
+                     R"({"top_logprobs":21})",
+                     R"({"top_logprobs":-1})",
+                     R"({"top_logprobs":"5"})",
+                     R"({"logprobs":6})",
+                     R"({"logprobs":-1})",
+                     R"({"logprobs":"true"})",
+                     R"({"prompt_logprobs":1})",
+                     R"({"echo_logprobs":"yes"})"}) {
+                json::JsonValue jb;
+                SamplingParams sp_bad;
+                CHECK(parse_j(bad, jb));
+                CHECK(!server::parse_sampling_params(jb, sp_bad, err, 1000));
+            }
+        }
+
+        // 14c. n (Best-of-N: 1..8) and priority (clamped -100..100)
+        {
+            json::JsonValue jv;
+            std::string err;
+            int n_val = 0, prio = 0;
+
+            CHECK(parse_j(R"({})", jv));
+            CHECK(server::parse_request_n(jv, n_val, err) && n_val == 1);
+            CHECK(server::parse_request_priority(jv, prio, err) && prio == 0);
+
+            CHECK(parse_j(R"({"n":8,"priority":50})", jv));
+            CHECK(server::parse_request_n(jv, n_val, err) && n_val == 8);
+            CHECK(server::parse_request_priority(jv, prio, err) && prio == 50);
+
+            CHECK(parse_j(R"({"priority":999})", jv));
+            CHECK(server::parse_request_priority(jv, prio, err) && prio == 100);
+            CHECK(parse_j(R"({"priority":-999})", jv));
+            CHECK(server::parse_request_priority(jv, prio, err) && prio == -100);
+
+            for (const char* bad_n : {R"({"n":0})", R"({"n":-2})", R"({"n":9})", R"({"n":1.5})", R"({"n":"2"})"}) {
+                json::JsonValue jb;
+                CHECK(parse_j(bad_n, jb));
+                CHECK(!server::parse_request_n(jb, n_val, err));
+            }
+            for (const char* bad_p : {R"({"priority":"high"})", R"({"priority":1.5})", R"({"priority":true})"}) {
+                json::JsonValue jb;
+                CHECK(parse_j(bad_p, jb));
+                CHECK(!server::parse_request_priority(jb, prio, err));
+            }
+        }
+
+        // 14d. New CLI flags: --ep, --sliding-k, --ngram-spec, --ngram-k, --adaptive-chunk, --no-grammar
+        {
+            const std::vector<std::string> pdirs = {"profiles", "../profiles"};
+            auto run_cli = [&](std::vector<std::string> args, server::ServerOpts& opts, std::string& perr) -> bool {
+                std::vector<char*> argv;
+                for (auto& s : args) argv.push_back(s.data());
+                bool lp = false, hp = false;
+                return server::parse_server_args(
+                    static_cast<int>(argv.size()), argv.data(), opts, lp, hp,
+                    &perr, 8, pdirs, /*read_env_api_key=*/false);
+            };
+
+            server::ServerOpts o1;
+            std::string perr;
+            CHECK(run_cli({"sybila_server", "--model", "/tmp/m", "--tp", "4", "--ep", "4",
+                           "--sliding-k", "--no-ngram-spec", "--ngram-k", "7",
+                           "--no-adaptive-chunk", "--no-grammar"}, o1, perr));
+            CHECK_EQ(o1.tp_size, 4);
+            CHECK_EQ(o1.ep_size, 4);
+            CHECK(o1.enable_sliding_k);
+            CHECK(!o1.enable_ngram_spec);
+            CHECK_EQ(o1.ngram_spec_k, 7);
+            CHECK(!o1.adaptive_prefill_chunk);
+            CHECK(!o1.enable_grammar);
+
+            // Portable EP preset + explicit --model works without hardcoded paths!
+            server::ServerOpts o_ep;
+            CHECK(run_cli({"sybila_server", "--preset", "nemochonk-ep4", "--model", "/tmp/any_model"}, o_ep, perr));
+            CHECK_EQ(o_ep.tp_size, 4);
+            CHECK_EQ(o_ep.ep_size, 4);
+            CHECK_EQ(o_ep.model_dir, std::string("/tmp/any_model"));
+
+            // Invalid --ep != --tp, invalid --ep value, invalid --ngram-k rejected!
+            server::ServerOpts o_bad;
+            CHECK(!run_cli({"sybila_server", "--model", "/tmp/m", "--tp", "4", "--ep", "2"}, o_bad, perr));
+            CHECK(!run_cli({"sybila_server", "--model", "/tmp/m", "--tp", "2", "--ep", "3"}, o_bad, perr));
+            CHECK(!run_cli({"sybila_server", "--model", "/tmp/m", "--ngram-k", "11"}, o_bad, perr));
+        }
+
+        // 14e. check_server_auth (Bearer OR x-api-key) + parse_query_string_param
+        {
+            std::unordered_map<std::string, std::string> h;
+            CHECK(server::check_server_auth(h, ""));
+            CHECK(!server::check_server_auth(h, "top-secret"));
+            h["x-api-key"] = "wrong";
+            CHECK(!server::check_server_auth(h, "top-secret"));
+            h["x-api-key"] = "  top-secret  ";
+            CHECK(server::check_server_auth(h, "top-secret"));
+            h.clear();
+            h["authorization"] = "Bearer top-secret";
+            CHECK(server::check_server_auth(h, "top-secret"));
+
+            auto p1 = server::parse_query_string_param("/admin/sleep?level=1", "level");
+            CHECK(p1.has_value() && *p1 == "1");
+            auto p2 = server::parse_query_string_param("/admin/sleep?foo=bar&level=2", "level");
+            CHECK(p2.has_value() && *p2 == "2");
+            auto p3 = server::parse_query_string_param("/admin/sleep", "level");
+            CHECK(!p3.has_value());
+            auto p4 = server::parse_query_string_param("/admin/sleep?level=1%0aBad", "level");
+            CHECK(!p4.has_value()); // CTL rejected!
+        }
+
+        // 14f. build_grammar_spec_from_request + CompiledGrammar::compile end-to-end
+        {
+            std::string err;
+            json::JsonValue jv;
+            proto::ChatRenderOptions ropts;
+            grammar::GrammarSpec spec;
+
+            // json_object
+            CHECK(parse_j(R"({"response_format":{"type":"json_object"}})", jv));
+            CHECK(server::parse_chat_render_options(jv, ModelFamily::kQwen4, ropts, err));
+            CHECK(server::build_grammar_spec_from_request(jv, ModelFamily::kQwen4, ropts, spec, err));
+            CHECK_EQ(spec.kind, grammar::GrammarKind::kJsonObject);
+            CHECK(grammar::CompiledGrammar::compile(spec, &err) != nullptr);
+
+            // json_schema
+            CHECK(parse_j(R"({"response_format":{"type":"json_schema","json_schema":{"name":"pt","schema":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}}}})", jv));
+            CHECK(server::parse_chat_render_options(jv, ModelFamily::kNemoChonk, ropts, err));
+            CHECK(server::build_grammar_spec_from_request(jv, ModelFamily::kNemoChonk, ropts, spec, err));
+            CHECK_EQ(spec.kind, grammar::GrammarKind::kJsonSchema);
+            CHECK(grammar::CompiledGrammar::compile(spec, &err) != nullptr);
+
+            // guided_regex
+            CHECK(parse_j(R"({"guided_regex":"^[0-9]{4}-[0-9]{2}$"})", jv));
+            CHECK(server::parse_chat_render_options(jv, ModelFamily::kDsv41, ropts, err));
+            CHECK(server::build_grammar_spec_from_request(jv, ModelFamily::kDsv41, ropts, spec, err));
+            CHECK_EQ(spec.kind, grammar::GrammarKind::kRegex);
+            CHECK(grammar::CompiledGrammar::compile(spec, &err) != nullptr);
+
+            // tool_choice="required" on NemoChonk -> [TOOL_CALLS] ... [ARGS]
+            CHECK(parse_j(R"({"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"required"})", jv));
+            CHECK(server::parse_chat_render_options(jv, ModelFamily::kNemoChonk, ropts, err));
+            CHECK(server::build_grammar_spec_from_request(jv, ModelFamily::kNemoChonk, ropts, spec, err));
+            CHECK_EQ(spec.kind, grammar::GrammarKind::kToolCall);
+            CHECK_EQ(spec.tool_call_prefix, std::string("[TOOL_CALLS]"));
+            CHECK_EQ(spec.tool_args_prefix, std::string("[ARGS]"));
+            CHECK(grammar::CompiledGrammar::compile(spec, &err) != nullptr);
+
+            // Forced specific tool on Qwen4 -> <tool_call>...</tool_call>
+            CHECK(parse_j(R"({"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"tool_choice":{"type":"function","function":{"name":"get_weather"}}})", jv));
+            CHECK(server::parse_chat_render_options(jv, ModelFamily::kQwen4, ropts, err));
+            CHECK(server::build_grammar_spec_from_request(jv, ModelFamily::kQwen4, ropts, spec, err));
+            CHECK_EQ(spec.kind, grammar::GrammarKind::kToolCall);
+            CHECK_EQ(spec.forced_tool_name, std::string("get_weather"));
+            CHECK_EQ(spec.tool_call_prefix, std::string("<tool_call>"));
+            CHECK_EQ(spec.tool_call_suffix, std::string("</tool_call>"));
+            CHECK(grammar::CompiledGrammar::compile(spec, &err) != nullptr);
+
+            // Unknown forced tool rejected; tool_choice="auto" -> kNone
+            CHECK(parse_j(R"({"tools":[{"type":"function","function":{"name":"a"}}],"tool_choice":{"type":"function","function":{"name":"missing"}}})", jv));
+            CHECK(server::parse_chat_render_options(jv, ModelFamily::kQwen4, ropts, err));
+            CHECK(!server::build_grammar_spec_from_request(jv, ModelFamily::kQwen4, ropts, spec, err));
+
+            CHECK(parse_j(R"({"tools":[{"type":"function","function":{"name":"a"}}],"tool_choice":"auto"})", jv));
+            CHECK(server::parse_chat_render_options(jv, ModelFamily::kQwen4, ropts, err));
+            CHECK(server::build_grammar_spec_from_request(jv, ModelFamily::kQwen4, ropts, spec, err));
+            CHECK_EQ(spec.kind, grammar::GrammarKind::kNone);
+        }
+
+        // 14g. format_chat_logprobs_json, format_single_token_logprob_json, SSE usage cached_tokens & SseEventQueue
+        {
+            auto b64_enc = [](const std::string& in) -> std::string {
+                static constexpr char kT[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                std::string out;
+                for (size_t i = 0; i < in.size(); i += 3) {
+                    uint32_t v = static_cast<uint8_t>(in[i]) << 16;
+                    if (i + 1 < in.size()) v |= static_cast<uint8_t>(in[i + 1]) << 8;
+                    if (i + 2 < in.size()) v |= static_cast<uint8_t>(in[i + 2]);
+                    out.push_back(kT[(v >> 18) & 63]);
+                    out.push_back(kT[(v >> 12) & 63]);
+                    out.push_back((i + 1 < in.size()) ? kT[(v >> 6) & 63] : '=');
+                    out.push_back((i + 2 < in.size()) ? kT[v & 63] : '=');
+                }
+                return out;
+            };
+            std::string tk_lines;
+            for (int b = 0; b < 256; ++b) {
+                tk_lines += b64_enc(std::string(1, static_cast<char>(b))) + " " + std::to_string(b) + "\n";
+            }
+            tk_lines += b64_enc("Hi") + " 256\n";
+            tk_lines += b64_enc("\xF0\x9F") + " 257\n"; // partial UTF-8 lead bytes!
+            TiktokenTokenizer ltok;
+            CHECK(ltok.load_from_memory(tk_lines, ""));
+
+            TokenLogprobInfo lp0;
+            lp0.token_id = 256;
+            lp0.logprob  = -0.125f;
+            lp0.top_logprobs = {{256, -0.125f}, {static_cast<int32_t>('A'), -2.5f}};
+
+            TokenLogprobInfo lp1;
+            lp1.token_id = 257; // partial UTF-8 + non-finite logprob!
+            lp1.logprob  = -INFINITY;
+
+            const std::string lp_json = server::format_chat_logprobs_json({lp0, lp1}, ltok);
+            json::JsonValue parsed_lp;
+            CHECK(parse_j(lp_json, parsed_lp));
+            CHECK(parsed_lp.is_object() && parsed_lp.get("content") && parsed_lp.get("content")->is_array());
+            CHECK_EQ(parsed_lp.get("content")->aval.size(), 2u);
+            const auto& c0 = parsed_lp.get("content")->aval[0];
+            CHECK_EQ(c0.get("token")->sval, std::string("Hi"));
+            CHECK_EQ(c0.get("bytes")->aval.size(), 2u);
+            CHECK_EQ(c0.get("bytes")->aval[0].ival, 72);
+            CHECK_EQ(c0.get("bytes")->aval[1].ival, 105);
+            CHECK_EQ(c0.get("top_logprobs")->aval.size(), 2u);
+            const auto& c1 = parsed_lp.get("content")->aval[1];
+            CHECK_EQ(c1.get("bytes")->aval.size(), 2u);
+            CHECK_EQ(c1.get("bytes")->aval[0].ival, 240);
+            CHECK_EQ(c1.get("bytes")->aval[1].ival, 159);
+            CHECK(c1.get("logprob")->is_number()); // finite sanitized JSON number!
+
+            // SSE chunk with choice_index, logprobs, and usage.prompt_tokens_details.cached_tokens
+            const std::string single_lp = "{\"content\":[" + server::format_single_token_logprob_json(lp0, ltok) + "]}";
+            const std::string sse_line = server::build_chat_sse_chunk(
+                "chatcmpl-1", 1000, "test-model", R"({"content":"Hi"})", nullptr,
+                /*include_usage=*/true, /*prompt=*/100, /*comp=*/20, /*cached=*/80,
+                /*choice_index=*/2, single_lp);
+            CHECK(sse_line.rfind("data: ", 0) == 0);
+            const std::string sse_payload = sse_line.substr(6, sse_line.size() - 8);
+            json::JsonValue jsse;
+            CHECK(parse_j(sse_payload, jsse));
+            CHECK_EQ(jsse.get("choices")->aval[0].get("index")->ival, 2);
+            CHECK(jsse.get("choices")->aval[0].get("logprobs")->is_object());
+            CHECK_EQ(jsse.get("usage")->get("prompt_tokens_details")->get("cached_tokens")->ival, 80);
+
+            // Multi-branch SseEventQueue per-branch cancel
+            server::SseEventQueue eq;
+            CHECK(eq.push(0, 10, &lp0));
+            CHECK(eq.push(1, 20, nullptr));
+            eq.cancel_branch(0);
+            CHECK(!eq.push(0, 11, nullptr)); // branch 0 cancelled!
+            CHECK(eq.push(1, 21, nullptr));  // branch 1 still alive!
+            eq.mark_done();
+            std::vector<server::SseTokenEvent> evs;
+            CHECK(eq.pop_batch(evs));
+            CHECK_EQ(evs.size(), 3u);
+            CHECK(evs[0].branch_idx == 0 && evs[0].has_lp && evs[0].token_id == 10);
+            CHECK(evs[1].branch_idx == 1 && !evs[1].has_lp && evs[1].token_id == 20);
+            CHECK(evs[2].branch_idx == 1 && evs[2].token_id == 21);
         }
     }
 

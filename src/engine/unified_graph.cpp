@@ -109,8 +109,9 @@ bool UnifiedGraphCache::ensure_captured(
 
     if (!cap_ok.load()) {
         std::fprintf(stderr,
-            "[sybila] WARNING: Unified HIPGraph capture failed for (B=%d K=%d sparse=%d stoch=%d stage=%d); falling back to eager\n",
-            key.num_reqs, key.spec_k, key.sparse_mode, key.stochastic_mode ? 1 : 0, key.pp_stage);
+            "[sybila] WARNING: Unified HIPGraph capture failed for (B=%d K=%d sparse=%d stoch=%d bias=%d skip_draft=%d stage=%d); falling back to eager\n",
+            key.num_reqs, key.spec_k, key.sparse_mode, key.stochastic_mode ? 1 : 0,
+            key.apply_logit_bias ? 1 : 0, key.skip_spec_draft ? 1 : 0, key.pp_stage);
         entry.destroy(ctx);
         return false;
     }

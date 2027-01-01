@@ -630,7 +630,248 @@ void test_moe_all(std::mt19937& rng) {
         }
         CHECK(max_err_bf16(dOut.download(), ref) < 5e-2f, ("shared_expert_fused H=" + std::to_string(H)).c_str());
     }
-    std::printf("[3] router + planner + moe_mxfp4 + moe_fp8 + shared_expert: checked\n");
+
+    // 3E. EP Planning (moe_plan_groups_ep) + MXFP4 2-Rank EP Sum == TP=1 (decode + grouped + 0-local-expert + 0-tiles)
+    {
+        const int E = 8, EP = 2, E_LOC = E / EP, T = 4, IN = 768, INTER = 512, K = 10;
+        auto hX = rand_bf16(rng, T * IN, 0.2f);
+        std::vector<uint8_t> hW1(E * INTER * (IN / 2)), hS1(E * INTER * (IN / 32));
+        std::vector<uint8_t> hW2(E * IN * (INTER / 2)), hS2(E * IN * (INTER / 32));
+        for (auto& b : hW1) b = uint8_t(rng() & 0xFFu);
+        for (auto& b : hW2) b = uint8_t(rng() & 0xFFu);
+        for (auto& s : hS1) s = uint8_t(121 + (rng() % 5));
+        for (auto& s : hS2) s = uint8_t(121 + (rng() % 5));
+
+        // Token 0: ALL experts in [0, 4) -> Rank 1 has 0 local experts!
+        // Token 1: ALL experts in [4, 8) -> Rank 0 has 0 local experts!
+        // Token 2, 3: mixed experts across both ranks!
+        std::vector<int32_t> hIds(T * K);
+        std::vector<float>   hWt(T * K);
+        for (int k = 0; k < K; ++k) {
+            hIds[0 * K + k] = k % E_LOC;
+            hIds[1 * K + k] = E_LOC + (k % E_LOC);
+            hIds[2 * K + k] = k % E;
+            hIds[3 * K + k] = (k * 3 + 1) % E;
+            for (int t = 0; t < T; ++t) hWt[t * K + k] = 0.05f + 0.01f * float(k);
+        }
+
+        DevBuf<uint16_t> dX(hX.size()), dInterRef(T * K * INTER), dInterR0(T * K * INTER), dInterR1(T * K * INTER);
+        DevBuf<uint8_t>  dW1(hW1.size()), dS1(hS1.size()), dW2(hW2.size()), dS2(hS2.size());
+        DevBuf<int32_t>  dIds(hIds.size()), dLocIds0(T * K), dLocIds1(T * K);
+        DevBuf<float>    dWt(hWt.size()), dOutRef(T * IN), dOutR0(T * IN), dOutR1(T * IN);
+        dX.upload(hX); dW1.upload(hW1); dS1.upload(hS1); dW2.upload(hW2); dS2.upload(hS2);
+        dIds.upload(hIds); dWt.upload(hWt); dOutRef.zero();
+
+        // TP=1 Reference
+        sybila_moe_mxfp4_w1(dX.ptr, dW1.ptr, dS1.ptr, dIds.ptr, dInterRef.ptr,
+                            T, IN, INTER, K, SYBILA_MOE_ACT_CLAMPED_RELU2, 16.0f, nullptr);
+        sybila_moe_mxfp4_w2_reduce(dInterRef.ptr, dW2.ptr, dS2.ptr, dIds.ptr, dWt.ptr,
+                                   dOutRef.ptr, T, IN, INTER, K, nullptr);
+
+        // Pre-fill EP rank outputs with sentinel garbage (999.0f & NaN) to verify 0.0f overwrite on 0-local-expert tokens!
+        std::vector<float> hGarbage(T * IN, 999.0f);
+        hGarbage[0] = std::numeric_limits<float>::quiet_NaN();
+        hGarbage[IN] = std::numeric_limits<float>::quiet_NaN();
+        dOutR0.upload(hGarbage);
+        dOutR1.upload(hGarbage);
+
+        // Decode filter-only EP plan (exp_counts == nullptr)
+        sybila_moe_plan_groups_ep(dIds.ptr, T, K, 0, E_LOC, dLocIds0.ptr,
+                                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 16, nullptr);
+        sybila_moe_plan_groups_ep(dIds.ptr, T, K, E_LOC, E_LOC, dLocIds1.ptr,
+                                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 16, nullptr);
+
+        const size_t w1_rank_bytes = size_t(E_LOC) * INTER * (IN / 2);
+        const size_t s1_rank_bytes = size_t(E_LOC) * INTER * (IN / 32);
+        const size_t w2_rank_bytes = size_t(E_LOC) * IN * (INTER / 2);
+        const size_t s2_rank_bytes = size_t(E_LOC) * IN * (INTER / 32);
+
+        sybila_moe_mxfp4_w1(dX.ptr, dW1.ptr, dS1.ptr, dLocIds0.ptr, dInterR0.ptr,
+                            T, IN, INTER, K, SYBILA_MOE_ACT_CLAMPED_RELU2, 16.0f, nullptr);
+        sybila_moe_mxfp4_w2_reduce(dInterR0.ptr, dW2.ptr, dS2.ptr, dLocIds0.ptr, dWt.ptr,
+                                   dOutR0.ptr, T, IN, INTER, K, nullptr);
+
+        sybila_moe_mxfp4_w1(dX.ptr, dW1.ptr + w1_rank_bytes, dS1.ptr + s1_rank_bytes, dLocIds1.ptr, dInterR1.ptr,
+                            T, IN, INTER, K, SYBILA_MOE_ACT_CLAMPED_RELU2, 16.0f, nullptr);
+        sybila_moe_mxfp4_w2_reduce(dInterR1.ptr, dW2.ptr + w2_rank_bytes, dS2.ptr + s2_rank_bytes, dLocIds1.ptr, dWt.ptr,
+                                   dOutR1.ptr, T, IN, INTER, K, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        auto gRef = dOutRef.download(), gR0 = dOutR0.download(), gR1 = dOutR1.download();
+        auto gL0 = dLocIds0.download(), gL1 = dLocIds1.download();
+        bool ids_ok = true, zero_ok = true;
+        for (int i = 0; i < T * K; ++i) {
+            int32_t e0 = (hIds[i] < E_LOC) ? hIds[i] : -1;
+            int32_t e1 = (hIds[i] >= E_LOC && hIds[i] < E) ? (hIds[i] - E_LOC) : -1;
+            if (gL0[i] != e0 || gL1[i] != e1) ids_ok = false;
+        }
+        for (int c = 0; c < IN; ++c) {
+            if (gR0[1 * IN + c] != 0.0f || std::isnan(gR0[1 * IN + c])) zero_ok = false;
+            if (gR1[0 * IN + c] != 0.0f || std::isnan(gR1[0 * IN + c])) zero_ok = false;
+        }
+        std::vector<float> gSum(T * IN);
+        for (int i = 0; i < T * IN; ++i) gSum[i] = gR0[i] + gR1[i];
+        CHECK(ids_ok && zero_ok && max_err_f32(gSum, gRef) < 1e-4f,
+              "moe_plan_groups_ep + moe_mxfp4 decode 2-rank EP sum==TP1 & 0-local-expert==0.0f");
+
+        // Grouped EP path (including 0-tiles rank no-op verification!)
+        const int max_tiles = T * K + E_LOC;
+        DevBuf<int32_t> dEC0(E_LOC), dEO0(E_LOC + 1), dSS0(T * K), dTE0(max_tiles), dTS0(max_tiles), dTC0(max_tiles), dNT0(1);
+        DevBuf<int32_t> dEC1(E_LOC), dEO1(E_LOC + 1), dSS1(T * K), dTE1(max_tiles), dTS1(max_tiles), dTC1(max_tiles), dNT1(1);
+        DevBuf<float>   dOutG0(T * IN), dOutG1(T * IN);
+        dOutG0.zero(); dOutG1.zero();
+        sybila_moe_plan_groups_ep(dIds.ptr, T, K, 0, E_LOC, dLocIds0.ptr,
+                                  dEC0.ptr, dEO0.ptr, dSS0.ptr, dTE0.ptr, dTS0.ptr, dTC0.ptr, dNT0.ptr, 16, nullptr);
+        sybila_moe_plan_groups_ep(dIds.ptr, T, K, E_LOC, E_LOC, dLocIds1.ptr,
+                                  dEC1.ptr, dEO1.ptr, dSS1.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, 16, nullptr);
+        sybila_moe_mxfp4_grouped_w1(dX.ptr, dW1.ptr, dS1.ptr, dSS0.ptr, dTE0.ptr, dTS0.ptr, dTC0.ptr, dNT0.ptr, max_tiles,
+                                    dInterR0.ptr, IN, INTER, K, SYBILA_MOE_ACT_CLAMPED_RELU2, 16.0f, nullptr);
+        sybila_moe_mxfp4_grouped_w2_reduce(dInterR0.ptr, dW2.ptr, dS2.ptr, dSS0.ptr, dWt.ptr, dTE0.ptr, dTS0.ptr, dTC0.ptr, dNT0.ptr, max_tiles,
+                                           dOutG0.ptr, IN, INTER, K, nullptr);
+        sybila_moe_mxfp4_grouped_w1(dX.ptr, dW1.ptr + w1_rank_bytes, dS1.ptr + s1_rank_bytes, dSS1.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, max_tiles,
+                                    dInterR1.ptr, IN, INTER, K, SYBILA_MOE_ACT_CLAMPED_RELU2, 16.0f, nullptr);
+        sybila_moe_mxfp4_grouped_w2_reduce(dInterR1.ptr, dW2.ptr + w2_rank_bytes, dS2.ptr + s2_rank_bytes, dSS1.ptr, dWt.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, max_tiles,
+                                           dOutG1.ptr, IN, INTER, K, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        auto gG0 = dOutG0.download(), gG1 = dOutG1.download();
+        std::vector<float> gGSum(T * IN);
+        for (int i = 0; i < T * IN; ++i) gGSum[i] = gG0[i] + gG1[i];
+        bool g_zero_ok = true;
+        for (int c = 0; c < IN; ++c) {
+            if (gG0[1 * IN + c] != 0.0f || gG1[0 * IN + c] != 0.0f) g_zero_ok = false;
+        }
+
+        // Zero-matching-tiles test: all tokens route to [0, E_LOC), plan for [E_LOC, E) -> num_tiles == 0!
+        std::vector<int32_t> hAllRank0(T * K, 0);
+        DevBuf<int32_t> dAllR0(hAllRank0.size());
+        dAllR0.upload(hAllRank0);
+        dOutG1.zero();
+        sybila_moe_plan_groups_ep(dAllR0.ptr, T, K, E_LOC, E_LOC, dLocIds1.ptr,
+                                  dEC1.ptr, dEO1.ptr, dSS1.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, 16, nullptr);
+        sybila_moe_mxfp4_grouped_w1(dX.ptr, dW1.ptr + w1_rank_bytes, dS1.ptr + s1_rank_bytes, dSS1.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, max_tiles,
+                                    dInterR1.ptr, IN, INTER, K, SYBILA_MOE_ACT_CLAMPED_RELU2, 16.0f, nullptr);
+        sybila_moe_mxfp4_grouped_w2_reduce(dInterR1.ptr, dW2.ptr + w2_rank_bytes, dS2.ptr + s2_rank_bytes, dSS1.ptr, dWt.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, max_tiles,
+                                           dOutG1.ptr, IN, INTER, K, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        auto gNT1 = dNT1.download();
+        auto gZeroOut = dOutG1.download();
+        bool nt0_ok = (gNT1[0] == 0);
+        for (float v : gZeroOut) if (v != 0.0f) nt0_ok = false;
+        CHECK(g_zero_ok && nt0_ok && max_err_f32(gGSum, gRef) < 0.05f,
+              "moe_plan_groups_ep + moe_mxfp4 grouped 2-rank EP sum==TP1 & num_tiles==0 no-op");
+    }
+
+    // 3F. EP Planning + FP8 Block-128 2-Rank EP Sum == TP=1 (T=4 parexp4w & T=6 mrow + grouped + 0-local-expert!)
+    for (int T : {4, 6}) {
+        const int E = 8, EP = 2, E_LOC = E / EP, H = 2048, INTER = 128, n_sc_l = 1, K = 8;
+        auto hX = rand_bf16(rng, T * H, 0.15f);
+        std::vector<uint8_t> hW13(E * 2 * INTER * H), hW2(E * H * INTER);
+        for (auto& b : hW13) b = uint8_t((rng() & 0x7Eu) | ((rng() & 1u) << 7));
+        for (auto& b : hW2)  b = uint8_t((rng() & 0x7Eu) | ((rng() & 1u) << 7));
+        std::vector<float> hS13(E * 2 * n_sc_l * (H / 128), 0.05f), hS2(E * (H / 128) * n_sc_l, 0.05f);
+        std::vector<int32_t> hIds(T * K);
+        std::vector<float>   hWt(T * K);
+        for (int k = 0; k < K; ++k) {
+            hIds[0 * K + k] = k % E_LOC;          // Rank 1 gets 0 local experts
+            hIds[1 * K + k] = E_LOC + (k % E_LOC); // Rank 0 gets 0 local experts
+            for (int t = 2; t < T; ++t) hIds[t * K + k] = (t + k) % E;
+            for (int t = 0; t < T; ++t) hWt[t * K + k] = 0.08f + 0.01f * float(k);
+        }
+
+        DevBuf<uint16_t> dX(hX.size()), dIRef(T * K * INTER), dIR0(T * K * INTER), dIR1(T * K * INTER);
+        DevBuf<uint8_t>  dW13(hW13.size()), dW2(hW2.size());
+        DevBuf<float>    dS13(hS13.size()), dS2(hS2.size()), dWt(hWt.size());
+        DevBuf<float>    dOutRef(T * H), dOutR0(T * H), dOutR1(T * H);
+        DevBuf<int32_t>  dIds(hIds.size()), dLoc0(T * K), dLoc1(T * K);
+        dX.upload(hX); dW13.upload(hW13); dW2.upload(hW2); dS13.upload(hS13); dS2.upload(hS2);
+        dIds.upload(hIds); dWt.upload(hWt); dOutRef.zero();
+
+        sybila_moe_fp8_g1_swiglu(dX.ptr, dW13.ptr, dS13.ptr, dIds.ptr, dIRef.ptr, T, H, INTER, n_sc_l, K, nullptr);
+        sybila_moe_fp8_g2_reduce(dIRef.ptr, dW2.ptr, dS2.ptr, dIds.ptr, dWt.ptr, dOutRef.ptr, T, H, INTER, n_sc_l, K, nullptr);
+
+        // Pre-fill garbage to verify exact 0.0f output for 0-local-expert tokens
+        std::vector<float> hGarbage(T * H, 777.0f);
+        hGarbage[0] = std::numeric_limits<float>::quiet_NaN();
+        hGarbage[H] = std::numeric_limits<float>::quiet_NaN();
+        dOutR0.upload(hGarbage);
+        dOutR1.upload(hGarbage);
+
+        sybila_moe_plan_groups_ep(dIds.ptr, T, K, 0, E_LOC, dLoc0.ptr,
+                                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 32, nullptr);
+        sybila_moe_plan_groups_ep(dIds.ptr, T, K, E_LOC, E_LOC, dLoc1.ptr,
+                                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 32, nullptr);
+
+        const size_t w13_off = size_t(E_LOC) * 2 * INTER * H;
+        const size_t s13_off = size_t(E_LOC) * 2 * n_sc_l * (H / 128);
+        const size_t w2_off  = size_t(E_LOC) * H * INTER;
+        const size_t s2_off  = size_t(E_LOC) * (H / 128) * n_sc_l;
+
+        sybila_moe_fp8_g1_swiglu(dX.ptr, dW13.ptr, dS13.ptr, dLoc0.ptr, dIR0.ptr, T, H, INTER, n_sc_l, K, nullptr);
+        sybila_moe_fp8_g2_reduce(dIR0.ptr, dW2.ptr, dS2.ptr, dLoc0.ptr, dWt.ptr, dOutR0.ptr, T, H, INTER, n_sc_l, K, nullptr);
+
+        sybila_moe_fp8_g1_swiglu(dX.ptr, dW13.ptr + w13_off, dS13.ptr + s13_off, dLoc1.ptr, dIR1.ptr, T, H, INTER, n_sc_l, K, nullptr);
+        sybila_moe_fp8_g2_reduce(dIR1.ptr, dW2.ptr + w2_off, dS2.ptr + s2_off, dLoc1.ptr, dWt.ptr, dOutR1.ptr, T, H, INTER, n_sc_l, K, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        auto gRef = dOutRef.download(), gR0 = dOutR0.download(), gR1 = dOutR1.download();
+        bool zero_ok = true;
+        for (int c = 0; c < H; ++c) {
+            if (gR0[1 * H + c] != 0.0f || std::isnan(gR0[1 * H + c])) zero_ok = false;
+            if (gR1[0 * H + c] != 0.0f || std::isnan(gR1[0 * H + c])) zero_ok = false;
+        }
+        std::vector<float> gSum(T * H);
+        float max_v = 0.0f;
+        for (int i = 0; i < T * H; ++i) {
+            gSum[i] = gR0[i] + gR1[i];
+            max_v = std::max(max_v, std::fabs(gRef[i]));
+        }
+        CHECK(zero_ok && max_err_f32(gSum, gRef) < std::max(1e-3f, 1e-4f * max_v),
+              ("moe_plan_groups_ep + moe_fp8 decode 2-rank EP sum==TP1 T=" + std::to_string(T)).c_str());
+
+        // Grouped FP8 EP parity + 0-tiles no-op
+        const int max_tiles = T * K + E_LOC;
+        DevBuf<int32_t> dEC0(E_LOC), dEO0(E_LOC + 1), dSS0(T * K), dTE0(max_tiles), dTS0(max_tiles), dTC0(max_tiles), dNT0(1);
+        DevBuf<int32_t> dEC1(E_LOC), dEO1(E_LOC + 1), dSS1(T * K), dTE1(max_tiles), dTS1(max_tiles), dTC1(max_tiles), dNT1(1);
+        DevBuf<float>   dOutG0(T * H), dOutG1(T * H);
+        dOutG0.zero(); dOutG1.zero();
+        sybila_moe_plan_groups_ep(dIds.ptr, T, K, 0, E_LOC, nullptr,
+                                  dEC0.ptr, dEO0.ptr, dSS0.ptr, dTE0.ptr, dTS0.ptr, dTC0.ptr, dNT0.ptr, 32, nullptr);
+        sybila_moe_plan_groups_ep(dIds.ptr, T, K, E_LOC, E_LOC, nullptr,
+                                  dEC1.ptr, dEO1.ptr, dSS1.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, 32, nullptr);
+        sybila_moe_fp8_grouped_g1_swiglu(dX.ptr, dW13.ptr, dS13.ptr, dSS0.ptr, dTE0.ptr, dTS0.ptr, dTC0.ptr, dNT0.ptr, max_tiles,
+                                         dIR0.ptr, H, INTER, n_sc_l, K, nullptr);
+        sybila_moe_fp8_grouped_g2_reduce(dIR0.ptr, dW2.ptr, dS2.ptr, dSS0.ptr, dWt.ptr, dTE0.ptr, dTS0.ptr, dTC0.ptr, dNT0.ptr, max_tiles,
+                                         dOutG0.ptr, H, INTER, n_sc_l, K, nullptr);
+        sybila_moe_fp8_grouped_g1_swiglu(dX.ptr, dW13.ptr + w13_off, dS13.ptr + s13_off, dSS1.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, max_tiles,
+                                         dIR1.ptr, H, INTER, n_sc_l, K, nullptr);
+        sybila_moe_fp8_grouped_g2_reduce(dIR1.ptr, dW2.ptr + w2_off, dS2.ptr + s2_off, dSS1.ptr, dWt.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, max_tiles,
+                                         dOutG1.ptr, H, INTER, n_sc_l, K, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        auto gG0 = dOutG0.download(), gG1 = dOutG1.download();
+        std::vector<float> gGSum(T * H);
+        for (int i = 0; i < T * H; ++i) gGSum[i] = gG0[i] + gG1[i];
+
+        // Zero-matching-tiles FP8 grouped no-op verification
+        std::vector<int32_t> hAllR0(T * K, 0);
+        DevBuf<int32_t> dAllR0(hAllR0.size());
+        dAllR0.upload(hAllR0);
+        dOutG1.zero();
+        sybila_moe_plan_groups_ep(dAllR0.ptr, T, K, E_LOC, E_LOC, nullptr,
+                                  dEC1.ptr, dEO1.ptr, dSS1.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, 32, nullptr);
+        sybila_moe_fp8_grouped_g1_swiglu(dX.ptr, dW13.ptr + w13_off, dS13.ptr + s13_off, dSS1.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, max_tiles,
+                                         dIR1.ptr, H, INTER, n_sc_l, K, nullptr);
+        sybila_moe_fp8_grouped_g2_reduce(dIR1.ptr, dW2.ptr + w2_off, dS2.ptr + s2_off, dSS1.ptr, dWt.ptr, dTE1.ptr, dTS1.ptr, dTC1.ptr, dNT1.ptr, max_tiles,
+                                         dOutG1.ptr, H, INTER, n_sc_l, K, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        auto gNT1 = dNT1.download();
+        auto gZeroOut = dOutG1.download();
+        bool fp8_nt0_ok = (gNT1[0] == 0);
+        for (float v : gZeroOut) if (v != 0.0f) fp8_nt0_ok = false;
+
+        CHECK(fp8_nt0_ok && max_err_f32(gGSum, gRef) < std::max(0.05f, 1e-4f * max_v),
+              ("moe_plan_groups_ep + moe_fp8 grouped 2-rank EP sum==TP1 & num_tiles==0 T=" + std::to_string(T)).c_str());
+    }
+    std::printf("[3] router + planner(TP/EP) + moe_mxfp4 + moe_fp8 + shared_expert: checked\n");
 }
 
 // ============================================================================
@@ -846,7 +1087,219 @@ void test_sampling_mtp(std::mt19937& rng) {
         CHECK(gNA[0] == 3 && gNA[1] == 4 && gAnc[0] == 30 && gAnc[1] == 400 && gSeq[0] == 1ULL && gStop[0] == 1u,
               "mtp_verify_and_commit + prepare_next_step_and_publish (64-bit seq & EOS latch)");
     }
-    std::printf("[5] sampling_mtp: checked\n");
+
+    // 5C. apply_vocab_bitmask_and_bias (bitmask only + sparse bias only + combined + non-identity req_slots)
+    {
+        const int num_reqs = 3, rows_per_req = 2, total_rows = num_reqs * rows_per_req;
+        const int V = 1029; // non-multiple of 32 & 256 to exercise tail
+        const int words = (V + 31) / 32;
+        const int max_bias = 4;
+        const int num_slots = 4;
+        const std::vector<int32_t> hReqSlots = {2, 0, 3}; // non-identity slot mapping
+
+        std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+        std::vector<float> hBase(total_rows * V);
+        for (auto& x : hBase) x = dist(rng);
+        hBase[0 * V + 17] = -std::numeric_limits<float>::infinity(); // pre-existing -Inf must never be biased!
+
+        // Bitmask per slot:
+        //   slot 0: even tokens allowed
+        //   slot 2: only {5, 17, 100, 1028} allowed
+        //   slot 3: all-1s (unmasked slot fast path!)
+        std::vector<uint32_t> hMask(num_slots * words, 0u);
+        for (int v = 0; v < V; ++v) {
+            if ((v & 1) == 0) hMask[0 * words + (v >> 5)] |= (1u << (v & 31));
+        }
+        for (int v : {5, 17, 100, 1028}) hMask[2 * words + (v >> 5)] |= (1u << (v & 31));
+        for (int w = 0; w < words; ++w)  hMask[3 * words + w] = 0xFFFFFFFFu;
+
+        // Sparse bias per slot (includes duplicate ID, OOB IDs, count>max_bias clamp, and bias on masked/-Inf tokens)
+        std::vector<int32_t> hBiasIds(num_slots * max_bias, -1);
+        std::vector<float>   hBiasVals(num_slots * max_bias, 0.0f);
+        std::vector<int32_t> hBiasCnt(num_slots, 0);
+        // slot 0: tokens {2, 3 (blocked by mask!), 2 (duplicate!), 9999 (OOB!)}
+        hBiasIds[0 * max_bias + 0] = 2;    hBiasVals[0 * max_bias + 0] = +1.5f;
+        hBiasIds[0 * max_bias + 1] = 3;    hBiasVals[0 * max_bias + 1] = +5.0f;
+        hBiasIds[0 * max_bias + 2] = 2;    hBiasVals[0 * max_bias + 2] = -0.25f;
+        hBiasIds[0 * max_bias + 3] = 9999; hBiasVals[0 * max_bias + 3] = +9.0f;
+        hBiasCnt[0] = 6; // > max_bias -> must clamp to 4!
+        // slot 2: tokens {5 (allowed), 6 (blocked!), 17 (pre-existing -Inf on row 0, finite on row 1!), -5 (OOB!)}
+        hBiasIds[2 * max_bias + 0] = 5;    hBiasVals[2 * max_bias + 0] = +2.75f;
+        hBiasIds[2 * max_bias + 1] = 6;    hBiasVals[2 * max_bias + 1] = +10.0f;
+        hBiasIds[2 * max_bias + 2] = 17;   hBiasVals[2 * max_bias + 2] = +4.0f;
+        hBiasIds[2 * max_bias + 3] = -5;   hBiasVals[2 * max_bias + 3] = +1.0f;
+        hBiasCnt[2] = 4;
+        // slot 3: 0 biases
+        hBiasCnt[3] = 0;
+
+        DevBuf<float>    dLog(hBase.size()), dBiasVals(hBiasVals.size());
+        DevBuf<uint32_t> dMask(hMask.size());
+        DevBuf<int32_t>  dBiasIds(hBiasIds.size()), dBiasCnt(hBiasCnt.size()), dReqSlots(hReqSlots.size());
+        dMask.upload(hMask); dBiasIds.upload(hBiasIds); dBiasVals.upload(hBiasVals);
+        dBiasCnt.upload(hBiasCnt); dReqSlots.upload(hReqSlots);
+
+        auto cpu_ref = [&](bool use_mask, bool use_bias) {
+            std::vector<float> ref = hBase;
+            for (int row = 0; row < total_rows; ++row) {
+                int slot = hReqSlots[row / rows_per_req];
+                if (use_mask) {
+                    for (int v = 0; v < V; ++v) {
+                        if (((hMask[slot * words + (v >> 5)] >> (v & 31)) & 1u) == 0u) {
+                            ref[row * V + v] = -std::numeric_limits<float>::infinity();
+                        }
+                    }
+                }
+                if (use_bias) {
+                    int cnt = std::min(hBiasCnt[slot], max_bias);
+                    for (int i = 0; i < cnt; ++i) {
+                        int tok = hBiasIds[slot * max_bias + i];
+                        if (tok >= 0 && tok < V) {
+                            float cur = ref[row * V + tok];
+                            if (cur != -std::numeric_limits<float>::infinity() && !std::isnan(cur)) {
+                                ref[row * V + tok] = cur + hBiasVals[slot * max_bias + i];
+                            }
+                        }
+                    }
+                }
+            }
+            return ref;
+        };
+
+        auto exact_eq = [](const std::vector<float>& a, const std::vector<float>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                uint32_t ua, ub;
+                std::memcpy(&ua, &a[i], 4);
+                std::memcpy(&ub, &b[i], 4);
+                if (ua != ub) return false;
+            }
+            return true;
+        };
+
+        // (1) Bitmask only
+        dLog.upload(hBase);
+        sybila_apply_vocab_bitmask_and_bias(
+            dLog.ptr, dMask.ptr, words, nullptr, nullptr, nullptr, 0,
+            dReqSlots.ptr, num_reqs, rows_per_req, V, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        CHECK(exact_eq(dLog.download(), cpu_ref(true, false)), "apply_vocab_bitmask_and_bias bitmask-only bit-exact");
+
+        // (2) Sparse bias only
+        dLog.upload(hBase);
+        sybila_apply_vocab_bitmask_and_bias(
+            dLog.ptr, nullptr, 0, dBiasIds.ptr, dBiasVals.ptr, dBiasCnt.ptr, max_bias,
+            dReqSlots.ptr, num_reqs, rows_per_req, V, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        CHECK(exact_eq(dLog.download(), cpu_ref(false, true)), "apply_vocab_bitmask_and_bias bias-only bit-exact");
+
+        // (3) Combined bitmask + sparse bias
+        dLog.upload(hBase);
+        sybila_apply_vocab_bitmask_and_bias(
+            dLog.ptr, dMask.ptr, words, dBiasIds.ptr, dBiasVals.ptr, dBiasCnt.ptr, max_bias,
+            dReqSlots.ptr, num_reqs, rows_per_req, V, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+        CHECK(exact_eq(dLog.download(), cpu_ref(true, true)), "apply_vocab_bitmask_and_bias combined bit-exact");
+    }
+
+    // 5D. compute_token_logprobs (chosen + top-5 descending vs CPU FP64 ref, incl. -Inf mask, ties & monotonic worst-case!)
+    {
+        const int num_rows = 4, V = 2053, top_k = 5;
+        std::uniform_real_distribution<float> dist(-5.0f, 5.0f);
+        std::vector<float> hLog(num_rows * V);
+        // Row 0: random finite logits with distinct peaks
+        for (int v = 0; v < V; ++v) hLog[0 * V + v] = dist(rng);
+        hLog[0 * V + 777] = 11.25f;
+        // Row 1: 80% masked to -Inf + exact 3-way tie at 9.5f (lowest-id tie-break: 17 < 800 < 1999!)
+        for (int v = 0; v < V; ++v) {
+            hLog[1 * V + v] = ((v % 5) == 0) ? dist(rng) : -std::numeric_limits<float>::infinity();
+        }
+        hLog[1 * V + 17]   = 9.5f;
+        hLog[1 * V + 800]  = 9.5f;
+        hLog[1 * V + 1999] = 9.5f;
+        hLog[1 * V + 42]   = 8.0f;
+        // Row 2: strictly increasing logits (adversarial multi-flush test!)
+        for (int v = 0; v < V; ++v) hLog[2 * V + v] = -10.0f + 0.01f * float(v);
+        // Row 3: all -Inf (degenerate masked row) + OOB chosen_id = -1
+        for (int v = 0; v < V; ++v) hLog[3 * V + v] = -std::numeric_limits<float>::infinity();
+
+        std::vector<int32_t> hChosen = {777, 1999, 1024, -1};
+        DevBuf<float>   dLog(hLog.size()), dChosenLP(num_rows), dChosenLPOnly(num_rows), dTopLP(num_rows * top_k);
+        DevBuf<int32_t> dChosen(hChosen.size()), dTopIds(num_rows * top_k);
+        dLog.upload(hLog); dChosen.upload(hChosen);
+
+        sybila_compute_token_logprobs(
+            dLog.ptr, dChosen.ptr, dChosenLP.ptr, dTopIds.ptr, dTopLP.ptr,
+            num_rows, V, top_k, nullptr);
+        sybila_compute_token_logprobs(
+            dLog.ptr, dChosen.ptr, dChosenLPOnly.ptr, nullptr, nullptr,
+            num_rows, V, 0, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        auto gChosenLP     = dChosenLP.download();
+        auto gChosenLPOnly = dChosenLPOnly.download();
+        auto gTopIds       = dTopIds.download();
+        auto gTopLP        = dTopLP.download();
+
+        bool ok = true;
+        for (int r = 0; r < num_rows; ++r) {
+            if (std::isnan(gChosenLP[r])) ok = false;
+            // Exact bit match between top_k=5 and top_k=0 chosen-only path
+            uint32_t u1, u2;
+            std::memcpy(&u1, &gChosenLP[r], 4);
+            std::memcpy(&u2, &gChosenLPOnly[r], 4);
+            if (u1 != u2) ok = false;
+
+            float row_max = -std::numeric_limits<float>::infinity();
+            for (int v = 0; v < V; ++v) row_max = std::max(row_max, hLog[r * V + v]);
+            double log_z = double(row_max);
+            if (std::isfinite(row_max)) {
+                double sum_e = 0.0;
+                for (int v = 0; v < V; ++v) {
+                    if (std::isfinite(hLog[r * V + v])) sum_e += std::exp(double(hLog[r * V + v]) - double(row_max));
+                }
+                log_z = double(row_max) + std::log(sum_e);
+            }
+
+            // Check chosen logprob
+            int cid = hChosen[r];
+            float ref_clp = -std::numeric_limits<float>::infinity();
+            if (cid >= 0 && cid < V && std::isfinite(hLog[r * V + cid]) && std::isfinite(row_max)) {
+                ref_clp = float(double(hLog[r * V + cid]) - log_z);
+            }
+            if (std::isinf(ref_clp)) {
+                if (!(std::isinf(gChosenLP[r]) && gChosenLP[r] < 0.0f)) ok = false;
+            } else if (std::fabs(gChosenLP[r] - ref_clp) > 1e-5f) {
+                ok = false;
+            }
+
+            // Exact CPU top-K reference (descending value, ascending token id tie-break)
+            std::vector<int32_t> order(V);
+            std::iota(order.begin(), order.end(), 0);
+            std::partial_sort(order.begin(), order.begin() + top_k, order.end(), [&](int32_t a, int32_t b) {
+                float va = hLog[r * V + a], vb = hLog[r * V + b];
+                if (va != vb) return va > vb;
+                return a < b;
+            });
+            for (int k = 0; k < top_k; ++k) {
+                int32_t exp_id = order[k];
+                float exp_lp = (std::isfinite(row_max) && std::isfinite(hLog[r * V + exp_id]))
+                    ? float(double(hLog[r * V + exp_id]) - log_z)
+                    : -std::numeric_limits<float>::infinity();
+                if (gTopIds[r * top_k + k] != exp_id) ok = false;
+                float got_lp = gTopLP[r * top_k + k];
+                if (std::isinf(exp_lp)) {
+                    if (!(std::isinf(got_lp) && got_lp < 0.0f)) ok = false;
+                } else if (std::fabs(got_lp - exp_lp) > 1e-5f || got_lp > 0.0f) {
+                    ok = false;
+                }
+            }
+        }
+        // Spot-check exact tie-break order on row 1 and top-1 on row 2
+        if (gTopIds[1 * top_k + 0] != 17 || gTopIds[1 * top_k + 1] != 800 || gTopIds[1 * top_k + 2] != 1999) ok = false;
+        if (gTopIds[2 * top_k + 0] != (V - 1) || gTopIds[2 * top_k + 4] != (V - 5)) ok = false;
+        CHECK(ok, "compute_token_logprobs (chosen + top-5 vs FP64 ref + -Inf mask + ties + monotonic)");
+    }
+    std::printf("[5] sampling_mtp (incl. bitmask_bias + token_logprobs): checked\n");
 }
 
 // ============================================================================
@@ -1256,7 +1709,7 @@ void test_multirack_backend_dispatch(std::mt19937& rng) {
     const std::string saved_backend = sybila_kernel_active_backend();
     const std::string detected      = sybila_kernel_detected_arch();
     CHECK(sybila_kernel_abi_version() == SYBILA_KERNEL_ABI_VERSION, "kernel ABI version == v2");
-    CHECK(sybila_kernel_op_count() == 134u, "kernel OpTable op_count == 134");
+    CHECK(sybila_kernel_op_count() == 137u, "kernel OpTable op_count == 137");
     CHECK(!saved_backend.empty() && !detected.empty(), "backend introspection non-empty");
     CHECK(sybila_kernel_set_backend("invalid_backend_xyz") != 0, "reject invalid kernel backend");
 
@@ -1300,6 +1753,61 @@ void test_multirack_backend_dispatch(std::mt19937& rng) {
         max_gemm_diff = std::max(max_gemm_diff, std::fabs(gGemm[i] - aGemm[i]));
     CHECK(max_rms_diff <= 1e-2f, "live A/B generic vs auto RMSNorm match");
     CHECK(max_gemm_diff <= 1e-3f, "live A/B generic vs auto BF16 GEMM match");
+
+    // Live A/B 0-ULP / bit-exact parity for the 3 new ops across generic vs cdna!
+    {
+        constexpr int kRows = 2, kV = 1029, kWords = (kV + 31) / 32, kTopK = 5;
+        std::vector<float> hLog(kRows * kV);
+        for (int i = 0; i < kRows * kV; ++i) hLog[i] = dist(rng) * 3.0f;
+        std::vector<uint32_t> hMask(kRows * kWords, 0xAAAAAAAAu);
+        std::vector<int32_t>  hBIds = {1, 3, 5, 7}, hBCnt = {2, 2}, hChosen = {3, 7};
+        std::vector<float>    hBVals = {1.25f, -0.5f, 2.0f, 0.75f};
+
+        DevBuf<float>    dLGen(hLog.size()), dLCdna(hLog.size()), dBVals(hBVals.size());
+        DevBuf<uint32_t> dMask(hMask.size());
+        DevBuf<int32_t>  dBIds(hBIds.size()), dBCnt(hBCnt.size()), dChosen(hChosen.size());
+        DevBuf<float>    dCLGen(kRows), dCLCdna(kRows), dTLGen(kRows * kTopK), dTLCdna(kRows * kTopK);
+        DevBuf<int32_t>  dTIGen(kRows * kTopK), dTICdna(kRows * kTopK);
+        dMask.upload(hMask); dBIds.upload(hBIds); dBVals.upload(hBVals); dBCnt.upload(hBCnt); dChosen.upload(hChosen);
+
+        std::vector<int32_t> hEpIds = {0, 2, 5, 7, 1, 4, 6, 3};
+        DevBuf<int32_t> dEpIn(hEpIds.size()), dEpLocG(8), dEpLocC(8);
+        DevBuf<int32_t> dECG(4), dEOG(5), dSSG(8), dTEG(12), dTSG(12), dTCG(12), dNTG(1);
+        DevBuf<int32_t> dECC(4), dEOC(5), dSSC(8), dTEC(12), dTSC(12), dTCC(12), dNTC(1);
+        dEpIn.upload(hEpIds);
+
+        dLGen.upload(hLog);
+        CHECK(sybila_kernel_set_backend("generic") == 0, "A/B new ops -> generic");
+        sybila_apply_vocab_bitmask_and_bias(dLGen.ptr, dMask.ptr, kWords, dBIds.ptr, dBVals.ptr, dBCnt.ptr, 2,
+                                            nullptr, kRows, 1, kV, nullptr);
+        sybila_compute_token_logprobs(dLGen.ptr, dChosen.ptr, dCLGen.ptr, dTIGen.ptr, dTLGen.ptr, kRows, kV, kTopK, nullptr);
+        sybila_moe_plan_groups_ep(dEpIn.ptr, 2, 4, 4, 4, dEpLocG.ptr,
+                                  dECG.ptr, dEOG.ptr, dSSG.ptr, dTEG.ptr, dTSG.ptr, dTCG.ptr, dNTG.ptr, 16, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        dLCdna.upload(hLog);
+        CHECK(sybila_kernel_set_backend("cdna") == 0, "A/B new ops -> cdna");
+        sybila_apply_vocab_bitmask_and_bias(dLCdna.ptr, dMask.ptr, kWords, dBIds.ptr, dBVals.ptr, dBCnt.ptr, 2,
+                                            nullptr, kRows, 1, kV, nullptr);
+        sybila_compute_token_logprobs(dLCdna.ptr, dChosen.ptr, dCLCdna.ptr, dTICdna.ptr, dTLCdna.ptr, kRows, kV, kTopK, nullptr);
+        sybila_moe_plan_groups_ep(dEpIn.ptr, 2, 4, 4, 4, dEpLocC.ptr,
+                                  dECC.ptr, dEOC.ptr, dSSC.ptr, dTEC.ptr, dTSC.ptr, dTCC.ptr, dNTC.ptr, 16, nullptr);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        auto gLG = dLGen.download(), gLC = dLCdna.download();
+        bool mask_bit_exact = (std::memcmp(gLG.data(), gLC.data(), gLG.size() * sizeof(float)) == 0);
+        auto gCLG = dCLGen.download(), gCLC = dCLCdna.download();
+        auto gTLG = dTLGen.download(), gTLC = dTLCdna.download();
+        bool lp_exact = (dTIGen.download() == dTICdna.download()) &&
+                        (std::memcmp(gCLG.data(), gCLC.data(), gCLG.size() * sizeof(float)) == 0) &&
+                        (std::memcmp(gTLG.data(), gTLC.data(), gTLG.size() * sizeof(float)) == 0);
+        bool ep_exact = (dEpLocG.download() == dEpLocC.download()) &&
+                        (dECG.download() == dECC.download()) &&
+                        (dEOG.download() == dEOC.download()) &&
+                        (dNTG.download() == dNTC.download());
+        CHECK(mask_bit_exact && lp_exact && ep_exact,
+              "live A/B generic vs cdna 0-ULP bit-exact parity (bitmask_bias + logprobs + moe_plan_ep)");
+    }
 
     // Restore original backend so SYBILA_KERNEL_BACKEND env governs the rest of the run
     CHECK(sybila_kernel_set_backend(saved_backend.c_str()) == 0, "restore saved kernel backend");

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -486,15 +487,17 @@ size_t Qwen4Arch::extra_arena_bytes(const EngineConfig& cfg, const ModelManifest
                                     int max_toks, int max_dec_toks) const
 {
     const int tp = (cfg.tp_size > 0) ? cfg.tp_size : 1;
-    const size_t T    = static_cast<size_t>(std::max(max_toks, 64));
-    const size_t TD   = static_cast<size_t>(std::max(max_dec_toks, 64));
-    const size_t IL   = static_cast<size_t>(kMoeInterSize / tp);
-    const size_t IPR  = static_cast<size_t>(gdn_in_proj_rows(tp));
-    const size_t VDL  = static_cast<size_t>(kGdnValDim / tp);
-    const size_t QKVR = static_cast<size_t>(attn_qkv_rows(tp));
-    const size_t QHL  = static_cast<size_t>(kAttnNumQHeads / tp);
-    const size_t MT   = std::max((T * kTopK + 31) / 32 + kNumExperts,
-                                 TD * kTopK + kNumExperts);
+    const bool ep_active = cfg.is_ep_active();
+    const size_t T      = static_cast<size_t>(std::max(max_toks, 64));
+    const size_t TD     = static_cast<size_t>(std::max(max_dec_toks, 64));
+    const size_t SH_IL  = static_cast<size_t>(kSharedInterSize / tp);
+    const size_t MOE_IL = static_cast<size_t>(ep_active ? kMoeInterSize : (kMoeInterSize / tp));
+    const size_t IPR    = static_cast<size_t>(gdn_in_proj_rows(tp));
+    const size_t VDL    = static_cast<size_t>(kGdnValDim / tp);
+    const size_t QKVR   = static_cast<size_t>(attn_qkv_rows(tp));
+    const size_t QHL    = static_cast<size_t>(kAttnNumQHeads / tp);
+    const size_t MT     = std::max((T * kTopK + 31) / 32 + kNumExperts,
+                                   TD * kTopK + kNumExperts);
     const size_t split_slots = std::max(TD * 16, T);
     const size_t gdn_pf = sybila_gdn_chunkwise_scratch_bytes(max_toks, kGdnNumVHeads / tp);
     const int max_pos   = std::max(cfg.max_seq_len + 256, 32768);
@@ -515,8 +518,8 @@ size_t Qwen4Arch::extra_arena_bytes(const EngineConfig& cfg, const ModelManifest
     add(T * kHiddenSize * 2);                            // sublayer_in
     add(T * kHiddenSize * 2);                            // sublayer_out
     add(T * kHiddenSize * sizeof(float));                // moe_out_f32
-    add(T * 2 * IL * 2);                                 // shared_gu_out
-    add(T * IL * 2);                                     // shared_inter
+    add(T * 2 * SH_IL * 2);                              // shared_gu_out
+    add(T * SH_IL * 2);                                  // shared_inter
     add(T * kHiddenSize * 2);                            // shared_out
 
     add(T * IPR * 2);                                    // gdn_qkvz_ab
@@ -545,8 +548,9 @@ size_t Qwen4Arch::extra_arena_bytes(const EngineConfig& cfg, const ModelManifest
     add(T * (kHcHiddenSize + kHiddenSize) * 2);          // ple_kv_proj
 
     add(T * kTopK * sizeof(int32_t));                    // topk_ids
+    add(T * kTopK * sizeof(int32_t));                    // ep_local_topk_ids
     add(T * kTopK * sizeof(float));                      // topk_weights
-    add(T * kTopK * IL * 2);                             // moe_inter
+    add(T * kTopK * MOE_IL * 2);                         // moe_inter
     add(kNumExperts * sizeof(int32_t));                  // moe_exp_cnt
     add((kNumExperts + 1) * sizeof(int32_t));            // moe_exp_off
     add(T * kTopK * sizeof(int32_t));                    // moe_sorted
@@ -639,15 +643,17 @@ void Qwen4Arch::ensure_arch_scratch(GpuContext& ctx, int rank) {
 
     const auto& ca = ctx.arena[rank];
     const int tp   = ctx.tp_size;
-    const size_t T    = static_cast<size_t>(std::max(ca.max_toks, 64));
-    const size_t TD   = static_cast<size_t>(std::max(ca.max_dec_toks, 64));
-    const size_t IL   = static_cast<size_t>(kMoeInterSize / tp);
-    const size_t IPR  = static_cast<size_t>(gdn_in_proj_rows(tp));
-    const size_t VDL  = static_cast<size_t>(kGdnValDim / tp);
-    const size_t QKVR = static_cast<size_t>(attn_qkv_rows(tp));
-    const size_t QHL  = static_cast<size_t>(kAttnNumQHeads / tp);
-    const size_t MT   = std::max((T * kTopK + 31) / 32 + kNumExperts,
-                                 TD * kTopK + kNumExperts);
+    const bool ep_active = ctx.cfg.is_ep_active();
+    const size_t T      = static_cast<size_t>(std::max(ca.max_toks, 64));
+    const size_t TD     = static_cast<size_t>(std::max(ca.max_dec_toks, 64));
+    const size_t SH_IL  = static_cast<size_t>(kSharedInterSize / tp);
+    const size_t MOE_IL = static_cast<size_t>(ep_active ? kMoeInterSize : (kMoeInterSize / tp));
+    const size_t IPR    = static_cast<size_t>(gdn_in_proj_rows(tp));
+    const size_t VDL    = static_cast<size_t>(kGdnValDim / tp);
+    const size_t QKVR   = static_cast<size_t>(attn_qkv_rows(tp));
+    const size_t QHL    = static_cast<size_t>(kAttnNumQHeads / tp);
+    const size_t MT     = std::max((T * kTopK + 31) / 32 + kNumExperts,
+                                   TD * kTopK + kNumExperts);
     const size_t split_slots = std::max(TD * 16, T);
     const size_t gdn_pf      = sybila_gdn_chunkwise_scratch_bytes(ca.max_toks, kGdnNumVHeads / tp);
     const int max_pos        = std::max(ctx.cfg.max_seq_len + 256, 32768);
@@ -671,8 +677,8 @@ void Qwen4Arch::ensure_arch_scratch(GpuContext& ctx, int rank) {
     carve(ar.sublayer_in,         T * kHiddenSize * 2);
     carve(ar.sublayer_out,        T * kHiddenSize * 2);
     carve(ar.moe_out_f32,         T * kHiddenSize * sizeof(float));
-    carve(ar.shared_gu_out,       T * 2 * IL * 2);
-    carve(ar.shared_inter,        T * IL * 2);
+    carve(ar.shared_gu_out,       T * 2 * SH_IL * 2);
+    carve(ar.shared_inter,        T * SH_IL * 2);
     carve(ar.shared_out,          T * kHiddenSize * 2);
 
     carve(ar.gdn_qkvz_ab,         T * IPR * 2);
@@ -701,8 +707,9 @@ void Qwen4Arch::ensure_arch_scratch(GpuContext& ctx, int rank) {
     carve(ar.ple_kv_proj,         T * (kHcHiddenSize + kHiddenSize) * 2);
 
     carve(ar.topk_ids,            T * kTopK * sizeof(int32_t));
+    carve(ar.ep_local_topk_ids,   T * kTopK * sizeof(int32_t));
     carve(ar.topk_weights,        T * kTopK * sizeof(float));
-    carve(ar.moe_inter,           T * kTopK * IL * 2);
+    carve(ar.moe_inter,           T * kTopK * MOE_IL * 2);
     carve(ar.moe_exp_cnt,         kNumExperts * sizeof(int32_t));
     carve(ar.moe_exp_off,         (kNumExperts + 1) * sizeof(int32_t));
     carve(ar.moe_sorted,          T * kTopK * sizeof(int32_t));
@@ -721,8 +728,45 @@ void Qwen4Arch::ensure_arch_scratch(GpuContext& ctx, int rank) {
 }
 
 // ============================================================================
-// Weight Loader (Parallel TP Upload + NUMA-Pinned Host-Mapped PLE)
+// Weight Loader (Parallel TP+EP Upload + NUMA-Pinned Host-Mapped PLE)
 // ============================================================================
+
+void Qwen4Arch::rebuild_ple_ptrs(GpuContext& ctx) {
+    const int tp = tp_size_;
+    const int pp = pp_size_;
+    const auto& cfg = ctx.cfg;
+    if (!cfg.load_ple || tp <= 0) return;
+    const int64_t ple_rows_r = kPleTotalRows / tp;
+    for (int r = 0; r < total_ranks_; ++r) {
+        const int stage = ctx.stage_of(r);
+        const StageLayerRange range = layer_range_for_stage(kNumLayers, pp, stage);
+        if (range.contains(kPleLayerIdx) && weights_[r].ple.loaded) {
+            auto& pt = ple_ptrs_[r];
+            std::memset(&pt, 0, sizeof(pt));
+            pt.tp_size       = tp;
+            pt.rows_per_rank = ple_rows_r;
+            pt.weight_scale  = host_ple_scale_;
+            pt.multipliers   = weights_[r].ple.multipliers;
+            pt.vocab_sizes   = weights_[r].ple.vocab_sizes;
+            pt.offsets       = weights_[r].ple.offsets;
+            if (cfg.ple_on_host) (void)hipSetDevice(cfg.device_ids[static_cast<size_t>(r)]);
+            for (int k = 0; k < tp; ++k) {
+                const int peer = ctx.global_rank(stage, k);
+                if (cfg.ple_on_host && weights_[peer].ple.ngram_fp8_host != nullptr) {
+                    void* dptr = nullptr;
+                    if (hipHostGetDevicePointer(&dptr, weights_[peer].ple.ngram_fp8_host, 0) == hipSuccess && dptr) {
+                        pt.rank_fp8[k] = static_cast<const uint8_t*>(dptr);
+                    } else {
+                        (void)hipGetLastError();
+                        pt.rank_fp8[k] = weights_[peer].ple.ngram_fp8;
+                    }
+                } else {
+                    pt.rank_fp8[k] = weights_[peer].ple.ngram_fp8;
+                }
+            }
+        }
+    }
+}
 
 bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -733,71 +777,90 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     const int pp = pp_size_;
     const auto& cfg = ctx.cfg;
     const auto& m   = ctx.manifest;
+
+    if (cfg.ep_size != 1 && cfg.ep_size != tp) {
+        std::fprintf(stderr, "[sybila][qwen4] ERROR: ep_size=%d must be 1 or equal to tp_size=%d\n",
+                     cfg.ep_size, tp);
+        return false;
+    }
+    if (cfg.is_ep_active() && (kNumExperts % cfg.ep_size != 0)) {
+        std::fprintf(stderr, "[sybila][qwen4] ERROR: ep_size=%d does not evenly divide kNumExperts=%d\n",
+                     cfg.ep_size, kNumExperts);
+        return false;
+    }
+    ep_size_ = cfg.is_ep_active() ? cfg.ep_size : 1;
+    const bool ep_active = (ep_size_ > 1);
+
     const bool do_ple = cfg.load_ple;
     const bool do_mtp = cfg.load_spec && ckpt.has("mtp.fc_embedding.weight");
 
-    const size_t vocab_l   = static_cast<size_t>(cfg.vocab_local(m));
-    const size_t inter_l   = static_cast<size_t>(kMoeInterSize / tp);
-    const size_t n_sc_l    = static_cast<size_t>(moe_scale_n_blocks(static_cast<int>(inter_l)));
-    const size_t kd_l      = static_cast<size_t>(kGdnKeyDim / tp);
-    const size_t vd_l      = static_cast<size_t>(kGdnValDim / tp);
-    const size_t vh_l      = static_cast<size_t>(kGdnNumVHeads / tp);
-    const size_t gdn_ipr   = static_cast<size_t>(gdn_in_proj_rows(tp));
-    const size_t qh_l      = static_cast<size_t>(kAttnNumQHeads / tp);
-    const size_t kvh_l     = static_cast<size_t>(attn_kv_heads_local(tp));
-    const size_t qkv_r     = static_cast<size_t>(attn_qkv_rows(tp));
-    const int64_t ple_rows_r = kPleTotalRows / tp;
+    const size_t vocab_l        = static_cast<size_t>(cfg.vocab_local(m));
+    const size_t shared_inter_l = static_cast<size_t>(kSharedInterSize / tp);
+    const size_t routed_inter_l = static_cast<size_t>(ep_active ? kMoeInterSize : (kMoeInterSize / tp));
+    const size_t routed_n_sc_l  = static_cast<size_t>(moe_scale_n_blocks(static_cast<int>(routed_inter_l)));
+    const size_t kd_l           = static_cast<size_t>(kGdnKeyDim / tp);
+    const size_t vd_l           = static_cast<size_t>(kGdnValDim / tp);
+    const size_t vh_l           = static_cast<size_t>(kGdnNumVHeads / tp);
+    const size_t gdn_ipr        = static_cast<size_t>(gdn_in_proj_rows(tp));
+    const size_t qh_l           = static_cast<size_t>(kAttnNumQHeads / tp);
+    const size_t kvh_l          = static_cast<size_t>(attn_kv_heads_local(tp));
+    const size_t qkv_r          = static_cast<size_t>(attn_qkv_rows(tp));
+    const int64_t ple_rows_r    = kPleTotalRows / tp;
 
     std::mutex ple_reg_mu;
     std::atomic<bool> alloc_ok{true};
 
+    auto alloc_w = [&](int rank, auto*& field, size_t bytes, bool zero, const char* tag) -> bool {
+        using PtrT = std::remove_reference_t<decltype(field)>;
+        void* p = gpu_alloc(bytes, zero, rank, tag);
+        field = static_cast<PtrT>(p);
+        if (!p) return false;
+        weight_slots_[rank].push_back(TrackedWeightBuf::make(field, bytes));
+        return true;
+    };
+
     auto alloc_hc = [&](HcWeights& hc, int rank) -> bool {
-        hc.hc_norm    = gpu_alloc(kHcHiddenSize * 2, false, rank, "hc_norm");
-        hc.down_inj_w = gpu_alloc(272ULL * kHcHiddenSize * 2, true, rank, "hc_down_inj");
-        hc.up_w       = gpu_alloc(static_cast<size_t>(kHcHiddenSize) * kHcLowrank * 2, false, rank, "hc_up");
-        return hc.hc_norm && hc.down_inj_w && hc.up_w;
+        return alloc_w(rank, hc.hc_norm, kHcHiddenSize * 2, false, "hc_norm") &&
+               alloc_w(rank, hc.down_inj_w, 272ULL * kHcHiddenSize * 2, true, "hc_down_inj") &&
+               alloc_w(rank, hc.up_w, static_cast<size_t>(kHcHiddenSize) * kHcLowrank * 2, false, "hc_up");
     };
 
     auto alloc_fa = [&](FullAttnWeights& fa, int rank) -> bool {
-        fa.qkv_proj    = gpu_alloc(qkv_r * kHiddenSize * 2, false, rank, "fa_qkv");
-        fa.q_norm      = gpu_alloc(kAttnHeadDim * 2, false, rank, "fa_qnorm");
-        fa.k_norm      = gpu_alloc(kAttnHeadDim * 2, false, rank, "fa_knorm");
-        fa.o_proj      = gpu_alloc(static_cast<size_t>(kHiddenSize) * qh_l * kAttnHeadDim * 2, false, rank, "fa_o");
-        fa.idx_qk_proj = gpu_alloc(640ULL * kHiddenSize * 2, false, rank, "fa_idx_qk");
-        fa.idx_q_norm  = gpu_alloc(kQsaIndexerHeadDim * 2, false, rank, "fa_idx_qn");
-        fa.idx_k_norm  = gpu_alloc(kQsaIndexerHeadDim * 2, false, rank, "fa_idx_kn");
-        return fa.qkv_proj && fa.q_norm && fa.k_norm && fa.o_proj &&
-               fa.idx_qk_proj && fa.idx_q_norm && fa.idx_k_norm;
+        return alloc_w(rank, fa.qkv_proj, qkv_r * kHiddenSize * 2, false, "fa_qkv") &&
+               alloc_w(rank, fa.q_norm, kAttnHeadDim * 2, false, "fa_qnorm") &&
+               alloc_w(rank, fa.k_norm, kAttnHeadDim * 2, false, "fa_knorm") &&
+               alloc_w(rank, fa.o_proj, static_cast<size_t>(kHiddenSize) * qh_l * kAttnHeadDim * 2, false, "fa_o") &&
+               alloc_w(rank, fa.idx_qk_proj, 640ULL * kHiddenSize * 2, false, "fa_idx_qk") &&
+               alloc_w(rank, fa.idx_q_norm, kQsaIndexerHeadDim * 2, false, "fa_idx_qn") &&
+               alloc_w(rank, fa.idx_k_norm, kQsaIndexerHeadDim * 2, false, "fa_idx_kn");
     };
 
     auto alloc_la = [&](LinearAttnWeights& la, int rank) -> bool {
-        la.in_proj_qkvz_ab = gpu_alloc(gdn_ipr * kHiddenSize * 2, true, rank, "gdn_in");
-        la.conv1d_w        = gpu_alloc((2 * kd_l + vd_l) * kGdnConvKernel * 2, false, rank, "gdn_conv");
-        la.neg_exp_A       = static_cast<float*>(gpu_alloc(vh_l * sizeof(float), false, rank, "gdn_A"));
-        la.dt_bias         = static_cast<float*>(gpu_alloc(vh_l * sizeof(float), false, rank, "gdn_dt"));
-        la.norm_w          = gpu_alloc(kGdnHeadDim * 2, false, rank, "gdn_norm");
-        la.out_proj        = gpu_alloc(static_cast<size_t>(kHiddenSize) * vd_l * 2, false, rank, "gdn_out");
-        return la.in_proj_qkvz_ab && la.conv1d_w && la.neg_exp_A && la.dt_bias && la.norm_w && la.out_proj;
+        return alloc_w(rank, la.in_proj_qkvz_ab, gdn_ipr * kHiddenSize * 2, true, "gdn_in") &&
+               alloc_w(rank, la.conv1d_w, (2 * kd_l + vd_l) * kGdnConvKernel * 2, false, "gdn_conv") &&
+               alloc_w(rank, la.neg_exp_A, vh_l * sizeof(float), false, "gdn_A") &&
+               alloc_w(rank, la.dt_bias, vh_l * sizeof(float), false, "gdn_dt") &&
+               alloc_w(rank, la.norm_w, kGdnHeadDim * 2, false, "gdn_norm") &&
+               alloc_w(rank, la.out_proj, static_cast<size_t>(kHiddenSize) * vd_l * 2, false, "gdn_out");
     };
 
     auto alloc_moe = [&](MoeWeights& mw, int rank) -> bool {
-        mw.gate_w      = gpu_alloc(static_cast<size_t>(kNumExperts) * kHiddenSize * 2, false, rank, "moe_gate");
-        mw.w13_fp8     = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(kNumExperts) * 2 * inter_l * kHiddenSize, false, rank, "moe_w13"));
-        mw.s13_f32     = static_cast<float*>(gpu_alloc(static_cast<size_t>(kNumExperts) * 2 * n_sc_l * 16 * sizeof(float), false, rank, "moe_s13"));
-        mw.w2_fp8      = static_cast<uint8_t*>(gpu_alloc(static_cast<size_t>(kNumExperts) * kHiddenSize * inter_l, false, rank, "moe_w2"));
-        mw.s2_f32      = static_cast<float*>(gpu_alloc(static_cast<size_t>(kNumExperts) * 16 * n_sc_l * sizeof(float), false, rank, "moe_s2"));
-        mw.shared_gu   = gpu_alloc(2 * inter_l * kHiddenSize * 2, false, rank, "sh_gu");
-        mw.shared_dn   = gpu_alloc(static_cast<size_t>(kHiddenSize) * inter_l * 2, false, rank, "sh_dn");
-        mw.shared_gate = gpu_alloc(kHiddenSize * 2, false, rank, "sh_gate");
-        return mw.gate_w && mw.w13_fp8 && mw.s13_f32 && mw.w2_fp8 && mw.s2_f32 &&
-               mw.shared_gu && mw.shared_dn && mw.shared_gate;
+        const ExpertRange er = ep_expert_range(kNumExperts, ep_size_, ctx.tp_rank_of(rank));
+        const size_t local_e = static_cast<size_t>(er.count);
+        return alloc_w(rank, mw.gate_w, static_cast<size_t>(kNumExperts) * kHiddenSize * 2, false, "moe_gate") &&
+               alloc_w(rank, mw.w13_fp8, local_e * 2 * routed_inter_l * kHiddenSize, false, "moe_w13") &&
+               alloc_w(rank, mw.s13_f32, local_e * 2 * routed_n_sc_l * 16 * sizeof(float), false, "moe_s13") &&
+               alloc_w(rank, mw.w2_fp8, local_e * kHiddenSize * routed_inter_l, false, "moe_w2") &&
+               alloc_w(rank, mw.s2_f32, local_e * 16 * routed_n_sc_l * sizeof(float), false, "moe_s2") &&
+               alloc_w(rank, mw.shared_gu, 2 * shared_inter_l * kHiddenSize * 2, false, "sh_gu") &&
+               alloc_w(rank, mw.shared_dn, static_cast<size_t>(kHiddenSize) * shared_inter_l * 2, false, "sh_dn") &&
+               alloc_w(rank, mw.shared_gate, kHiddenSize * 2, false, "sh_gate");
     };
 
     auto alloc_ple_shard = [&](PleWeights& p, size_t bytes, int rank, int dev_id) -> bool {
         if (!cfg.ple_on_host) {
-            p.ngram_fp8 = static_cast<uint8_t*>(gpu_alloc(bytes, false, rank, "ple_fp8"));
             p.ngram_fp8_bytes = bytes;
-            return p.ngram_fp8 != nullptr;
+            return alloc_w(rank, p.ngram_fp8, bytes, false, "ple_fp8");
         }
         constexpr size_t kHuge = 2ULL * 1024ULL * 1024ULL;
         const size_t abytes = align_up(bytes, kHuge);
@@ -878,15 +941,17 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         const StageLayerRange range = layer_range_for_stage(kNumLayers, pp, stage);
         const bool owns_ple = range.contains(kPleLayerIdx);
 
+        weight_slots_[rank].clear();
+        std::vector<uint8_t>().swap(host_weight_slab_[rank]);
+
         bool ok = (hipSetDevice(dev) == hipSuccess);
         auto& rw = weights_[rank];
         if (ok && (is_first || (is_last && do_mtp))) {
-            rw.embed_tokens = gpu_alloc(static_cast<size_t>(m.vocab_size) * kHiddenSize * 2, false, rank, "embed");
-            ok = (rw.embed_tokens != nullptr);
+            ok = alloc_w(rank, rw.embed_tokens, static_cast<size_t>(m.vocab_size) * kHiddenSize * 2, false, "embed");
         }
         if (ok && is_last) {
-            rw.lm_head = gpu_alloc(vocab_l * kHiddenSize * 2, false, rank, "lm_head");
-            ok = (rw.lm_head != nullptr) && alloc_hc(rw.hc_mixer, rank);
+            ok = alloc_w(rank, rw.lm_head, vocab_l * kHiddenSize * 2, false, "lm_head") &&
+                 alloc_hc(rw.hc_mixer, rank);
         }
         for (int l = range.start; l < range.end && ok; ++l) {
             auto& lw = rw.layers[l];
@@ -899,25 +964,22 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             auto& p = rw.ple;
             ok = alloc_ple_shard(p, static_cast<size_t>(ple_rows_r) * kPleHeadDim, rank, dev);
             if (ok) {
-                p.multipliers  = static_cast<int64_t*>(gpu_alloc(kPleNgramSize * sizeof(int64_t), false, rank, "ple_mult"));
-                p.vocab_sizes  = static_cast<int64_t*>(gpu_alloc(kPleNumHeads * sizeof(int64_t), false, rank, "ple_vs"));
-                p.offsets      = static_cast<int64_t*>(gpu_alloc(kPleNumHeads * sizeof(int64_t), false, rank, "ple_off"));
-                p.key_val_proj = gpu_alloc(static_cast<size_t>(kHcHiddenSize + kHiddenSize) * kPleEmbedDim * 2, false, rank, "ple_kvp");
-                p.norm_key     = gpu_alloc(kHcHiddenSize * 2, false, rank, "ple_nk");
-                p.norm_query   = gpu_alloc(kHcHiddenSize * 2, false, rank, "ple_nq");
-                p.norm_conv    = gpu_alloc(kHcHiddenSize * 2, false, rank, "ple_nc");
-                p.conv1d_w     = gpu_alloc(kHcHiddenSize * kPleConvKernel * 2, false, rank, "ple_conv");
-                ok = p.multipliers && p.vocab_sizes && p.offsets && p.key_val_proj &&
-                     p.norm_key && p.norm_query && p.norm_conv && p.conv1d_w;
+                ok = alloc_w(rank, p.multipliers, kPleNgramSize * sizeof(int64_t), false, "ple_mult") &&
+                     alloc_w(rank, p.vocab_sizes, kPleNumHeads * sizeof(int64_t), false, "ple_vs") &&
+                     alloc_w(rank, p.offsets, kPleNumHeads * sizeof(int64_t), false, "ple_off") &&
+                     alloc_w(rank, p.key_val_proj, static_cast<size_t>(kHcHiddenSize + kHiddenSize) * kPleEmbedDim * 2, false, "ple_kvp") &&
+                     alloc_w(rank, p.norm_key, kHcHiddenSize * 2, false, "ple_nk") &&
+                     alloc_w(rank, p.norm_query, kHcHiddenSize * 2, false, "ple_nq") &&
+                     alloc_w(rank, p.norm_conv, kHcHiddenSize * 2, false, "ple_nc") &&
+                     alloc_w(rank, p.conv1d_w, kHcHiddenSize * kPleConvKernel * 2, false, "ple_conv");
             }
         }
         if (ok && do_mtp && is_last) {
             auto& mtp = rw.mtp;
-            mtp.pre_fc_norm_embed  = gpu_alloc(kHiddenSize * 2, false, rank, "mtp_ne");
-            mtp.pre_fc_norm_hidden = gpu_alloc(kHcHiddenSize * 2, false, rank, "mtp_nh");
-            mtp.fc_embed           = gpu_alloc(static_cast<size_t>(kHiddenSize) * kHiddenSize * 2, false, rank, "mtp_fce");
-            mtp.fc_hidden          = gpu_alloc(static_cast<size_t>(kHiddenSize) * kHiddenSize * 2, false, rank, "mtp_fch");
-            ok = mtp.pre_fc_norm_embed && mtp.pre_fc_norm_hidden && mtp.fc_embed && mtp.fc_hidden &&
+            ok = alloc_w(rank, mtp.pre_fc_norm_embed, kHiddenSize * 2, false, "mtp_ne") &&
+                 alloc_w(rank, mtp.pre_fc_norm_hidden, kHcHiddenSize * 2, false, "mtp_nh") &&
+                 alloc_w(rank, mtp.fc_embed, static_cast<size_t>(kHiddenSize) * kHiddenSize * 2, false, "mtp_fce") &&
+                 alloc_w(rank, mtp.fc_hidden, static_cast<size_t>(kHiddenSize) * kHiddenSize * 2, false, "mtp_fch") &&
                  alloc_hc(mtp.attn_hc, rank) && alloc_hc(mtp.mlp_hc, rank) &&
                  alloc_fa(mtp.full_attn, rank) && alloc_moe(mtp.moe, rank) &&
                  alloc_hc(mtp.hc_mixer, rank);
@@ -926,7 +988,7 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     });
 
     if (!alloc_ok.load()) {
-        free_resources(ctx);
+        free_weights(ctx);
         return false;
     }
 
@@ -1108,55 +1170,59 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         auto load_moe = [&](const std::string& pfx, MoeWeights& mw) -> bool {
             bool ok = load_bf16_rep(pfx + "mlp.gate.weight", mw.gate_w, 0,
                                     static_cast<size_t>(kNumExperts) * kHiddenSize);
-            const size_t sc_r0 = (static_cast<size_t>(tp_rank) * inter_l) / kFp8BlockSize;
-            const size_t col0  = static_cast<size_t>(tp_rank) * inter_l;
+            const ExpertRange er = ep_expert_range(kNumExperts, ep_size_, tp_rank);
+            const int local_e = er.count;
+            const size_t r_col0  = ep_active ? 0ULL : (static_cast<size_t>(tp_rank) * routed_inter_l);
+            const size_t r_sc_r0 = r_col0 / kFp8BlockSize;
+            const size_t sh_col0 = static_cast<size_t>(tp_rank) * shared_inter_l;
 
-            // Pack all 256 experts into contiguous host buffers then single H2D copy per tensor!
-            std::vector<uint8_t> h_w13(static_cast<size_t>(kNumExperts) * 2 * inter_l * kHiddenSize);
-            std::vector<float>   h_s13(static_cast<size_t>(kNumExperts) * 2 * n_sc_l * 16);
-            std::vector<uint8_t> h_w2(static_cast<size_t>(kNumExperts) * kHiddenSize * inter_l);
-            std::vector<float>   h_s2(static_cast<size_t>(kNumExperts) * 16 * n_sc_l);
+            // Pack all local experts into contiguous host buffers then single H2D copy per tensor!
+            std::vector<uint8_t> h_w13(static_cast<size_t>(local_e) * 2 * routed_inter_l * kHiddenSize);
+            std::vector<float>   h_s13(static_cast<size_t>(local_e) * 2 * routed_n_sc_l * 16);
+            std::vector<uint8_t> h_w2(static_cast<size_t>(local_e) * kHiddenSize * routed_inter_l);
+            std::vector<float>   h_s2(static_cast<size_t>(local_e) * 16 * routed_n_sc_l);
 
-            for (int e = 0; e < kNumExperts && ok; ++e) {
+            for (int le = 0; le < local_e && ok; ++le) {
+                const int e = er.start + le;
                 const std::string ep = pfx + "mlp.experts." + std::to_string(e) + ".";
 
-                // W13 gate & up FP8 row-shard
-                const size_t w13_g_off = (static_cast<size_t>(e) * 2 * inter_l) * kHiddenSize;
-                const size_t w13_u_off = w13_g_off + inter_l * kHiddenSize;
-                ok &= ckpt.read_slice(ep + "gate_proj.weight", col0 * kHiddenSize,
-                                      inter_l * kHiddenSize, h_w13.data() + w13_g_off);
-                ok &= ckpt.read_slice(ep + "up_proj.weight", col0 * kHiddenSize,
-                                      inter_l * kHiddenSize, h_w13.data() + w13_u_off);
+                // W13 gate & up FP8 row-shard (full when EP active)
+                const size_t w13_g_off = (static_cast<size_t>(le) * 2 * routed_inter_l) * kHiddenSize;
+                const size_t w13_u_off = w13_g_off + routed_inter_l * kHiddenSize;
+                ok &= ckpt.read_slice(ep + "gate_proj.weight", r_col0 * kHiddenSize,
+                                      routed_inter_l * kHiddenSize, h_w13.data() + w13_g_off);
+                ok &= ckpt.read_slice(ep + "up_proj.weight", r_col0 * kHiddenSize,
+                                      routed_inter_l * kHiddenSize, h_w13.data() + w13_u_off);
 
                 // S13 gate & up F32
-                const size_t s13_g_off = (static_cast<size_t>(e) * 2 * n_sc_l) * 16;
-                const size_t s13_u_off = s13_g_off + n_sc_l * 16;
+                const size_t s13_g_off = (static_cast<size_t>(le) * 2 * routed_n_sc_l) * 16;
+                const size_t s13_u_off = s13_g_off + routed_n_sc_l * 16;
                 auto load_s13_part = [&](const std::string& nm, float* dst_s) -> bool {
                     const SafetensorEntry* se = ckpt.find(nm);
                     if (!se || !ckpt.read_tensor_host(nm, raw_buf)) return false;
                     f32_buf.resize(4 * 16);
                     convert_to_f32_cpu(raw_buf.data(), se->dtype, f32_buf.data(), 4 * 16);
-                    std::memcpy(dst_s, f32_buf.data() + sc_r0 * 16, n_sc_l * 16 * sizeof(float));
+                    std::memcpy(dst_s, f32_buf.data() + r_sc_r0 * 16, routed_n_sc_l * 16 * sizeof(float));
                     return true;
                 };
                 ok &= load_s13_part(ep + "gate_proj.weight_scale_inv", h_s13.data() + s13_g_off);
                 ok &= load_s13_part(ep + "up_proj.weight_scale_inv",   h_s13.data() + s13_u_off);
 
-                // W2 FP8 col-shard [2048, 512] -> [2048, inter_l]
+                // W2 FP8 col-shard [2048, 512] -> [2048, routed_inter_l]
                 if (ok && ckpt.read_tensor_host(ep + "down_proj.weight", raw_buf)) {
-                    uint8_t* d_w2 = h_w2.data() + static_cast<size_t>(e) * kHiddenSize * inter_l;
-                    if (col0 == 0 && inter_l == kMoeInterSize) {
-                        std::memcpy(d_w2, raw_buf.data(), static_cast<size_t>(kHiddenSize) * inter_l);
+                    uint8_t* d_w2 = h_w2.data() + static_cast<size_t>(le) * kHiddenSize * routed_inter_l;
+                    if (r_col0 == 0 && routed_inter_l == kMoeInterSize) {
+                        std::memcpy(d_w2, raw_buf.data(), static_cast<size_t>(kHiddenSize) * routed_inter_l);
                     } else {
                         for (size_t r = 0; r < kHiddenSize; ++r) {
-                            std::memcpy(d_w2 + r * inter_l, raw_buf.data() + r * kMoeInterSize + col0, inter_l);
+                            std::memcpy(d_w2 + r * routed_inter_l, raw_buf.data() + r * kMoeInterSize + r_col0, routed_inter_l);
                         }
                     }
                 } else {
                     ok = false;
                 }
 
-                // S2 F32 col-shard [16, 4] -> [16, n_sc_l]
+                // S2 F32 col-shard [16, 4] -> [16, routed_n_sc_l]
                 if (ok) {
                     const std::string s2_nm = ep + "down_proj.weight_scale_inv";
                     const SafetensorEntry* se = ckpt.find(s2_nm);
@@ -1164,9 +1230,9 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                     if (ok) {
                         f32_buf.resize(16 * 4);
                         convert_to_f32_cpu(raw_buf.data(), se->dtype, f32_buf.data(), 16 * 4);
-                        float* d_s2 = h_s2.data() + static_cast<size_t>(e) * 16 * n_sc_l;
+                        float* d_s2 = h_s2.data() + static_cast<size_t>(le) * 16 * routed_n_sc_l;
                         for (size_t r = 0; r < 16; ++r) {
-                            std::memcpy(d_s2 + r * n_sc_l, f32_buf.data() + r * 4 + sc_r0, n_sc_l * sizeof(float));
+                            std::memcpy(d_s2 + r * routed_n_sc_l, f32_buf.data() + r * 4 + r_sc_r0, routed_n_sc_l * sizeof(float));
                         }
                     }
                 }
@@ -1181,11 +1247,11 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             }
 
             ok &= load_bf16_row_shard(pfx + "mlp.shared_expert.gate_proj.weight", mw.shared_gu, 0,
-                                      inter_l, kHiddenSize, col0);
+                                      shared_inter_l, kHiddenSize, sh_col0);
             ok &= load_bf16_row_shard(pfx + "mlp.shared_expert.up_proj.weight", mw.shared_gu,
-                                      inter_l * kHiddenSize * 2, inter_l, kHiddenSize, col0);
+                                      shared_inter_l * kHiddenSize * 2, shared_inter_l, kHiddenSize, sh_col0);
             ok &= load_bf16_col_shard(pfx + "mlp.shared_expert.down_proj.weight", mw.shared_dn,
-                                      kHiddenSize, kSharedInterSize, col0, inter_l);
+                                      kHiddenSize, kSharedInterSize, sh_col0, shared_inter_l);
             ok &= load_bf16_rep(pfx + "mlp.shared_expert_gate.weight", mw.shared_gate, 0, kHiddenSize);
             return ok;
         };
@@ -1284,47 +1350,21 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     });
 
     if (!load_ok.load()) {
-        free_resources(ctx);
+        free_weights(ctx);
         return false;
     }
 
     // 3. Finalize UVA P2P / host-mapped PLE table pointers across stage-local TP peers!
-    for (int r = 0; r < total_ranks_; ++r) {
-        const int stage = ctx.stage_of(r);
-        const StageLayerRange range = layer_range_for_stage(kNumLayers, pp, stage);
-        if (do_ple && range.contains(kPleLayerIdx)) {
-            auto& pt = ple_ptrs_[r];
-            std::memset(&pt, 0, sizeof(pt));
-            pt.tp_size       = tp;
-            pt.rows_per_rank = ple_rows_r;
-            pt.weight_scale  = host_ple_scale_;
-            pt.multipliers   = weights_[r].ple.multipliers;
-            pt.vocab_sizes   = weights_[r].ple.vocab_sizes;
-            pt.offsets       = weights_[r].ple.offsets;
-            if (cfg.ple_on_host) (void)hipSetDevice(cfg.device_ids[static_cast<size_t>(r)]);
-            for (int k = 0; k < tp; ++k) {
-                const int peer = ctx.global_rank(stage, k);
-                if (cfg.ple_on_host && weights_[peer].ple.ngram_fp8_host != nullptr) {
-                    void* dptr = nullptr;
-                    if (hipHostGetDevicePointer(&dptr, weights_[peer].ple.ngram_fp8_host, 0) == hipSuccess && dptr) {
-                        pt.rank_fp8[k] = static_cast<const uint8_t*>(dptr);
-                    } else {
-                        (void)hipGetLastError();
-                        pt.rank_fp8[k] = weights_[peer].ple.ngram_fp8;
-                    }
-                } else {
-                    pt.rank_fp8[k] = weights_[peer].ple.ngram_fp8;
-                }
-            }
-        }
-    }
-    spec_loaded_ = do_mtp && weights_[ctx.last_stage_root()].mtp.loaded;
+    rebuild_ple_ptrs(ctx);
+    weights_loaded_ = true;
+    spec_loaded_    = do_mtp && weights_[ctx.last_stage_root()].mtp.loaded;
+    sleep_level_    = 0;
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-        "[sybila][qwen4] Loaded 40L + PLE(%s) + MTP(%d) across PP=%d x TP=%d in %.2fs\n",
+        "[sybila][qwen4] Loaded 40L + PLE(%s) + MTP(%d) across PP=%d x TP=%d (EP=%d) in %.2fs\n",
         !do_ple ? "off" : (cfg.ple_on_host ? "host" : "vram"),
-        spec_loaded_ ? 1 : 0, pp, tp, secs);
+        spec_loaded_ ? 1 : 0, pp, tp, ep_size_, secs);
     return true;
 }
 
@@ -1502,13 +1542,50 @@ bool Qwen4Arch::alloc_state_pools(GpuContext& ctx,
     });
 
     if (!ok_all.load()) {
-        free_resources(ctx);
+        free_state_pools(ctx);
         return false;
     }
     return true;
 }
 
-void Qwen4Arch::free_resources(GpuContext& ctx) {
+void Qwen4Arch::free_state_pools(GpuContext& ctx) {
+    if (total_ranks_ <= 0 && tp_size_ <= 0) return;
+    ctx.parallel_for_ranks([&](int rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        auto& st = states_[rank];
+        for (int i = 0; i < kNumLinearLayers; ++i) {
+            hip_free_ptr(st.gdn_conv_pool[i]);
+            hip_free_ptr(st.gdn_ssm_pool[i]);
+            hip_free_ptr(st.pc_gdn_conv[i]);
+            hip_free_ptr(st.pc_gdn_ssm[i]);
+        }
+        hip_free_ptr(st.ple_conv_pool);
+        hip_free_ptr(st.ple_ngram_pool);
+        hip_free_ptr(st.pc_ple_conv);
+        hip_free_ptr(st.pc_ple_ngram);
+        hip_free_ptr(st.pc_prev_h);
+        for (int i = 0; i < kNumFullAttnLayers; ++i) {
+            hip_free_ptr(st.k_cache[i]);
+            hip_free_ptr(st.v_cache[i]);
+            hip_free_ptr(st.qsa_k_raw[i]);
+            hip_free_ptr(st.qsa_k_comp[i]);
+            hip_free_ptr(st.pc_qsa_k_raw[i]);
+        }
+        hip_free_ptr(st.mtp_k_cache);
+        hip_free_ptr(st.mtp_v_cache);
+        hip_free_ptr(st.mtp_qsa_k_raw);
+        hip_free_ptr(st.mtp_qsa_k_comp);
+        hip_free_ptr(st.pc_mtp_qsa_k_raw);
+        hip_free_ptr(st.block_table);
+        hip_free_ptr(st.committed_slot);
+        hip_free_ptr(st.req_seq_lens);
+        st = RankStatePools{};
+        arch_arena_[rank] = ArchScratch{};
+        final_h_ptr_[rank] = nullptr;
+    });
+}
+
+void Qwen4Arch::free_weights(GpuContext& ctx) {
     if (total_ranks_ <= 0 && tp_size_ <= 0) return;
     auto free_hc = [](HcWeights& hc) {
         hip_free_ptr(hc.hc_norm);
@@ -1594,43 +1671,193 @@ void Qwen4Arch::free_resources(GpuContext& ctx) {
         free_moe(rw.mtp.moe);
         free_hc(rw.mtp.hc_mixer);
         rw.mtp.loaded = false;
-
-        auto& st = states_[rank];
-        for (int i = 0; i < kNumLinearLayers; ++i) {
-            hip_free_ptr(st.gdn_conv_pool[i]);
-            hip_free_ptr(st.gdn_ssm_pool[i]);
-            hip_free_ptr(st.pc_gdn_conv[i]);
-            hip_free_ptr(st.pc_gdn_ssm[i]);
-        }
-        hip_free_ptr(st.ple_conv_pool);
-        hip_free_ptr(st.ple_ngram_pool);
-        hip_free_ptr(st.pc_ple_conv);
-        hip_free_ptr(st.pc_ple_ngram);
-        hip_free_ptr(st.pc_prev_h);
-        for (int i = 0; i < kNumFullAttnLayers; ++i) {
-            hip_free_ptr(st.k_cache[i]);
-            hip_free_ptr(st.v_cache[i]);
-            hip_free_ptr(st.qsa_k_raw[i]);
-            hip_free_ptr(st.qsa_k_comp[i]);
-            hip_free_ptr(st.pc_qsa_k_raw[i]);
-        }
-        hip_free_ptr(st.mtp_k_cache);
-        hip_free_ptr(st.mtp_v_cache);
-        hip_free_ptr(st.mtp_qsa_k_raw);
-        hip_free_ptr(st.mtp_qsa_k_comp);
-        hip_free_ptr(st.pc_mtp_qsa_k_raw);
-        hip_free_ptr(st.block_table);
-        hip_free_ptr(st.committed_slot);
-        hip_free_ptr(st.req_seq_lens);
-        st = RankStatePools{};
-        arch_arena_[rank] = ArchScratch{};
-        final_h_ptr_[rank] = nullptr;
+        rw = RankWeights{};
         std::memset(&ple_ptrs_[rank], 0, sizeof(ple_ptrs_[rank]));
+        weight_slots_[rank].clear();
+        std::vector<uint8_t>().swap(host_weight_slab_[rank]);
     });
-    spec_loaded_ = false;
+    weights_loaded_ = false;
+    spec_loaded_    = false;
+    sleep_level_    = 0;
+}
+
+void Qwen4Arch::free_resources(GpuContext& ctx) {
+    if (total_ranks_ <= 0 && tp_size_ <= 0) return;
+    free_state_pools(ctx);
+    free_weights(ctx);
     tp_size_     = 0;
     pp_size_     = 1;
+    ep_size_     = 1;
     total_ranks_ = 0;
+}
+
+bool Qwen4Arch::sleep_weights(GpuContext& ctx, int level) {
+    if (level != 1 && level != 2) return false;
+    if (!weights_loaded_ && sleep_level_ == 0) return false;
+    if (total_ranks_ <= 0 || tp_size_ <= 0) return false;
+    if (sleep_level_ == level) return true;
+    if (sleep_level_ == 2 && level == 1) return false;
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (level == 2) {
+        ctx.parallel_for_ranks([&](int rank) {
+            (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+            (void)hipDeviceSynchronize();
+        });
+        free_weights(ctx);
+        sleep_level_ = 2;
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[sybila][qwen4] Sleep L2 complete in %.2fs (0 VRAM, 0 host backup)\n", dt);
+        return true;
+    }
+
+    // Level 1: two-phase atomic GPU -> Host RAM backup + hipFree
+    std::atomic<bool> copy_ok{true};
+    std::atomic<size_t> total_bytes_all{0};
+    ctx.parallel_for_ranks([&](int rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        (void)hipDeviceSynchronize();
+        hipStream_t st = ctx.dma_streams[rank] ? ctx.dma_streams[rank] : ctx.main_streams[rank];
+
+        size_t total_b = 0;
+        for (const auto& rec : weight_slots_[rank]) {
+            if (rec.get(rec.slot) != nullptr) total_b += rec.bytes;
+        }
+        try {
+            host_weight_slab_[rank].resize(total_b);
+        } catch (const std::bad_alloc&) {
+            copy_ok.store(false, std::memory_order_release);
+            return;
+        }
+
+        size_t off = 0;
+        bool ok = true;
+        for (const auto& rec : weight_slots_[rank]) {
+            void* p = rec.get(rec.slot);
+            if (p == nullptr || rec.bytes == 0) continue;
+            if (hipMemcpyAsync(host_weight_slab_[rank].data() + off, p, rec.bytes,
+                               hipMemcpyDeviceToHost, st) != hipSuccess) {
+                ok = false;
+                break;
+            }
+            off += rec.bytes;
+        }
+        if (ok && hipStreamSynchronize(st) != hipSuccess) ok = false;
+        if (!ok) {
+            copy_ok.store(false, std::memory_order_release);
+            return;
+        }
+        total_bytes_all.fetch_add(total_b, std::memory_order_relaxed);
+    });
+
+    if (!copy_ok.load()) {
+        for (int r = 0; r < total_ranks_ && r < kMaxTp; ++r) {
+            std::vector<uint8_t>().swap(host_weight_slab_[r]);
+        }
+        return false;
+    }
+
+    ctx.parallel_for_ranks([&](int rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        for (const auto& rec : weight_slots_[rank]) {
+            void* p = rec.get(rec.slot);
+            if (p != nullptr) {
+                (void)hipFree(p);
+                rec.set(rec.slot, nullptr);
+            }
+        }
+    });
+
+    sleep_level_ = 1;
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[sybila][qwen4] Sleep L1 complete in %.2fs (%.2f GiB offloaded to host RAM)\n",
+                 dt, static_cast<double>(total_bytes_all.load()) / (1024.0 * 1024.0 * 1024.0));
+    return true;
+}
+
+bool Qwen4Arch::wake_weights(GpuContext& ctx, SafetensorsIndex* ckpt_for_l2) {
+    if (sleep_level_ == 0) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (sleep_level_ == 2) {
+        bool ok = false;
+        if (ckpt_for_l2 != nullptr) {
+            ok = load_weights(ctx, *ckpt_for_l2);
+        } else if (!ctx.cfg.model_dir.empty()) {
+            SafetensorsIndex tmp_ckpt;
+            std::string err;
+            if (tmp_ckpt.open(ctx.cfg.model_dir, &err)) {
+                ok = load_weights(ctx, tmp_ckpt);
+            }
+        }
+        if (!ok) {
+            sleep_level_ = 2;
+            return false;
+        }
+        sleep_level_ = 0;
+        return true;
+    }
+
+    // Level 1 wake: allocate GPU weight buffers & stream H2D in parallel (rollback-safe!)
+    std::atomic<bool> wake_ok{true};
+    std::atomic<size_t> total_bytes_all{0};
+    ctx.parallel_for_ranks([&](int rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        hipStream_t st = ctx.dma_streams[rank] ? ctx.dma_streams[rank] : ctx.main_streams[rank];
+        const auto& slab = host_weight_slab_[rank];
+        size_t off = 0;
+        bool ok = true;
+        for (const auto& rec : weight_slots_[rank]) {
+            if (rec.bytes == 0) continue;
+            if (off + rec.bytes > slab.size()) {
+                ok = false;
+                break;
+            }
+            void* p = gpu_alloc(rec.bytes, false, rank, "qwen4_wake");
+            if (p == nullptr) {
+                ok = false;
+                break;
+            }
+            rec.set(rec.slot, p);
+            if (hipMemcpyAsync(p, slab.data() + off, rec.bytes,
+                               hipMemcpyHostToDevice, st) != hipSuccess) {
+                ok = false;
+                break;
+            }
+            off += rec.bytes;
+        }
+        if (ok && hipStreamSynchronize(st) != hipSuccess) ok = false;
+        if (!ok) {
+            wake_ok.store(false, std::memory_order_release);
+            return;
+        }
+        total_bytes_all.fetch_add(off, std::memory_order_relaxed);
+    });
+
+    if (!wake_ok.load()) {
+        ctx.parallel_for_ranks([&](int rank) {
+            (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+            for (const auto& rec : weight_slots_[rank]) {
+                void* p = rec.get(rec.slot);
+                if (p != nullptr) {
+                    (void)hipFree(p);
+                    rec.set(rec.slot, nullptr);
+                }
+            }
+        });
+        return false;
+    }
+
+    rebuild_ple_ptrs(ctx);
+    for (int r = 0; r < total_ranks_ && r < kMaxTp; ++r) {
+        std::vector<uint8_t>().swap(host_weight_slab_[r]);
+    }
+    sleep_level_ = 0;
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[sybila][qwen4] Wake L1 complete in %.2fs (%.2f GiB restored to GPU)\n",
+                 dt, static_cast<double>(total_bytes_all.load()) / (1024.0 * 1024.0 * 1024.0));
+    return true;
 }
 
 int32_t* Qwen4Arch::block_table_dev(int rank) const { return states_[rank].block_table; }
@@ -1743,9 +1970,11 @@ void Qwen4Arch::run_moe_sublayer(
     hipStream_t s, hipStream_t aux)
 {
     auto& ar = arch_arena_[rank];
-    const int inter_l = kMoeInterSize / ctx.tp_size;
-    const int n_sc_l  = moe_scale_n_blocks(inter_l);
-    hipStream_t sh_s  = overlap_shared ? aux : s;
+    const bool ep_active      = (ep_size_ > 1 && ep_size_ == ctx.tp_size);
+    const int  shared_inter_l = kSharedInterSize / ctx.tp_size;
+    const int  routed_inter_l = ep_active ? kMoeInterSize : (kMoeInterSize / ctx.tp_size);
+    const int  routed_n_sc_l  = moe_scale_n_blocks(routed_inter_l);
+    hipStream_t sh_s          = overlap_shared ? aux : s;
 
     if (overlap_shared) {
         hipEvent_t fev = ctx.aux_fork_ev_ring[rank][ev_slot & 63];
@@ -1756,13 +1985,13 @@ void Qwen4Arch::run_moe_sublayer(
     if (!overlap_shared && num_tokens <= 8) {
         sybila_shared_expert_fused_bf16(
             ar.sublayer_in, moe.shared_gu, moe.shared_dn, moe.shared_gate,
-            ar.shared_inter, ar.shared_out, num_tokens, kHiddenSize, inter_l, s);
+            ar.shared_inter, ar.shared_out, num_tokens, kHiddenSize, shared_inter_l, s);
     } else {
         bf16_gemm(ctx, rank, ar.sublayer_in, moe.shared_gu, ar.shared_gu_out,
-                  num_tokens, 2 * inter_l, kHiddenSize, false, true, sh_s);
-        sybila_swiglu_bf16(ar.shared_gu_out, ar.shared_inter, num_tokens, inter_l, 0.0f, sh_s);
+                  num_tokens, 2 * shared_inter_l, kHiddenSize, false, true, sh_s);
+        sybila_swiglu_bf16(ar.shared_gu_out, ar.shared_inter, num_tokens, shared_inter_l, 0.0f, sh_s);
         bf16_gemm(ctx, rank, ar.shared_inter, moe.shared_dn, ar.shared_out,
-                  num_tokens, kHiddenSize, inter_l, false, true, sh_s);
+                  num_tokens, kHiddenSize, shared_inter_l, false, true, sh_s);
         sybila_shared_expert_gate_mul(ar.sublayer_in, moe.shared_gate, ar.shared_out,
                                       num_tokens, kHiddenSize, sh_s);
     }
@@ -1772,13 +2001,51 @@ void Qwen4Arch::run_moe_sublayer(
         num_tokens, kHiddenSize, kNumExperts, kTopK,
         SYBILA_ROUTER_SOFTMAX, ctx.manifest.qwen4.norm_topk_prob ? 1 : 0, 1.0f, s);
 
-    if (num_tokens <= 24) {
+    if (ep_active) {
+        const ExpertRange er = ep_expert_range(kNumExperts, ep_size_, ctx.tp_rank_of(rank));
+        if (num_tokens <= 24) {
+            sybila_moe_plan_groups_ep(
+                ar.topk_ids, num_tokens, kTopK,
+                er.start, er.count,
+                ar.ep_local_topk_ids,
+                nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr,
+                0, s);
+            sybila_moe_fp8_g1_swiglu(
+                ar.sublayer_in, moe.w13_fp8, moe.s13_f32, ar.ep_local_topk_ids, ar.moe_inter,
+                num_tokens, kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
+            sybila_moe_fp8_g2_reduce(
+                ar.moe_inter, moe.w2_fp8, moe.s2_f32, ar.ep_local_topk_ids, ar.topk_weights, ar.moe_out_f32,
+                num_tokens, kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
+        } else {
+            (void)hipMemsetAsync(ar.moe_out_f32, 0,
+                                 static_cast<size_t>(num_tokens) * kHiddenSize * sizeof(float), s);
+            sybila_moe_plan_groups_ep(
+                ar.topk_ids, num_tokens, kTopK,
+                er.start, er.count,
+                ar.ep_local_topk_ids,
+                ar.moe_exp_cnt, ar.moe_exp_off, ar.moe_sorted,
+                ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles,
+                /*tile_m=*/32, s);
+            const int max_tiles = (num_tokens * kTopK + 31) / 32 + er.count;
+            sybila_moe_fp8_grouped_g1_swiglu(
+                ar.sublayer_in, moe.w13_fp8, moe.s13_f32,
+                ar.moe_sorted, ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt,
+                ar.moe_num_tiles, max_tiles, ar.moe_inter,
+                kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
+            sybila_moe_fp8_grouped_g2_reduce(
+                ar.moe_inter, moe.w2_fp8, moe.s2_f32, ar.moe_sorted, ar.topk_weights,
+                ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt,
+                ar.moe_num_tiles, max_tiles, ar.moe_out_f32,
+                kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
+        }
+    } else if (num_tokens <= 24) {
         sybila_moe_fp8_g1_swiglu(
             ar.sublayer_in, moe.w13_fp8, moe.s13_f32, ar.topk_ids, ar.moe_inter,
-            num_tokens, kHiddenSize, inter_l, n_sc_l, kTopK, s);
+            num_tokens, kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
         sybila_moe_fp8_g2_reduce(
             ar.moe_inter, moe.w2_fp8, moe.s2_f32, ar.topk_ids, ar.topk_weights, ar.moe_out_f32,
-            num_tokens, kHiddenSize, inter_l, n_sc_l, kTopK, s);
+            num_tokens, kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
     } else {
         (void)hipMemsetAsync(ar.moe_out_f32, 0,
                              static_cast<size_t>(num_tokens) * kHiddenSize * sizeof(float), s);
@@ -1792,12 +2059,12 @@ void Qwen4Arch::run_moe_sublayer(
             ar.sublayer_in, moe.w13_fp8, moe.s13_f32,
             ar.moe_sorted, ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt,
             ar.moe_num_tiles, max_tiles, ar.moe_inter,
-            kHiddenSize, inter_l, n_sc_l, kTopK, s);
+            kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
         sybila_moe_fp8_grouped_g2_reduce(
             ar.moe_inter, moe.w2_fp8, moe.s2_f32, ar.moe_sorted, ar.topk_weights,
             ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt,
             ar.moe_num_tiles, max_tiles, ar.moe_out_f32,
-            kHiddenSize, inter_l, n_sc_l, kTopK, s);
+            kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
     }
 
     if (overlap_shared) {

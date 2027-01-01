@@ -91,6 +91,8 @@ void moe_fp8_g1_swiglu_kernel(
 
 // ============================================================================
 // 2. Decode FP8 Block-128 G2 + Deterministic Reduce (ZERO atomicAdd)
+//    EP contract: skips eid < 0 without weight reads; ALWAYS writes 0.0f to
+//    out_f32[tok, :] when all topk experts for tok are < 0.
 // ============================================================================
 __global__ __launch_bounds__(256)
 void moe_fp8_g2_reduce_kernel(
@@ -234,6 +236,8 @@ void moe_fp8_grouped_g1_swiglu_kernel(
 
 // ============================================================================
 // 4. Grouped FP8 Block-128 G2 + Weighted Atomic Reduce
+//    NOTE: Caller MUST hipMemsetAsync(out_f32, 0, ...) beforehand.
+//    num_tiles_dev[0] == 0 is a guaranteed clean no-op (EP zero-match safe).
 // ============================================================================
 __global__ __launch_bounds__(256)
 void moe_fp8_grouped_g2_reduce_kernel(

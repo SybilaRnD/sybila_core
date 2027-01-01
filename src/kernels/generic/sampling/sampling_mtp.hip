@@ -6,9 +6,11 @@
 // Wave32 + Wave64 safe, STRICT IEEE-754 RNE (NO -ffast-math, NO FTZ),
 // ZERO inline ASM, ZERO MFMA intrinsics, ZERO hardcoded Wave64!
 //
-// Exports (13 ops in namespace sybila::kernels::generic):
+// Exports (15 ops in namespace sybila::kernels::generic):
 //   - sybila_gather_selected_rows_bf16
 //   - sybila_gather_logits_f32
+//   - sybila_apply_vocab_bitmask_and_bias
+//   - sybila_compute_token_logprobs
 //   - sybila_apply_penalties_and_filter_probs
 //   - sybila_sample_and_record_tokens
 //   - sybila_mtp_speculative_verify_rank0
@@ -365,6 +367,435 @@ void gather_logits_f32_scalar_kernel(
 
     full_logits_f32[int64_t(m) * peers.vocab_size + out_col] =
         __builtin_nontemporal_load(src_ptr + int64_t(m) * peers.vocab_local + col);
+}
+
+// ============================================================================
+// 2B. Vocab Bitmask (Grammar/Structured Decoding) & Sparse Logit Bias
+//     - Wave32 + Wave64 portable, 0 spills, 0 B scratch, hipGraph-capturable.
+//     - Bitmask runs before bias; unmasked all-1s words skip logit writes.
+//     - Sparse bias runs sequentially per row (race-free on duplicate IDs) and
+//       skips logits equal to -INFINITY or NaN.
+// ============================================================================
+__global__ __launch_bounds__(256)
+void apply_vocab_bitmask_kernel(
+    float*          __restrict__ full_logits_f32,
+    const uint32_t* __restrict__ vocab_bitmask_u32,
+    int32_t bitmask_words_per_req,
+    const int32_t*  __restrict__ req_slots,
+    int32_t rows_per_req,
+    int32_t vocab_size
+) {
+    const int32_t row_idx = int32_t(blockIdx.x);
+    const int32_t r       = row_idx / rows_per_req;
+    const int32_t slot    = (req_slots != nullptr) ? req_slots[r] : r;
+    if (slot < 0) return;
+
+    float*          row_logits = full_logits_f32 + int64_t(row_idx) * vocab_size;
+    const uint32_t* mask_row   = vocab_bitmask_u32 + int64_t(slot) * bitmask_words_per_req;
+    const int32_t   stride     = int32_t(gridDim.y) * 256;
+
+    for (int32_t v = int32_t(blockIdx.y) * 256 + int32_t(threadIdx.x); v < vocab_size; v += stride) {
+        const int32_t  widx = v >> 5;
+        const uint32_t word = (widx < bitmask_words_per_req) ? mask_row[widx] : 0u;
+        if (word != 0xFFFFFFFFu) {
+            if (((word >> (v & 31)) & 1u) == 0u) {
+                row_logits[v] = -INFINITY;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(64)
+void apply_sparse_logit_bias_kernel(
+    float*         __restrict__ full_logits_f32,
+    const int32_t* __restrict__ bias_token_ids,
+    const float*   __restrict__ bias_values,
+    const int32_t* __restrict__ bias_counts,
+    int32_t max_bias_per_req,
+    const int32_t* __restrict__ req_slots,
+    int32_t total_rows,
+    int32_t rows_per_req,
+    int32_t vocab_size
+) {
+    const int32_t row_idx = int32_t(blockIdx.x) * 64 + int32_t(threadIdx.x);
+    if (row_idx >= total_rows) return;
+
+    const int32_t r    = row_idx / rows_per_req;
+    const int32_t slot = (req_slots != nullptr) ? req_slots[r] : r;
+    if (slot < 0) return;
+
+    int32_t cnt = bias_counts[slot];
+    if (cnt <= 0) return;
+    if (cnt > max_bias_per_req) cnt = max_bias_per_req;
+
+    float*         row_logits = full_logits_f32 + int64_t(row_idx) * vocab_size;
+    const int32_t* ids        = bias_token_ids + int64_t(slot) * max_bias_per_req;
+    const float*   vals       = bias_values    + int64_t(slot) * max_bias_per_req;
+
+    for (int32_t i = 0; i < cnt; ++i) {
+        const int32_t tok = ids[i];
+        if (tok >= 0 && tok < vocab_size) {
+            const float cur = row_logits[tok];
+            const float bv  = vals[i];
+            if (cur != -INFINITY && !is_nan_f32(cur) && !is_nan_f32(bv)) {
+                float next = cur + bv;
+                if (is_nan_f32(next)) next = -INFINITY;
+                row_logits[tok] = next;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2C. Exact FP32 Log-Softmax + Deterministic Top-K Logprobs (top_k <= 20)
+//     - Wave32 + Wave64 portable, FP64 sum-exp accumulation (0-ULP parity),
+//       ZERO local arrays (0 B private scratch, 0 VGPR/SGPR spills!).
+// ============================================================================
+__device__ __forceinline__ float block_max_512_f32(
+    float v, float* s_wave_max, float* s_out_max
+) {
+    constexpr int kWaves = core::kWavesPerBlock<512>;
+    const int tid  = int(threadIdx.x);
+    const int wave = tid >> core::kWarpShift;
+    const int lane = tid & core::kWarpMask;
+    const float wm = core::warp_max_f32(v);
+    if (lane == 0) s_wave_max[wave] = wm;
+    __syncthreads();
+    if (tid == 0) {
+        float m = s_wave_max[0];
+        #pragma unroll
+        for (int w = 1; w < kWaves; ++w) {
+            if (s_wave_max[w] > m) m = s_wave_max[w];
+        }
+        *s_out_max = m;
+    }
+    __syncthreads();
+    return *s_out_max;
+}
+
+__device__ __forceinline__ double block_sum_512_f64(
+    double v, double* s_wave_sum, double* s_out_total
+) {
+    constexpr int kWaves = core::kWavesPerBlock<512>;
+    const int tid  = int(threadIdx.x);
+    const int wave = tid >> core::kWarpShift;
+    const int lane = tid & core::kWarpMask;
+    const double ws = warp_sum_f64(v);
+    if (lane == 0) s_wave_sum[wave] = ws;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        #pragma unroll
+        for (int w = 0; w < kWaves; ++w) tot += s_wave_sum[w];
+        *s_out_total = tot;
+    }
+    __syncthreads();
+    return *s_out_total;
+}
+
+__device__ __forceinline__ void warp_argmax_idx_f32(float& val, int32_t& id, int32_t& idx) {
+    #pragma unroll
+    for (int off = core::kWarpSize >> 1; off >= 1; off >>= 1) {
+        const float   o_val = __shfl_xor(val, off, core::kWarpSize);
+        const int32_t o_id  = __shfl_xor(id,  off, core::kWarpSize);
+        const int32_t o_idx = __shfl_xor(idx, off, core::kWarpSize);
+        if (o_idx >= 0 && (idx < 0 || o_val > val || (o_val == val && o_id < id))) {
+            val = o_val;
+            id  = o_id;
+            idx = o_idx;
+        }
+    }
+}
+
+__device__ __forceinline__ void block_merge_topk_512(
+    float*    s_cand_val,
+    int32_t*  s_cand_id,
+    uint32_t  n_cand,
+    float*    s_top_val,
+    int32_t*  s_top_id,
+    int32_t   k_eff,
+    float*    s_wv,
+    int32_t*  s_wi,
+    int32_t*  s_wx,
+    uint32_t* s_cand_cnt
+) {
+    constexpr int kWaves = core::kWavesPerBlock<512>;
+    const int tid  = int(threadIdx.x);
+    const int wave = tid >> core::kWarpShift;
+    const int lane = tid & core::kWarpMask;
+
+    const uint32_t n_copy = (n_cand <= 1024u) ? n_cand : 1024u;
+    if (tid < k_eff) {
+        s_cand_val[n_copy + static_cast<uint32_t>(tid)] = s_top_val[tid];
+        s_cand_id[n_copy + static_cast<uint32_t>(tid)]  = s_top_id[tid];
+    }
+    __syncthreads();
+
+    const int32_t total_m = static_cast<int32_t>(n_copy) + k_eff;
+    for (int32_t k = 0; k < k_eff; ++k) {
+        float   bv   = -INFINITY;
+        int32_t bi   = 0x7FFFFFFF;
+        int32_t bidx = -1;
+        for (int32_t i = tid; i < total_m; i += 512) {
+            const int32_t ci = s_cand_id[i];
+            if (ci != 0x7FFFFFFF) {
+                const float cv = s_cand_val[i];
+                if (bidx < 0 || cv > bv || (cv == bv && ci < bi)) {
+                    bv   = cv;
+                    bi   = ci;
+                    bidx = i;
+                }
+            }
+        }
+        warp_argmax_idx_f32(bv, bi, bidx);
+        if (lane == 0) {
+            s_wv[wave] = bv;
+            s_wi[wave] = bi;
+            s_wx[wave] = bidx;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float   wv   = -INFINITY;
+            int32_t wi   = 0x7FFFFFFF;
+            int32_t widx = -1;
+            #pragma unroll
+            for (int w = 0; w < kWaves; ++w) {
+                const int32_t cx = s_wx[w];
+                if (cx >= 0) {
+                    const float   cv = s_wv[w];
+                    const int32_t ci = s_wi[w];
+                    if (widx < 0 || cv > wv || (cv == wv && ci < wi)) {
+                        wv   = cv;
+                        wi   = ci;
+                        widx = cx;
+                    }
+                }
+            }
+            s_top_val[k] = wv;
+            s_top_id[k]  = wi;
+            if (widx >= 0) {
+                s_cand_val[widx] = -INFINITY;
+                s_cand_id[widx]  = 0x7FFFFFFF;
+            }
+            if (k == k_eff - 1) {
+                *s_cand_cnt = 0u;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(512, 2)
+void compute_token_logprobs_chosen_only_kernel(
+    const float*   __restrict__ full_logits_f32,
+    const int32_t* __restrict__ chosen_token_ids,
+    float*         __restrict__ out_chosen_logprobs,
+    int32_t vocab_size
+) {
+    constexpr int kWaves  = core::kWavesPerBlock<512>;
+    const int     tid     = int(threadIdx.x);
+    const int32_t row_idx = int32_t(blockIdx.x);
+    const float*  row_logits = full_logits_f32 + int64_t(row_idx) * vocab_size;
+
+    __shared__ float  s_wv[kWaves];
+    __shared__ double s_wave_sum[kWaves];
+    __shared__ float  s_row_max;
+    __shared__ double s_block_sum_f64;
+
+    float local_max = -INFINITY;
+    for (int32_t v = tid; v < vocab_size; v += 512) {
+        const float x = row_logits[v];
+        if (!is_nan_f32(x) && x > local_max) local_max = x;
+    }
+    const float row_max    = block_max_512_f32(local_max, s_wv, &s_row_max);
+    const bool  max_finite = is_finite_f32(row_max);
+    const bool  max_posinf = (!max_finite && row_max > 0.0f);
+
+    double local_sum = 0.0;
+    if (max_finite) {
+        for (int32_t v = tid; v < vocab_size; v += 512) {
+            const float x = row_logits[v];
+            if (is_finite_f32(x)) local_sum += double(expf(x - row_max));
+        }
+    } else if (max_posinf) {
+        for (int32_t v = tid; v < vocab_size; v += 512) {
+            const float x = row_logits[v];
+            if (!is_nan_f32(x) && !is_finite_f32(x) && x > 0.0f) local_sum += 1.0;
+        }
+    }
+
+    const double sum_exp = block_sum_512_f64(local_sum, s_wave_sum, &s_block_sum_f64);
+    if (tid == 0) {
+        const int32_t ctid = chosen_token_ids[row_idx];
+        float lp = -INFINITY;
+        if (ctid >= 0 && ctid < vocab_size) {
+            const float cx = row_logits[ctid];
+            if (!is_nan_f32(cx)) {
+                if (max_finite) {
+                    if (is_finite_f32(cx)) {
+                        const double log_z_d = (sum_exp > 0.0 && is_finite_f64(sum_exp))
+                            ? (double(row_max) + log(sum_exp))
+                            : double(row_max);
+                        lp = static_cast<float>(double(cx) - log_z_d);
+                        if (lp > 0.0f) lp = 0.0f;
+                    }
+                } else if (max_posinf) {
+                    if (!is_finite_f32(cx) && cx > 0.0f) {
+                        lp = (sum_exp > 1.0) ? static_cast<float>(-log(sum_exp)) : 0.0f;
+                    }
+                }
+            }
+        }
+        out_chosen_logprobs[row_idx] = lp;
+    }
+}
+
+__global__ __launch_bounds__(512, 2)
+void compute_token_logprobs_topk_kernel(
+    const float*   __restrict__ full_logits_f32,
+    const int32_t* __restrict__ chosen_token_ids,
+    float*         __restrict__ out_chosen_logprobs,
+    int32_t*       __restrict__ out_top_ids,
+    float*         __restrict__ out_top_logprobs,
+    int32_t vocab_size,
+    int32_t top_k_clamped
+) {
+    constexpr int kWaves  = core::kWavesPerBlock<512>;
+    const int     tid     = int(threadIdx.x);
+    const int     lane    = tid & core::kWarpMask;
+    const int32_t row_idx = int32_t(blockIdx.x);
+    const float*  row_logits = full_logits_f32 + int64_t(row_idx) * vocab_size;
+    const int32_t k_eff   = (top_k_clamped < vocab_size) ? top_k_clamped : vocab_size;
+
+    __shared__ float    s_cand_val[1048];
+    __shared__ int32_t  s_cand_id[1048];
+    __shared__ float    s_top_val[20];
+    __shared__ int32_t  s_top_id[20];
+    __shared__ float    s_wv[kWaves];
+    __shared__ int32_t  s_wi[kWaves];
+    __shared__ int32_t  s_wx[kWaves];
+    __shared__ double   s_wave_sum[kWaves];
+    __shared__ float    s_row_max;
+    __shared__ double   s_block_sum_f64;
+    __shared__ uint32_t s_cand_cnt;
+
+    if (tid < 20) {
+        s_top_val[tid] = -INFINITY;
+        s_top_id[tid]  = 0x7FFFFFFF;
+    }
+    if (tid == 0) s_cand_cnt = 0u;
+
+    // Pass 1: exact row max (NaN sanitized to -INFINITY)
+    float local_max = -INFINITY;
+    for (int32_t v = tid; v < vocab_size; v += 512) {
+        const float x = row_logits[v];
+        if (!is_nan_f32(x) && x > local_max) local_max = x;
+    }
+    const float row_max    = block_max_512_f32(local_max, s_wv, &s_row_max);
+    const bool  max_finite = is_finite_f32(row_max);
+    const bool  max_posinf = (!max_finite && row_max > 0.0f);
+
+    // Pass 2: exact FP64-accumulated sum_exp + thresholded exact top-K selection
+    double  local_sum = 0.0;
+    float   thresh_v  = -INFINITY;
+    int32_t thresh_id = 0x7FFFFFFF;
+
+    for (int32_t base = 0; base < vocab_size; base += 512) {
+        const int32_t v = base + tid;
+        float x = -INFINITY;
+        bool qualifies = false;
+        if (v < vocab_size) {
+            x = row_logits[v];
+            if (is_nan_f32(x)) x = -INFINITY;
+            if (max_finite) {
+                if (is_finite_f32(x)) local_sum += double(expf(x - row_max));
+            } else if (max_posinf) {
+                if (!is_finite_f32(x) && x > 0.0f) local_sum += 1.0;
+            }
+            qualifies = (x > thresh_v) || (x == thresh_v && v < thresh_id);
+        }
+
+        const uint64_t qmask = __ballot(qualifies);
+        if (qmask != 0ULL) {
+            uint32_t wave_base = 0u;
+            if (lane == 0) {
+                wave_base = atomicAdd(&s_cand_cnt, static_cast<uint32_t>(__popcll(qmask)));
+            }
+            wave_base = static_cast<uint32_t>(__shfl(static_cast<int>(wave_base), 0, core::kWarpSize));
+            if (qualifies) {
+                const uint32_t lane_off = static_cast<uint32_t>(__popcll(qmask & ((1ULL << lane) - 1ULL)));
+                const uint32_t pos = wave_base + lane_off;
+                if (pos < 1024u) {
+                    s_cand_val[pos] = x;
+                    s_cand_id[pos]  = v;
+                }
+            }
+        }
+        __syncthreads();
+        const uint32_t cur_cnt = s_cand_cnt;
+        const bool need_flush  = (cur_cnt >= 512u) || (base == 0 && cur_cnt > 0u);
+        __syncthreads();
+        if (need_flush) {
+            block_merge_topk_512(
+                s_cand_val, s_cand_id, cur_cnt, s_top_val, s_top_id, k_eff,
+                s_wv, s_wi, s_wx, &s_cand_cnt);
+            thresh_v  = s_top_val[k_eff - 1];
+            thresh_id = s_top_id[k_eff - 1];
+        }
+    }
+
+    const uint32_t rem_cnt = s_cand_cnt;
+    if (rem_cnt > 0u) {
+        block_merge_topk_512(
+            s_cand_val, s_cand_id, rem_cnt, s_top_val, s_top_id, k_eff,
+            s_wv, s_wi, s_wx, &s_cand_cnt);
+    }
+
+    const double sum_exp = block_sum_512_f64(local_sum, s_wave_sum, &s_block_sum_f64);
+    const double log_z_d = (max_finite && sum_exp > 0.0 && is_finite_f64(sum_exp))
+        ? (double(row_max) + log(sum_exp))
+        : double(row_max);
+    const float pos_inf_lp = (max_posinf && sum_exp > 1.0)
+        ? static_cast<float>(-log(sum_exp))
+        : 0.0f;
+
+    if (tid == 0 && chosen_token_ids != nullptr && out_chosen_logprobs != nullptr) {
+        const int32_t ctid = chosen_token_ids[row_idx];
+        float lp = -INFINITY;
+        if (ctid >= 0 && ctid < vocab_size) {
+            const float cx = row_logits[ctid];
+            if (!is_nan_f32(cx)) {
+                if (max_finite) {
+                    if (is_finite_f32(cx)) {
+                        lp = static_cast<float>(double(cx) - log_z_d);
+                        if (lp > 0.0f) lp = 0.0f;
+                    }
+                } else if (max_posinf) {
+                    if (!is_finite_f32(cx) && cx > 0.0f) lp = pos_inf_lp;
+                }
+            }
+        }
+        out_chosen_logprobs[row_idx] = lp;
+    }
+
+    if (tid < top_k_clamped) {
+        int32_t out_id = -1;
+        float   out_lp = -INFINITY;
+        if (tid < k_eff) {
+            out_id = s_top_id[tid];
+            const float tv = s_top_val[tid];
+            if (max_finite) {
+                if (is_finite_f32(tv)) {
+                    out_lp = static_cast<float>(double(tv) - log_z_d);
+                    if (out_lp > 0.0f) out_lp = 0.0f;
+                }
+            } else if (max_posinf) {
+                if (!is_finite_f32(tv) && tv > 0.0f) out_lp = pos_inf_lp;
+            }
+        }
+        out_top_ids[int64_t(row_idx) * top_k_clamped + tid]      = out_id;
+        out_top_logprobs[int64_t(row_idx) * top_k_clamped + tid] = out_lp;
+    }
 }
 
 // ============================================================================
@@ -2060,7 +2491,7 @@ void penalty_commit_sampled_kernel(
 } // namespace sybila_gen_sampling
 
 // ============================================================================
-// Portable Generic Entry Points (13 ops in namespace sybila::kernels::generic)
+// Portable Generic Entry Points (15 ops in namespace sybila::kernels::generic)
 // ============================================================================
 namespace sybila::kernels::generic {
 
@@ -2114,6 +2545,74 @@ void sybila_gather_logits_f32(
                   static_cast<unsigned int>((peers->vocab_local + 255) / 256),
                   static_cast<unsigned int>(peers->tp_size));
         sybila_gen_sampling::gather_logits_f32_scalar_kernel<<<grid, 256, 0, stream>>>(*peers, full_logits_f32);
+    }
+}
+
+void sybila_apply_vocab_bitmask_and_bias(
+    float*          full_logits_f32,
+    const uint32_t* vocab_bitmask_u32,
+    int32_t         bitmask_words_per_req,
+    const int32_t*  bias_token_ids,
+    const float*    bias_values,
+    const int32_t*  bias_counts,
+    int32_t         max_bias_per_req,
+    const int32_t*  req_slots,
+    int32_t         num_reqs,
+    int32_t         rows_per_req,
+    int32_t         vocab_size,
+    hipStream_t     stream
+) {
+    if (full_logits_f32 == nullptr || num_reqs <= 0 || rows_per_req <= 0 || vocab_size <= 0) return;
+    const bool do_mask = (vocab_bitmask_u32 != nullptr && bitmask_words_per_req > 0);
+    const bool do_bias = (bias_token_ids != nullptr && bias_values != nullptr &&
+                          bias_counts != nullptr && max_bias_per_req > 0);
+    if (!do_mask && !do_bias) return;
+
+    const int64_t total_rows_i64 = int64_t(num_reqs) * int64_t(rows_per_req);
+    if (total_rows_i64 <= 0 || total_rows_i64 > 0x7FFFFFFFLL) return;
+    const int32_t total_rows = static_cast<int32_t>(total_rows_i64);
+
+    if (do_mask) {
+        const int32_t v_blocks = (vocab_size + 255) / 256;
+        const unsigned int gy  = static_cast<unsigned int>((v_blocks < 4096) ? v_blocks : 4096);
+        const dim3 grid(static_cast<unsigned int>(total_rows), gy);
+        sybila_gen_sampling::apply_vocab_bitmask_kernel<<<grid, 256, 0, stream>>>(
+            full_logits_f32, vocab_bitmask_u32, bitmask_words_per_req,
+            req_slots, rows_per_req, vocab_size);
+    }
+
+    if (do_bias) {
+        const unsigned int blocks = static_cast<unsigned int>((total_rows + 63) / 64);
+        sybila_gen_sampling::apply_sparse_logit_bias_kernel<<<blocks, 64, 0, stream>>>(
+            full_logits_f32, bias_token_ids, bias_values, bias_counts,
+            max_bias_per_req, req_slots, total_rows, rows_per_req, vocab_size);
+    }
+}
+
+void sybila_compute_token_logprobs(
+    const float*   full_logits_f32,
+    const int32_t* chosen_token_ids,
+    float*         out_chosen_logprobs,
+    int32_t*       out_top_ids,
+    float*         out_top_logprobs,
+    int32_t        num_rows,
+    int32_t        vocab_size,
+    int32_t        top_k,
+    hipStream_t    stream
+) {
+    if (full_logits_f32 == nullptr || num_rows <= 0 || vocab_size <= 0) return;
+    const bool want_chosen = (chosen_token_ids != nullptr && out_chosen_logprobs != nullptr);
+    const int32_t k_clamped = (top_k > 0 && out_top_ids != nullptr && out_top_logprobs != nullptr)
+        ? ((top_k > 20) ? 20 : top_k) : 0;
+    if (!want_chosen && k_clamped <= 0) return;
+
+    if (k_clamped > 0) {
+        sybila_gen_sampling::compute_token_logprobs_topk_kernel<<<static_cast<unsigned int>(num_rows), 512, 0, stream>>>(
+            full_logits_f32, chosen_token_ids, out_chosen_logprobs,
+            out_top_ids, out_top_logprobs, vocab_size, k_clamped);
+    } else {
+        sybila_gen_sampling::compute_token_logprobs_chosen_only_kernel<<<static_cast<unsigned int>(num_rows), 512, 0, stream>>>(
+            full_logits_f32, chosen_token_ids, out_chosen_logprobs, vocab_size);
     }
 }
 

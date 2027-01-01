@@ -7,15 +7,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
-
-#ifdef __linux__
-#include <dirent.h>
-#include <sys/stat.h>
-#endif
 
 namespace sybila {
 
@@ -69,6 +65,10 @@ bool parse_preset_json_impl(
     std::string perr;
     if (!json::parse(json_text.data(), json_text.size(), root, &perr) || !root.is_object()) {
         if (err) *err = "Invalid preset JSON: " + perr;
+        return false;
+    }
+    if (const auto* jw = root.get("workers"); jw && jw->is_array()) {
+        if (err) *err = "JSON contains a 'workers' array (gateway config, not an engine preset)";
         return false;
     }
 
@@ -138,6 +138,7 @@ bool parse_preset_json_impl(
 
     if (!read_int("tp", ov.tp_size) || !read_int("tp_size", ov.tp_size)) return false;
     if (!read_int("pp", ov.pp_size) || !read_int("pp_size", ov.pp_size)) return false;
+    if (!read_int("ep", ov.ep_size) || !read_int("ep_size", ov.ep_size)) return false;
     if (!read_int("spec_k", ov.spec_k) || !read_int("mtp_k", ov.spec_k)) return false;
     if (!read_int("max_batch_size", ov.max_batch_size) || !read_int("max_batch", ov.max_batch_size)) return false;
     if (!read_int("max_seq_len", ov.max_seq_len)) return false;
@@ -233,13 +234,17 @@ bool parse_preset_json_impl(
         return false;
     }
 
-    // Validate PP/TP if specified
+    // Validate PP/TP/EP if specified
     if (ov.tp_size && (*ov.tp_size != 1 && *ov.tp_size != 2 && *ov.tp_size != 4 && *ov.tp_size != 8)) {
         if (err) *err = "Preset tp_size must be 1, 2, 4, or 8";
         return false;
     }
     if (ov.pp_size && (*ov.pp_size != 1 && *ov.pp_size != 2 && *ov.pp_size != 4 && *ov.pp_size != 8)) {
         if (err) *err = "Preset pp_size must be 1, 2, 4, or 8";
+        return false;
+    }
+    if (ov.ep_size && (*ov.ep_size != 1 && *ov.ep_size != 2 && *ov.ep_size != 4 && *ov.ep_size != 8)) {
+        if (err) *err = "Preset ep_size must be 1, 2, 4, or 8";
         return false;
     }
 
@@ -251,6 +256,10 @@ bool parse_preset_json_impl(
         out = std::move(base);
     } else {
         out = std::move(ov);
+    }
+    if (out.ep_size && *out.ep_size > 1 && out.tp_size && *out.ep_size != *out.tp_size) {
+        if (err) *err = "Preset ep_size (>1) must equal tp_size (Zero-All-to-All TP+EP, DP=1)";
+        return false;
     }
     return true;
 }
@@ -277,7 +286,7 @@ bool resolve_preset_impl(
     }
     const std::string key = to_lower_ascii(name);
 
-    // 1. Check profiles/<name>.json in search_dirs (allows user overrides of built-in presets!)
+    // 1. Check profiles/<name>.json in search_dirs FIRST (allows JSON profiles & user overrides!)
     const auto dirs = search_dirs.empty() ? default_profile_search_dirs(nullptr) : search_dirs;
     for (const auto& d : dirs) {
         const std::string cand = join_path(d, name + ".json");
@@ -286,6 +295,14 @@ bool resolve_preset_impl(
             if (!parse_preset_json_impl(content, out, err, dirs, depth)) return false;
             if (out.name.empty()) out.name = name;
             return true;
+        }
+        if (key != name) {
+            const std::string cand_lower = join_path(d, key + ".json");
+            if (read_file_to_string(cand_lower, content)) {
+                if (!parse_preset_json_impl(content, out, err, dirs, depth)) return false;
+                if (out.name.empty()) out.name = key;
+                return true;
+            }
         }
     }
 
@@ -324,10 +341,11 @@ std::vector<std::string> default_profile_search_dirs(const char* argv0) {
 
 std::vector<PresetConfig> builtin_presets() {
     std::vector<PresetConfig> list;
-    list.reserve(10);
+    list.reserve(4);
 
     // ------------------------------------------------------------------------
-    // 4 Built-in Generic Adaptive Modes (adapt automatically to ModelFamily!)
+    // 4 Universal Hardware-/Path-Agnostic Adaptive Mode Presets
+    // (Model-, path-, and device-specific profiles live solely in profiles/*.json!)
     // ------------------------------------------------------------------------
     {
         PresetConfig p;
@@ -352,7 +370,7 @@ std::vector<PresetConfig> builtin_presets() {
         p.name                = "multiagent";
         p.category            = "mode";
         p.is_adaptive_mode    = true;
-        p.description         = "Max aggregate & unique HBM KV (B=32, 1M ctx, PPxTP hybrid: pp=2/tp=2 NC, pp=4/tp=2 DSV)";
+        p.description         = "Max aggregate & unique HBM KV (B=32, 1M ctx, auto PPxTP hybrid)";
         p.max_batch_size      = 32;
         p.max_seq_len         = 1048576;
         p.prefill_chunk_size  = 4096;
@@ -403,176 +421,6 @@ std::vector<PresetConfig> builtin_presets() {
         list.push_back(std::move(p));
     }
 
-    // ------------------------------------------------------------------------
-    // 6 Ready 1-Command Rack Presets (mirrored in profiles/<name>.json)
-    // ------------------------------------------------------------------------
-    {
-        PresetConfig p;
-        p.name                = "qwen4-live";
-        p.category            = "rack";
-        p.description         = "Qwen4-35B-A3B live TP=2 (GPUs 0,1 :8000, 1M, NVFP4 KV, PLE host, MTP-3, Vision)";
-        p.model_dir           = "/data/models/Qwen4-35B-A3B-FP8-Abliterated";
-        p.host                = "0.0.0.0";
-        p.port                = 8000;
-        p.tp_size             = 2;
-        p.pp_size             = 1;
-        p.devices             = std::vector<int>{0, 1};
-        p.max_seq_len         = 1048576;
-        p.max_batch_size      = 16;
-        p.prefill_chunk_size  = 4096;
-        p.prefix_cache_slots  = 64;
-        p.spec_k              = 3;
-        p.load_spec           = true;
-        p.kv_quant            = true;
-        p.load_ple            = true;
-        p.ple_on_host         = true;
-        p.load_vision         = true;
-        p.enable_hipgraph     = true;
-        p.burst_steps         = 16;
-        p.enable_dual_stream  = false;
-        p.enable_short_bypass = true;
-        list.push_back(std::move(p));
-    }
-    {
-        PresetConfig p;
-        p.name                = "qwen4-gpu6";
-        p.category            = "rack";
-        p.description         = "Qwen4-35B-A3B single-GPU test slot (GPU 6 :8099, 64K, NVFP4 KV, PLE host, MTP-3)";
-        p.model_dir           = "/data/models/Qwen4-35B-A3B-FP8-Abliterated";
-        p.host                = "0.0.0.0";
-        p.port                = 8099;
-        p.tp_size             = 1;
-        p.pp_size             = 1;
-        p.devices             = std::vector<int>{6};
-        p.max_seq_len         = 65536;
-        p.max_batch_size      = 8;
-        p.prefill_chunk_size  = 4096;
-        p.prefix_cache_slots  = 32;
-        p.spec_k              = 3;
-        p.load_spec           = true;
-        p.kv_quant            = true;
-        p.load_ple            = true;
-        p.ple_on_host         = true;
-        p.load_vision         = true;
-        p.enable_hipgraph     = true;
-        p.burst_steps         = 16;
-        p.enable_dual_stream  = false;
-        p.enable_short_bypass = true;
-        list.push_back(std::move(p));
-    }
-    {
-        PresetConfig p;
-        p.name                = "nemochonk-live";
-        p.category            = "rack";
-        p.description         = "NemoChonk-95B Uncensored live TP=4 (GPUs 2..5 :8001, 1M, FP8 KV/Idx, MTP-3, Pixtral)";
-        p.model_dir           = "/data/models/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored";
-        p.host                = "0.0.0.0";
-        p.port                = 8001;
-        p.tp_size             = 4;
-        p.pp_size             = 1;
-        p.devices             = std::vector<int>{2, 3, 4, 5};
-        p.max_seq_len         = 1048576;
-        p.max_batch_size      = 16;
-        p.prefill_chunk_size  = 4096;
-        p.prefix_cache_slots  = 64;
-        p.spec_k              = 3;
-        p.load_spec           = true;
-        p.kv_quant            = true;
-        p.idx_fp8             = true;
-        p.use_mxfp8_decode    = true;
-        p.load_vision         = true;
-        p.enable_hipgraph     = true;
-        p.burst_steps         = 16;
-        p.enable_dual_stream  = false;
-        p.enable_short_bypass = true;
-        list.push_back(std::move(p));
-    }
-    {
-        PresetConfig p;
-        p.name                = "nemochonk-multiagent";
-        p.category            = "rack";
-        p.description         = "NemoChonk-95B hybrid PP=2 x TP=2 (GPUs 2..5 :8001, 1M, 2x unique KV ~11.5M, 0 inter-card AR)";
-        p.model_dir           = "/data/models/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored";
-        p.host                = "0.0.0.0";
-        p.port                = 8001;
-        p.tp_size             = 2;
-        p.pp_size             = 2;
-        p.devices             = std::vector<int>{2, 3, 4, 5};
-        p.max_seq_len         = 1048576;
-        p.max_batch_size      = 32;
-        p.prefill_chunk_size  = 4096;
-        p.prefix_cache_slots  = 64;
-        p.spec_k              = 3;
-        p.load_spec           = true;
-        p.kv_quant            = true;
-        p.idx_fp8             = true;
-        p.use_mxfp8_decode    = true;
-        p.load_vision         = true;
-        p.enable_hipgraph     = true;
-        p.burst_steps         = 16;
-        p.enable_dual_stream  = false;
-        p.enable_short_bypass = true;
-        list.push_back(std::move(p));
-    }
-    {
-        PresetConfig p;
-        p.name                = "dsv41-speed";
-        p.category            = "rack";
-        p.description         = "DeepSeek-V4.1 Flash max speed TP=8 (GPUs 0..7 :8000, 1M, DSPARK, Engram, Vision)";
-        p.model_dir           = "/data/models/DeepSeek-V4.1-Flash-1214-Uncensored";
-        p.host                = "0.0.0.0";
-        p.port                = 8000;
-        p.tp_size             = 8;
-        p.pp_size             = 1;
-        p.devices             = std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7};
-        p.max_seq_len         = 1048576;
-        p.max_batch_size      = 16;
-        p.prefill_chunk_size  = 4096;
-        p.prefix_cache_slots  = 64;
-        p.spec_k              = 4;
-        p.load_spec           = true;
-        p.kv_quant            = true;
-        p.idx_fp8             = true;
-        p.use_mxfp8_decode    = true;
-        p.load_engram         = true;
-        p.enable_hsaco        = true;
-        p.load_vision         = true;
-        p.enable_hipgraph     = true;
-        p.burst_steps         = 16;
-        p.enable_dual_stream  = false;
-        p.enable_short_bypass = true;
-        list.push_back(std::move(p));
-    }
-    {
-        PresetConfig p;
-        p.name                = "dsv41-multiagent";
-        p.category            = "rack";
-        p.description         = "DeepSeek-V4.1 hybrid PP=4 x TP=2 (GPUs 0..7 :8000, 1M, 4x unique KV ~8-10M, 0 inter-card AR)";
-        p.model_dir           = "/data/models/DeepSeek-V4.1-Flash-1214-Uncensored";
-        p.host                = "0.0.0.0";
-        p.port                = 8000;
-        p.tp_size             = 2;
-        p.pp_size             = 4;
-        p.devices             = std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7};
-        p.max_seq_len         = 1048576;
-        p.max_batch_size      = 32;
-        p.prefill_chunk_size  = 4096;
-        p.prefix_cache_slots  = 64;
-        p.spec_k              = 4;
-        p.load_spec           = true;
-        p.kv_quant            = true;
-        p.idx_fp8             = true;
-        p.use_mxfp8_decode    = true;
-        p.load_engram         = true;
-        p.enable_hsaco        = true;
-        p.load_vision         = true;
-        p.enable_hipgraph     = true;
-        p.burst_steps         = 16;
-        p.enable_dual_stream  = false;
-        p.enable_short_bypass = true;
-        list.push_back(std::move(p));
-    }
-
     return list;
 }
 
@@ -587,6 +435,7 @@ void merge_preset_overlay(PresetConfig& base, const PresetConfig& ov) {
     take(base.port,                  ov.port);
     take(base.tp_size,               ov.tp_size);
     take(base.pp_size,               ov.pp_size);
+    take(base.ep_size,               ov.ep_size);
     take(base.devices,               ov.devices);
     take(base.spec_k,                ov.spec_k);
     take(base.max_batch_size,        ov.max_batch_size);
@@ -756,19 +605,19 @@ std::vector<PresetConfig> list_all_presets(const std::vector<std::string>& searc
         index[to_lower_ascii(result[i].name)] = i;
     }
 
-#ifdef __linux__
     const auto dirs = search_dirs.empty() ? default_profile_search_dirs(nullptr) : search_dirs;
     for (const auto& d : dirs) {
-        DIR* dp = ::opendir(d.c_str());
-        if (!dp) continue;
+        std::error_code ec;
+        if (!std::filesystem::exists(d, ec) || !std::filesystem::is_directory(d, ec)) continue;
         std::vector<std::string> files;
-        while (struct dirent* ent = ::readdir(dp)) {
-            std::string fn(ent->d_name);
+        for (const auto& ent : std::filesystem::directory_iterator(d, ec)) {
+            if (ec) break;
+            if (!ent.is_regular_file(ec)) continue;
+            const std::string fn = ent.path().filename().string();
             if (fn.size() > 5 && fn.compare(fn.size() - 5, 5, ".json") == 0) {
-                files.push_back(std::move(fn));
+                files.push_back(fn);
             }
         }
-        ::closedir(dp);
         std::sort(files.begin(), files.end());
         for (const auto& fn : files) {
             PresetConfig p;
@@ -783,17 +632,14 @@ std::vector<PresetConfig> list_all_presets(const std::vector<std::string>& searc
             }
         }
     }
-#else
-    (void)search_dirs;
-#endif
     return result;
 }
 
 std::string format_presets_table(const std::vector<PresetConfig>& presets) {
     std::ostringstream oss;
     oss << "Available sybila_core Presets (--preset <name> | --profile-file <path.json>):\n\n";
-    oss << "  NAME                   TYPE   PPxTP   PORT   MAX_SEQ   DESCRIPTION\n";
-    oss << "  ---------------------  -----  ------  -----  --------  -------------------------------------------------\n";
+    oss << "  NAME                   TYPE   PPxTP/EP  PORT   MAX_SEQ   DESCRIPTION\n";
+    oss << "  ---------------------  -----  --------  -----  --------  -------------------------------------------------\n";
     for (const auto& p : presets) {
         char row[256];
         std::string pxt = "auto";
@@ -804,6 +650,9 @@ std::string format_presets_table(const std::vector<PresetConfig>& presets) {
         } else if (p.tp_size) {
             pxt = "*x" + std::to_string(*p.tp_size);
         }
+        if (p.ep_size && *p.ep_size > 1) {
+            pxt += "/E" + std::to_string(*p.ep_size);
+        }
         std::string port_s = p.port ? std::to_string(*p.port) : "-";
         std::string seq_s = "-";
         if (p.max_seq_len) {
@@ -811,7 +660,7 @@ std::string format_presets_table(const std::vector<PresetConfig>& presets) {
             else if (*p.max_seq_len >= 1024) seq_s = std::to_string(*p.max_seq_len / 1024) + "K";
             else seq_s = std::to_string(*p.max_seq_len);
         }
-        std::snprintf(row, sizeof(row), "  %-21s  %-5s  %-6s  %-5s  %-8s  ",
+        std::snprintf(row, sizeof(row), "  %-21s  %-5s  %-8s  %-5s  %-8s  ",
                       p.name.c_str(), p.category.c_str(), pxt.c_str(), port_s.c_str(), seq_s.c_str());
         oss << row << p.description << "\n";
     }

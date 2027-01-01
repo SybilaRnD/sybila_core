@@ -35,8 +35,12 @@ struct CliOpts {
     std::string kernel_backend = "auto";
     int tp_size              = 2;
     int pp_size              = 1;
+    int ep_size              = 1;
     std::vector<int> devices;
     int spec_k               = -1; // -1 = model default
+    bool enable_sliding_k    = false;
+    bool enable_ngram_spec   = true;
+    int ngram_spec_k         = 5;
     int batch_size           = 1;
     int max_tokens           = 128;
     int max_seq_len          = 8192;
@@ -85,8 +89,12 @@ void print_usage(const char* prog) {
         "  --opt-dir <dir>           Optional HSACO/prepack dir (DSV4.1)\n"
         "  --tp <1|2|4|8>            Tensor-parallel degree (default: 2)\n"
         "  --pp <1|2|4|8>            Pipeline-parallel stages (default: 1; hybrid PP x TP <= 8)\n"
-        "  --devices <csv>           GPU device IDs (safe default: 6 for TP1, 2..5 for TP2/4; never 0,1,7)\n"
+        "  --ep <1|2|4|8>            Zero-All-to-All Expert Parallelism (1=off or == --tp)\n"
+        "  --devices <csv>           GPU device IDs (default: 0..pp*tp-1)\n"
         "  --spec-k <0..10>          Speculative draft depth (alias: --mtp-k; -1=auto)\n"
+        "  --sliding-k / --no-sliding-k Enable or disable adaptive Sliding-K speculative depth\n"
+        "  --ngram-spec / --no-ngram-spec Enable or disable prompt-lookup N-gram drafter\n"
+        "  --ngram-k <0..10>         Max N-gram speculative lookahead (default: 5)\n"
         "  --batch <B>               Batch size (default: 1)\n"
         "  --max-batch <N>           Engine max batch capacity (default: 16)\n"
         "  --max-tokens <N>          Max new tokens to generate (default: 128)\n"
@@ -140,6 +148,7 @@ void apply_preset_to_bench_opts(const sybila::PresetConfig& p, CliOpts& o) {
     if (p.kernel_backend)        o.kernel_backend        = *p.kernel_backend;
     if (p.tp_size)               o.tp_size               = *p.tp_size;
     if (p.pp_size)               o.pp_size               = *p.pp_size;
+    if (p.ep_size)               o.ep_size               = *p.ep_size;
     if (p.devices)               o.devices               = *p.devices;
     if (p.spec_k)                o.spec_k                = *p.spec_k;
     if (p.max_batch_size)        o.max_batch_cap         = std::max(1, *p.max_batch_size);
@@ -239,8 +248,23 @@ bool parse_args(int argc, char** argv, CliOpts& o, int visible_dev_count, size_t
         else if (a == "--kernel-backend") { auto* v = need("--kernel-backend"); if (!v) return false; o.kernel_backend = v; }
         else if (a == "--tp") { auto* v = need("--tp"); if (!v) return false; o.tp_size = std::atoi(v); }
         else if (a == "--pp") { auto* v = need("--pp"); if (!v) return false; o.pp_size = std::atoi(v); }
+        else if (a == "--ep") { auto* v = need("--ep"); if (!v) return false; o.ep_size = std::atoi(v); }
         else if (a == "--devices") { auto* v = need("--devices"); if (!v) return false; o.devices = parse_csv_ints(v); cli_devices_explicit = true; }
         else if (a == "--spec-k" || a == "--mtp-k") { auto* v = need(a.c_str()); if (!v) return false; o.spec_k = std::atoi(v); }
+        else if (a == "--sliding-k") { o.enable_sliding_k = true; }
+        else if (a == "--no-sliding-k") { o.enable_sliding_k = false; }
+        else if (a == "--ngram-spec") { o.enable_ngram_spec = true; }
+        else if (a == "--no-ngram-spec") { o.enable_ngram_spec = false; }
+        else if (a == "--ngram-k") {
+            auto* v = need("--ngram-k"); if (!v) return false;
+            char* ep = nullptr;
+            const long nk = std::strtol(v, &ep, 10);
+            if (ep == v || *ep != '\0' || nk < 0 || nk > sybila::kMaxSpecK) {
+                std::fprintf(stderr, "ERROR: --ngram-k must be an integer in [0, 10]\n");
+                return false;
+            }
+            o.ngram_spec_k = static_cast<int>(nk);
+        }
         else if (a == "--batch") { auto* v = need("--batch"); if (!v) return false; o.batch_size = std::max(1, std::atoi(v)); }
         else if (a == "--max-batch" || a == "--max-batch-size") { auto* v = need(a.c_str()); if (!v) return false; o.max_batch_cap = std::max(1, std::atoi(v)); }
         else if (a == "--max-tokens") { auto* v = need("--max-tokens"); if (!v) return false; o.max_tokens = std::max(1, std::atoi(v)); }
@@ -299,6 +323,14 @@ bool parse_args(int argc, char** argv, CliOpts& o, int visible_dev_count, size_t
     }
     if (o.pp_size != 1 && o.pp_size != 2 && o.pp_size != 4 && o.pp_size != 8) {
         std::fprintf(stderr, "ERROR: Invalid --pp (must be 1, 2, 4, or 8)\n");
+        return false;
+    }
+    if (o.ep_size != 1 && o.ep_size != 2 && o.ep_size != 4 && o.ep_size != 8) {
+        std::fprintf(stderr, "ERROR: Invalid --ep (must be 1, 2, 4, or 8)\n");
+        return false;
+    }
+    if (o.ep_size > 1 && o.ep_size != o.tp_size) {
+        std::fprintf(stderr, "ERROR: --ep (>1) must equal --tp (Zero-All-to-All TP+EP, DP=1)\n");
         return false;
     }
     const int total_ranks = o.pp_size * o.tp_size;
@@ -380,12 +412,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[sybila_bench] ERROR: ModelManifest failed: %s\n", err.c_str());
         return 1;
     }
-    std::fprintf(stderr, "[sybila_bench] preset=%s family=%s tokenizer=%s vocab=%d hidden=%d layers=%d PP=%d TP=%d\n",
+    std::fprintf(stderr, "[sybila_bench] preset=%s family=%s tokenizer=%s vocab=%d hidden=%d layers=%d PP=%d TP=%d EP=%d sliding_k=%d ngram=%d\n",
                  opt.preset_name.empty() ? "custom" : opt.preset_name.c_str(),
                  sybila::model_family_name(manifest.family),
                  sybila::tokenizer_kind_name(manifest.tokenizer_kind),
                  manifest.vocab_size, manifest.hidden_size, manifest.num_layers,
-                 opt.pp_size, opt.tp_size);
+                 opt.pp_size, opt.tp_size, opt.ep_size,
+                 opt.enable_sliding_k ? 1 : 0, opt.enable_ngram_spec ? 1 : 0);
 
     auto tok = sybila::ITokenizer::load_from_dir(opt.model_dir, &err);
     if (!tok || !tok->is_loaded()) {
@@ -397,7 +430,8 @@ int main(int argc, char** argv) {
     cfg.opt_dir        = opt.opt_dir;
     cfg.kernel_backend = opt.kernel_backend;
     cfg.tp_size        = opt.tp_size;
-    cfg.pp_size   = opt.pp_size;
+    cfg.pp_size        = opt.pp_size;
+    cfg.ep_size        = opt.ep_size;
     const int total_ranks = cfg.total_ranks();
     if (!select_safe_default_devices(total_ranks, dev_cnt, opt.devices, cfg.device_ids, &err)) {
         std::fprintf(stderr, "[sybila_bench] ERROR: %s\n", err.c_str());
@@ -425,6 +459,9 @@ int main(int argc, char** argv) {
     cfg.enable_track_a_cumask = opt.enable_track_a_cumask;
     cfg.track_a_main_cus      = opt.track_a_main_cus;
     cfg.enable_hsaco          = opt.enable_hsaco;
+    cfg.enable_sliding_k      = opt.enable_sliding_k;
+    cfg.enable_ngram_spec     = opt.enable_ngram_spec;
+    cfg.ngram_spec_k          = opt.ngram_spec_k;
     cfg.profile_stages        = opt.profile_stages;
     cfg.burst_steps           = opt.burst_steps;
 
@@ -445,11 +482,11 @@ int main(int argc, char** argv) {
     {
         const auto m = engine.metrics();
         const uint64_t cap_toks = m.kv_blocks_total * static_cast<uint64_t>(sybila::kKvBlockSize);
-        std::printf("[kv_pool] blocks=%llu capacity_toks=%llu (%.2fM) PP=%d TP=%d engram=%d spec=%d\n",
+        std::printf("[kv_pool] blocks=%llu capacity_toks=%llu (%.2fM) PP=%d TP=%d EP=%d engram=%d spec=%d\n",
                     static_cast<unsigned long long>(m.kv_blocks_total),
                     static_cast<unsigned long long>(cap_toks),
                     static_cast<double>(cap_toks) / 1.0e6,
-                    cfg.pp_size, cfg.tp_size, cfg.load_engram ? 1 : 0, cfg.load_spec ? 1 : 0);
+                    cfg.pp_size, cfg.tp_size, cfg.ep_size, cfg.load_engram ? 1 : 0, cfg.load_spec ? 1 : 0);
     }
 
     if (!opt.dump_layers_dir.empty()) {

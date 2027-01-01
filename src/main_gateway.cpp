@@ -76,6 +76,9 @@ std::atomic<uint64_t> g_rr_cursor{0};
 std::atomic<uint64_t> g_shm_tx_transfers{0};
 std::atomic<uint64_t> g_shm_tx_bytes{0};
 std::atomic<size_t>   g_inflight_body_bytes{0};
+std::atomic<uint64_t> g_gateway_requests_total{0};
+std::atomic<uint64_t> g_gateway_prefix_sticky_hits_total{0};
+std::atomic<uint64_t> g_gateway_wake_events_total{0};
 
 void on_term_signal(int) {
     const int saved_errno = errno;
@@ -107,6 +110,8 @@ void print_usage(const char* prog) {
         "  --http-workers <N>          Bounded HTTP proxy threads (default: 64)\n"
         "  --health-interval-ms <ms>   Worker health & /v1/models poll interval (default: 2000)\n"
         "  --connect-timeout-ms <ms>   Upstream connect timeout (default: 3000)\n"
+        "  --prefix-routing / --no-prefix-routing  Enable/disable prefix-aware consistent routing (default: on)\n"
+        "  --prefix-imbalance-cap <N>  Max load delta above min_load for prefix sticky hit (default: 2)\n"
         "  --verbose                   Verbose routing & health logs\n",
         prog);
 }
@@ -418,6 +423,7 @@ bool read_http_headers(
     bool seen_te = false;
     bool seen_host = false;
     bool seen_auth = false;
+    bool seen_x_api_key = false;
     size_t hdr_count = 0;
     size_t pos = rl_end + 2;
     while (pos < hdr_end) {
@@ -451,6 +457,9 @@ bool read_http_headers(
         } else if (kl == "authorization") {
             if (seen_auth) { err_code = 400; err_msg = "Duplicate Authorization header rejected"; return false; }
             seen_auth = true;
+        } else if (kl == "x-api-key") {
+            if (seen_x_api_key) { err_code = 400; err_msg = "Duplicate x-api-key header rejected"; return false; }
+            seen_x_api_key = true;
         }
         req.raw_headers.emplace_back(std::move(k), v);
         req.headers_lc[kl] = std::move(v);
@@ -572,8 +581,21 @@ void send_json_response(int fd, int status, std::string_view body) {
         "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
         "Cache-Control: no-store\r\n"
         "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+        "Access-Control-Allow-Headers: Authorization, x-api-key, anthropic-version, Content-Type\r\n"
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Connection: close\r\n\r\n";
+    (void)send_all(fd, hdr);
+    if (!body.empty()) (void)send_all(fd, body);
+}
+
+void send_text_response(int fd, int status, std::string_view content_type, std::string_view body) {
+    std::string hdr =
+        "HTTP/1.1 " + std::to_string(status) + " " + status_text(status) + "\r\n"
+        "Content-Type: " + std::string(content_type) + "\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
+        "Cache-Control: no-store\r\n"
         "Connection: close\r\n\r\n";
     (void)send_all(fd, hdr);
     if (!body.empty()) (void)send_all(fd, body);
@@ -674,26 +696,29 @@ std::string worker_host_header(const WorkerSpec& spec) {
     return spec.host + ":" + std::to_string(spec.port);
 }
 
-// Lightweight HTTP GET helper for internal /health and /v1/models probes
-bool http_get_json(
-    const WorkerSpec& spec, std::string_view path,
-    int timeout_ms,
+// Lightweight HTTP request helper for internal /health, /v1/models, /metrics, /admin/sleep, /admin/wake_up
+bool http_request_worker(
+    const WorkerSpec& spec, std::string_view method, std::string_view path,
+    int connect_timeout_ms, int io_timeout_ms,
     int& out_status, std::string& out_body)
 {
     out_status = 0;
     out_body.clear();
-    int fd = connect_worker(spec, timeout_ms);
+    int fd = connect_worker(spec, connect_timeout_ms);
     if (fd < 0) return false;
 
-    std::string req = "GET " + std::string(path) + " HTTP/1.1\r\n"
+    std::string req = std::string(method) + " " + std::string(path) + " HTTP/1.1\r\n"
                       "Host: " + worker_host_header(spec) + "\r\n"
                       "Connection: close\r\n";
     if (!spec.api_key.empty()) {
         req += "Authorization: Bearer " + spec.api_key + "\r\n";
     }
+    if (method == "POST") {
+        req += "Content-Length: 0\r\n";
+    }
     req += "\r\n";
 
-    if (!send_all(fd, req, timeout_ms)) {
+    if (!send_all(fd, req, connect_timeout_ms)) {
         ::close(fd);
         return false;
     }
@@ -701,15 +726,15 @@ bool http_get_json(
     std::string resp;
     resp.reserve(4096);
     char buf[4096];
-    int waited = 0;
-    while (resp.size() < 2 * 1024 * 1024) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(250, io_timeout_ms));
+    while (resp.size() < 4 * 1024 * 1024) {
+        if (g_shutdown.load(std::memory_order_acquire)) break;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
         struct pollfd pfd{fd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, 250);
-        if (pr == 0) {
-            waited += 250;
-            if (waited >= timeout_ms) break;
-            continue;
-        }
+        int pr = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(250, std::max<int64_t>(1, rem))));
+        if (pr == 0) continue;
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
@@ -717,7 +742,6 @@ bool http_get_json(
         ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
         if (n > 0) {
             resp.append(buf, static_cast<size_t>(n));
-            waited = 0;
         } else if (n == 0) {
             break;
         } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -735,6 +759,22 @@ bool http_get_json(
     return out_status > 0;
 }
 
+bool http_get_json(
+    const WorkerSpec& spec, std::string_view path,
+    int timeout_ms,
+    int& out_status, std::string& out_body)
+{
+    return http_request_worker(spec, "GET", path, timeout_ms, timeout_ms, out_status, out_body);
+}
+
+bool http_post_worker(
+    const WorkerSpec& spec, std::string_view path,
+    int connect_timeout_ms, int io_timeout_ms,
+    int& out_status, std::string& out_body)
+{
+    return http_request_worker(spec, "POST", path, connect_timeout_ms, io_timeout_ms, out_status, out_body);
+}
+
 // ============================================================================
 // Worker Runtime State & POSIX Supervisor
 // ============================================================================
@@ -742,21 +782,28 @@ bool http_get_json(
 struct WorkerNode {
     WorkerSpec             spec;
     std::atomic<int>       inflight{0};
+    std::atomic<int64_t>   last_used_ts{0};
+    std::atomic<int>       idle_sleep_sec{0};
+    std::atomic<int>       sleep_level_cfg{1};
+    std::mutex             sleep_wake_mu; // Lock order: ALWAYS sleep_wake_mu BEFORE gs.mu!
     pid_t                  child_pid = -1;
     int                    restart_count = 0;
     std::chrono::steady_clock::time_point next_spawn_at{};
 
     // Snapshot fields guarded by GatewayState::mu
-    bool                     healthy         = false;
-    int64_t                  created_ts      = 0;
-    int                      active_requests = 0;
-    uint64_t                 kv_blocks_used  = 0;
-    uint64_t                 kv_blocks_total = 0;
+    bool                     healthy           = false;
+    bool                     sleeping          = false;
+    int                      sleep_level       = 0;
+    bool                     sleep_in_progress = false;
+    int64_t                  created_ts        = 0;
+    int                      active_requests   = 0;
+    uint64_t                 kv_blocks_used    = 0;
+    uint64_t                 kv_blocks_total   = 0;
     std::string              family;
     std::string              preset_live;
-    int                      pp              = 1;
-    int                      tp              = 1;
-    bool                     vision          = false;
+    int                      pp                = 1;
+    int                      tp                = 1;
+    bool                     vision            = false;
     std::vector<std::string> live_models;
 
     WorkerStatusView snapshot_locked() const {
@@ -766,6 +813,9 @@ struct WorkerNode {
         v.host            = spec.host;
         v.port            = spec.port;
         v.healthy         = healthy;
+        v.sleeping        = sleeping;
+        v.sleep_level     = sleep_level;
+        v.last_used_ts    = last_used_ts.load(std::memory_order_relaxed);
         v.spawned         = spec.spawn;
         v.pid             = static_cast<int>(child_pid);
         v.created_ts      = created_ts;
@@ -962,8 +1012,8 @@ void probe_single_worker(WorkerNode& wn, GatewayState& gs) {
     const int timeout_ms = gs.cfg.connect_timeout_ms;
     int st_h = 0;
     std::string body_h;
-    const bool ok_h = http_get_json(wn.spec, "/health", timeout_ms, st_h, body_h)
-                      && (st_h == 200);
+    const bool ok_h_raw = http_get_json(wn.spec, "/health", timeout_ms, st_h, body_h);
+    bool ok_h = ok_h_raw && (st_h == 200);
 
     bool ok_m = false;
     std::vector<std::string> found_models;
@@ -972,8 +1022,10 @@ void probe_single_worker(WorkerNode& wn, GatewayState& gs) {
     uint64_t kv_used = 0, kv_tot = 0;
     std::string family, preset_live;
     bool vision = false;
+    bool sleeping = false;
+    int sleep_lvl = 0;
 
-    if (ok_h) {
+    if (ok_h_raw && (st_h == 200 || st_h == 503)) {
         JsonValue jh;
         if (sybila::json::parse(body_h.data(), body_h.size(), jh, nullptr) && jh.is_object()) {
             if (const auto* j = jh.get("family"); j && j->is_string()) family = j->sval;
@@ -984,11 +1036,24 @@ void probe_single_worker(WorkerNode& wn, GatewayState& gs) {
             if (const auto* j = jh.get("active_requests"); j && j->is_number()) act_req = j->as_int(0);
             if (const auto* j = jh.get("kv_blocks_used"); j && j->is_number()) kv_used = j->as_u64(0);
             if (const auto* j = jh.get("kv_blocks_total"); j && j->is_number()) kv_tot = j->as_u64(0);
+            if (const auto* j = jh.get("sleeping"); j && j->is_bool()) sleeping = j->bval;
+            if (const auto* j = jh.get("sleep_level"); j && j->is_number()) sleep_lvl = j->as_int(0);
+            if (const auto* j = jh.get("status"); j && j->is_string() && j->sval == "sleeping") {
+                sleeping = true;
+            }
+            if (sleeping) {
+                if (sleep_lvl <= 0) sleep_lvl = std::clamp(wn.sleep_level_cfg.load(std::memory_order_relaxed), 1, 2);
+                ok_h = true; // Reachable sleeping worker (not crashed!) -> eligible for Auto-Wake
+            } else {
+                sleep_lvl = 0;
+            }
             if (const auto* j = jh.get("model"); j && j->is_string() && !j->sval.empty()) {
                 found_models.push_back(j->sval);
             }
         }
+    }
 
+    if (ok_h) {
         int st_m = 0;
         std::string body_m;
         if (http_get_json(wn.spec, "/v1/models", timeout_ms, st_m, body_m)
@@ -1015,10 +1080,12 @@ void probe_single_worker(WorkerNode& wn, GatewayState& gs) {
     }
 
     bool transitioned = false;
+    bool became_healthy = false;
     bool now_healthy  = ok_h && (ok_m || !found_models.empty() || !wn.spec.models.empty());
     {
         std::lock_guard<std::mutex> lk(gs.mu);
         transitioned       = (wn.healthy != now_healthy);
+        became_healthy     = (!wn.healthy && now_healthy);
         wn.healthy         = now_healthy;
         wn.active_requests = act_req;
         wn.kv_blocks_used  = kv_used;
@@ -1028,8 +1095,20 @@ void probe_single_worker(WorkerNode& wn, GatewayState& gs) {
         wn.pp              = pp;
         wn.tp              = tp;
         wn.vision          = vision;
+        if (!wn.sleep_in_progress) {
+            if (now_healthy) {
+                wn.sleeping    = sleeping;
+                wn.sleep_level = sleeping ? sleep_lvl : 0;
+            } else {
+                wn.sleeping    = false;
+                wn.sleep_level = 0;
+            }
+        }
         if (created_ts > 0) wn.created_ts = created_ts;
         if (now_healthy && !found_models.empty()) wn.live_models = found_models;
+    }
+    if (became_healthy) {
+        wn.last_used_ts.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
     }
 
     if (transitioned) {
@@ -1038,10 +1117,122 @@ void probe_single_worker(WorkerNode& wn, GatewayState& gs) {
             if (i > 0) mlist += ",";
             mlist += found_models[i];
         }
-        std::fprintf(stderr, "[sybila_gateway] Worker '%s' (%s) -> %s (models=[%s])\n",
+        std::fprintf(stderr, "[sybila_gateway] Worker '%s' (%s) -> %s%s (models=[%s])\n",
                      wn.spec.name.c_str(), wn.spec.url().c_str(),
-                     now_healthy ? "HEALTHY" : "UNHEALTHY", mlist.c_str());
+                     now_healthy ? "HEALTHY" : "UNHEALTHY",
+                     (now_healthy && sleeping) ? " (SLEEPING)" : "",
+                     mlist.c_str());
     }
+}
+
+// Single-flight sleep helper (Lock order: ALWAYS wn->sleep_wake_mu BEFORE gs.mu)
+bool sleep_worker(
+    const std::shared_ptr<WorkerNode>& wn,
+    int level,
+    bool is_auto,
+    GatewayState& gs,
+    int& out_up_status,
+    std::string& out_err)
+{
+    out_up_status = 0;
+    out_err.clear();
+    level = std::clamp(level, 1, 2);
+
+    std::lock_guard<std::mutex> wlk(wn->sleep_wake_mu);
+    const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+    {
+        std::lock_guard<std::mutex> lk(gs.mu);
+        if (is_auto) {
+            const int idle_sec = wn->idle_sleep_sec.load(std::memory_order_relaxed);
+            const int64_t last_ts = wn->last_used_ts.load(std::memory_order_relaxed);
+            if (idle_sec <= 0 || !wn->healthy || wn->sleeping || wn->active_requests > 0 ||
+                wn->inflight.load(std::memory_order_acquire) > 0 ||
+                last_ts <= 0 || (now_ts - last_ts) < idle_sec) {
+                return false;
+            }
+        }
+        wn->sleep_in_progress = true;
+    }
+
+    // Dekker re-check after setting sleep_in_progress: abort auto-sleep if a request just entered InflightGuard!
+    if (is_auto && wn->inflight.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lk(gs.mu);
+        wn->sleep_in_progress = false;
+        return false;
+    }
+
+    const std::string target_path = "/admin/sleep?level=" + std::to_string(level);
+    std::string resp_body;
+    const bool ok = http_post_worker(wn->spec, target_path, gs.cfg.connect_timeout_ms, 120000, out_up_status, resp_body)
+                    && (out_up_status >= 200 && out_up_status < 300);
+
+    {
+        std::lock_guard<std::mutex> lk(gs.mu);
+        wn->sleep_in_progress = false;
+        if (ok) {
+            wn->sleeping    = true;
+            wn->sleep_level = level;
+        }
+    }
+
+    if (!ok) {
+        out_err = "Upstream worker '" + wn->spec.name + "' sleep failed (HTTP " + std::to_string(out_up_status) + ")";
+        return false;
+    }
+    std::fprintf(stderr, "[sybila_gateway] %s worker '%s' (%s, level=%d)\n",
+                 is_auto ? "Auto-slept idle" : "Slept",
+                 wn->spec.name.c_str(), wn->spec.url().c_str(), level);
+    return true;
+}
+
+// Single-flight wake helper: 10 concurrent requests on a sleeping worker trigger ONLY 1 POST /admin/wake_up!
+bool wake_worker(
+    const std::shared_ptr<WorkerNode>& wn,
+    bool force,
+    GatewayState& gs,
+    int& out_up_status,
+    std::string& out_err)
+{
+    out_up_status = 200;
+    out_err.clear();
+
+    if (!force) {
+        std::lock_guard<std::mutex> lk(gs.mu);
+        if (wn->healthy && !wn->sleeping && !wn->sleep_in_progress) return true;
+    }
+
+    std::lock_guard<std::mutex> wlk(wn->sleep_wake_mu);
+    if (!force) {
+        std::lock_guard<std::mutex> lk(gs.mu);
+        if (wn->healthy && !wn->sleeping) return true;
+        if (!wn->sleeping) {
+            out_up_status = 503;
+            out_err = "Worker '" + wn->spec.name + "' is not healthy";
+            return false;
+        }
+    }
+
+    std::string resp_body;
+    const bool ok = http_post_worker(wn->spec, "/admin/wake_up", gs.cfg.connect_timeout_ms, 120000, out_up_status, resp_body)
+                    && (out_up_status >= 200 && out_up_status < 300);
+    if (!ok) {
+        out_err = "Upstream worker '" + wn->spec.name + "' wake_up failed (HTTP " + std::to_string(out_up_status) + ")";
+        return false;
+    }
+
+    const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+    wn->last_used_ts.store(now_ts, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(gs.mu);
+        wn->sleeping    = false;
+        wn->sleep_level = 0;
+        wn->healthy     = true;
+    }
+    g_gateway_wake_events_total.fetch_add(1, std::memory_order_relaxed);
+    std::fprintf(stderr, "[sybila_gateway] %s worker '%s' (%s)\n",
+                 force ? "Woke" : "Auto-woke",
+                 wn->spec.name.c_str(), wn->spec.url().c_str());
+    return true;
 }
 
 bool reload_external_workers_from_config(GatewayState& gs, std::string& out_msg) {
@@ -1084,10 +1275,15 @@ bool reload_external_workers_from_config(GatewayState& gs, std::string& out_msg)
                 }
             }
             if (keep) {
+                keep->idle_sleep_sec.store(w.idle_sleep_sec, std::memory_order_relaxed);
+                keep->sleep_level_cfg.store(w.sleep_level, std::memory_order_relaxed);
                 next_list.push_back(std::move(keep));
             } else {
                 auto node = std::make_shared<WorkerNode>();
                 node->spec = w;
+                node->last_used_ts.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+                node->idle_sleep_sec.store(w.idle_sleep_sec, std::memory_order_relaxed);
+                node->sleep_level_cfg.store(w.sleep_level, std::memory_order_relaxed);
                 if (node->spec.spawn) {
                     to_spawn.push_back(node);
                 }
@@ -1096,6 +1292,8 @@ bool reload_external_workers_from_config(GatewayState& gs, std::string& out_msg)
         }
         gs.workers = std::move(next_list);
         if (!fresh.default_model.empty()) gs.cfg.default_model = fresh.default_model;
+        gs.cfg.prefix_aware_routing = fresh.prefix_aware_routing;
+        gs.cfg.prefix_imbalance_cap = fresh.prefix_imbalance_cap;
     }
     // Spawn outside gs.mu!
     for (auto& wn : to_spawn) {
@@ -1142,7 +1340,9 @@ void supervisor_and_health_loop(GatewayState& gs) {
                         wn->child_pid = -1;
                         {
                             std::lock_guard<std::mutex> lk(gs.mu);
-                            wn->healthy = false;
+                            wn->healthy     = false;
+                            wn->sleeping    = false;
+                            wn->sleep_level = 0;
                         }
                         if (wn->spec.auto_restart) {
                             const int delay_s = std::min(10, 2 + wn->restart_count * 3);
@@ -1157,6 +1357,29 @@ void supervisor_and_health_loop(GatewayState& gs) {
             }
 
             probe_single_worker(*wn, gs);
+
+            // Auto-Sleep Background Monitor: put idle workers to sleep when configured
+            const int idle_sec = wn->idle_sleep_sec.load(std::memory_order_relaxed);
+            if (idle_sec > 0) {
+                const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+                const int64_t last_ts = wn->last_used_ts.load(std::memory_order_relaxed);
+                bool should_sleep = false;
+                {
+                    std::lock_guard<std::mutex> lk(gs.mu);
+                    should_sleep = wn->healthy && !wn->sleeping && !wn->sleep_in_progress &&
+                                   wn->active_requests == 0 &&
+                                   wn->inflight.load(std::memory_order_acquire) == 0 &&
+                                   last_ts > 0 && (now_ts - last_ts) >= idle_sec;
+                }
+                if (should_sleep) {
+                    int st = 0;
+                    std::string serr;
+                    const int lvl = wn->sleep_level_cfg.load(std::memory_order_relaxed);
+                    if (!sleep_worker(wn, lvl, /*is_auto=*/true, gs, st, serr) && !serr.empty()) {
+                        std::fprintf(stderr, "[sybila_gateway] WARNING: %s\n", serr.c_str());
+                    }
+                }
+            }
         }
 
         const int sleep_ms = std::clamp(gs.cfg.health_interval_ms, 250, 60000);
@@ -1174,23 +1397,27 @@ void supervisor_and_health_loop(GatewayState& gs) {
 struct InflightGuard {
     std::shared_ptr<WorkerNode> node;
     explicit InflightGuard(std::shared_ptr<WorkerNode> n) : node(std::move(n)) {
-        if (node) node->inflight.fetch_add(1, std::memory_order_relaxed);
+        if (node) {
+            node->inflight.fetch_add(1, std::memory_order_acq_rel);
+            node->last_used_ts.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+        }
     }
     ~InflightGuard() {
-        if (node) node->inflight.fetch_sub(1, std::memory_order_relaxed);
+        if (node) {
+            node->last_used_ts.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+            node->inflight.fetch_sub(1, std::memory_order_acq_rel);
+        }
     }
 };
 
 void proxy_request_to_worker(int client_fd, const HttpReq& req, const std::shared_ptr<WorkerNode>& wn, GatewayState& gs) {
-    InflightGuard guard(wn);
-
     int up_fd = connect_worker(wn->spec, gs.cfg.connect_timeout_ms);
     if (up_fd < 0) {
         send_error_json(client_fd, 502, "Failed connecting to upstream worker '" + wn->spec.name + "'", "upstream_error");
         return;
     }
 
-    // Build clean forwarded HTTP/1.1 request (strip client Authorization & internal SHM headers, rewrite Host)
+    // Build clean forwarded HTTP/1.1 request (strip client Authorization, x-api-key & internal SHM headers, rewrite Host)
     const std::string_view bv = req.body_view();
     sybila::ipc::ShmBuffer chunked_shm;
     int pass_fd = -1;
@@ -1210,7 +1437,7 @@ void proxy_request_to_worker(int client_fd, const HttpReq& req, const std::share
     out_hdr += "Connection: close\r\n";
     for (const auto& [k, v] : req.raw_headers) {
         const std::string kl = to_lower_ascii(k);
-        if (kl == "host" || kl == "connection" || kl == "authorization" ||
+        if (kl == "host" || kl == "connection" || kl == "authorization" || kl == "x-api-key" ||
             kl == "transfer-encoding" || kl == "content-length" || kl == "expect" ||
             kl == "keep-alive" || kl == "proxy-connection" || kl == "proxy-authorization" ||
             kl == "te" || kl == "trailer" || kl == "upgrade" ||
@@ -1221,6 +1448,9 @@ void proxy_request_to_worker(int client_fd, const HttpReq& req, const std::share
     }
     if (!wn->spec.api_key.empty()) {
         out_hdr += "Authorization: Bearer " + wn->spec.api_key + "\r\n";
+        if (req.path == "/v1/messages" || req.headers_lc.find("x-api-key") != req.headers_lc.end()) {
+            out_hdr += "x-api-key: " + wn->spec.api_key + "\r\n";
+        }
     }
     if (pass_fd >= 0) {
         out_hdr += "X-Sybila-Body-Fd: 1\r\n";
@@ -1317,16 +1547,20 @@ void handle_client(int fd, GatewayState& gs) {
     }
 
     const bool peer_local = is_loopback_peer(fd);
-    const bool is_authed  = check_bearer_auth(req.headers_lc, gs.cfg.api_key);
+    const bool is_authed  = check_gateway_auth(req.headers_lc, gs.cfg.api_key);
 
-    // Snapshot workers & default_model once under lock (zero reload race!)
+    // Snapshot workers & routing config once under lock (zero reload race!)
     std::vector<std::shared_ptr<WorkerNode>> nodes;
     std::vector<WorkerStatusView> views;
     std::string default_model_snap;
+    bool prefix_routing_snap = true;
+    int  prefix_cap_snap     = 2;
     {
         std::lock_guard<std::mutex> lk(gs.mu);
         nodes = gs.workers;
-        default_model_snap = gs.cfg.default_model;
+        default_model_snap  = gs.cfg.default_model;
+        prefix_routing_snap = gs.cfg.prefix_aware_routing;
+        prefix_cap_snap     = gs.cfg.prefix_imbalance_cap;
         views.reserve(nodes.size());
         for (const auto& wn : nodes) views.push_back(wn->snapshot_locked());
     }
@@ -1350,6 +1584,11 @@ void handle_client(int fd, GatewayState& gs) {
                         ",\"port\":" + std::to_string(gs.cfg.port) +
                         ",\"healthy_workers\":" + std::to_string(healthy_cnt) +
                         ",\"total_workers\":" + std::to_string(views.size()) +
+                        ",\"prefix_aware_routing\":" + (prefix_routing_snap ? "true" : "false") +
+                        ",\"prefix_imbalance_cap\":" + std::to_string(prefix_cap_snap) +
+                        ",\"requests_total\":" + std::to_string(g_gateway_requests_total.load(std::memory_order_relaxed)) +
+                        ",\"prefix_sticky_hits_total\":" + std::to_string(g_gateway_prefix_sticky_hits_total.load(std::memory_order_relaxed)) +
+                        ",\"wake_events_total\":" + std::to_string(g_gateway_wake_events_total.load(std::memory_order_relaxed)) +
                         ",\"shm_threshold_bytes\":" + std::to_string(gs.cfg.shm_threshold_bytes) +
                         ",\"shm_tx_transfers\":" + std::to_string(g_shm_tx_transfers.load(std::memory_order_relaxed)) +
                         ",\"shm_tx_bytes\":" + std::to_string(g_shm_tx_bytes.load(std::memory_order_relaxed)) +
@@ -1366,6 +1605,10 @@ void handle_client(int fd, GatewayState& gs) {
                  ",\"transport\":" + json_quote(v.is_unix() ? "unix" : "tcp") +
                  ",\"url\":" + json_quote(v.url()) +
                  ",\"healthy\":" + (v.healthy ? "true" : "false") +
+                 ",\"sleeping\":" + (v.sleeping ? "true" : "false") +
+                 ",\"sleep_level\":" + std::to_string(v.sleep_level) +
+                 ",\"last_used_ts\":" + std::to_string(v.last_used_ts) +
+                 ",\"idle_sleep_sec\":" + std::to_string(nodes[i]->idle_sleep_sec.load(std::memory_order_relaxed)) +
                  ",\"spawned\":" + (v.spawned ? "true" : "false");
             if (v.pid > 0) b += ",\"pid\":" + std::to_string(v.pid);
             b += ",\"family\":" + json_quote(v.family) +
@@ -1391,9 +1634,37 @@ void handle_client(int fd, GatewayState& gs) {
         return;
     }
 
+    // Aggregated Prometheus GET /metrics (requires auth if api_key is set, except loopback 127.0.0.1/::1 scrape)
+    if (req.method == "GET" && req.path == "/metrics") {
+        if (!is_authed && !peer_local) {
+            send_error_json(fd, 401, "Invalid or missing API key", "authentication_error");
+            ::close(fd);
+            return;
+        }
+        std::vector<WorkerMetricsSample> samples;
+        samples.reserve(nodes.size());
+        const int scrape_timeout_ms = std::min(gs.cfg.connect_timeout_ms, 2000);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (!views[i].healthy) continue;
+            int st = 0;
+            std::string body_m;
+            if (http_get_json(nodes[i]->spec, "/metrics", scrape_timeout_ms, st, body_m) && st == 200) {
+                samples.push_back(WorkerMetricsSample{nodes[i]->spec.name, std::move(body_m)});
+            }
+        }
+        GatewayMetricsSnapshot gw_snap;
+        gw_snap.requests_total           = g_gateway_requests_total.load(std::memory_order_relaxed);
+        gw_snap.prefix_sticky_hits_total = g_gateway_prefix_sticky_hits_total.load(std::memory_order_relaxed);
+        gw_snap.wake_events_total        = g_gateway_wake_events_total.load(std::memory_order_relaxed);
+        const std::string prom_text = merge_worker_prometheus_metrics(samples, views, gw_snap);
+        send_text_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", prom_text);
+        ::close(fd);
+        return;
+    }
+
     // AUTH GATE STRICTLY BEFORE READING ANY REQUEST BODY (blocks pre-auth 512 MiB memfd OOM DoS!)
     if (!is_authed) {
-        send_error_json(fd, 401, "Invalid or missing Bearer API key", "authentication_error");
+        send_error_json(fd, 401, "Invalid or missing API key", "authentication_error");
         ::close(fd);
         return;
     }
@@ -1447,8 +1718,87 @@ void handle_client(int fd, GatewayState& gs) {
         return;
     }
 
-    // Strict allowlist of forwarded OpenAI inference routes (never arbitrary /v1/* proxy!)
-    if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions")) {
+    if (req.method == "POST" && req.path == "/admin/sleep") {
+        if (!peer_local) {
+            send_error_json(fd, 403, "Admin sleep is restricted to localhost loopback", "permission_error");
+            ::close(fd);
+            return;
+        }
+        const auto wname_opt = parse_query_param(req.target, "worker");
+        if (!wname_opt.has_value() || !is_safe_worker_name(*wname_opt)) {
+            send_error_json(fd, 400, "Missing or invalid ?worker=<name> query parameter");
+            ::close(fd);
+            return;
+        }
+        std::shared_ptr<WorkerNode> target_wn;
+        for (const auto& wn : nodes) {
+            if (wn->spec.name == *wname_opt) { target_wn = wn; break; }
+        }
+        if (!target_wn) {
+            send_error_json(fd, 404, "Worker not found: " + *wname_opt, "not_found");
+            ::close(fd);
+            return;
+        }
+        int level = target_wn->sleep_level_cfg.load(std::memory_order_relaxed);
+        if (const auto lvl_opt = parse_query_param(req.target, "level"); lvl_opt.has_value() && !lvl_opt->empty()) {
+            if (*lvl_opt == "1") level = 1;
+            else if (*lvl_opt == "2") level = 2;
+            else {
+                send_error_json(fd, 400, "Invalid ?level=<1|2> query parameter");
+                ::close(fd);
+                return;
+            }
+        }
+        int up_st = 0;
+        std::string serr;
+        if (sleep_worker(target_wn, level, /*is_auto=*/false, gs, up_st, serr)) {
+            send_json_response(fd, 200,
+                "{\"status\":\"ok\",\"worker\":" + json_quote(target_wn->spec.name) +
+                ",\"sleeping\":true,\"sleep_level\":" + std::to_string(level) + "}");
+        } else {
+            send_error_json(fd, (up_st >= 400 && up_st < 600) ? up_st : 502, serr, "upstream_error");
+        }
+        ::close(fd);
+        return;
+    }
+
+    if (req.method == "POST" && req.path == "/admin/wake_up") {
+        if (!peer_local) {
+            send_error_json(fd, 403, "Admin wake_up is restricted to localhost loopback", "permission_error");
+            ::close(fd);
+            return;
+        }
+        const auto wname_opt = parse_query_param(req.target, "worker");
+        if (!wname_opt.has_value() || !is_safe_worker_name(*wname_opt)) {
+            send_error_json(fd, 400, "Missing or invalid ?worker=<name> query parameter");
+            ::close(fd);
+            return;
+        }
+        std::shared_ptr<WorkerNode> target_wn;
+        for (const auto& wn : nodes) {
+            if (wn->spec.name == *wname_opt) { target_wn = wn; break; }
+        }
+        if (!target_wn) {
+            send_error_json(fd, 404, "Worker not found: " + *wname_opt, "not_found");
+            ::close(fd);
+            return;
+        }
+        int up_st = 0;
+        std::string werr;
+        if (wake_worker(target_wn, /*force=*/true, gs, up_st, werr)) {
+            send_json_response(fd, 200,
+                "{\"status\":\"ok\",\"worker\":" + json_quote(target_wn->spec.name) +
+                ",\"sleeping\":false,\"sleep_level\":0}");
+        } else {
+            send_error_json(fd, (up_st >= 400 && up_st < 600) ? up_st : 502, werr, "upstream_error");
+        }
+        ::close(fd);
+        return;
+    }
+
+    // Strict allowlist of forwarded inference routes (OpenAI Chat/Completions/Responses, Anthropic Messages, Tokenize/Detokenize)
+    if (is_allowed_inference_route(req.method, req.path)) {
+        g_gateway_requests_total.fetch_add(1, std::memory_order_relaxed);
         BodyBudgetGuard budget;
         if (!read_http_body(fd, req, raw_hdr_buf, body_cur, is_chunked, content_len,
                             gs.cfg.shm_threshold_bytes, budget, err_code, err_msg)) {
@@ -1456,11 +1806,18 @@ void handle_client(int fd, GatewayState& gs) {
             ::close(fd);
             return;
         }
-        const auto model_opt = extract_json_model_field(req.body_view());
+        const std::string_view bv = req.body_view();
+        const auto model_opt = extract_json_model_field(bv);
         const std::string model_id = model_opt.value_or("");
+        const uint64_t prefix_hash = prefix_routing_snap ? extract_json_prefix_hash(bv) : 0ULL;
+
         bool saw_unhealthy = false;
+        bool sticky_hit    = false;
+        bool needs_wake    = false;
         const uint64_t cur = g_rr_cursor.fetch_add(1, std::memory_order_relaxed);
-        const int idx = select_worker_for_model(views, model_id, default_model_snap, cur, &saw_unhealthy);
+        const int idx = select_worker_for_model(
+            views, model_id, default_model_snap, cur,
+            &saw_unhealthy, prefix_hash, prefix_cap_snap, &sticky_hit, &needs_wake);
         if (idx < 0) {
             if (saw_unhealthy) {
                 send_error_json(fd, 503,
@@ -1481,13 +1838,42 @@ void handle_client(int fd, GatewayState& gs) {
             return;
         }
 
-        if (gs.cfg.verbose) {
-            std::fprintf(stderr, "[sybila_gateway] %s %s model=%s -> worker '%s' (%s)\n",
-                         req.method.c_str(), req.path.c_str(),
-                         model_id.c_str(), nodes[static_cast<size_t>(idx)]->spec.name.c_str(),
-                         nodes[static_cast<size_t>(idx)]->spec.url().c_str());
+        if (sticky_hit) {
+            g_gateway_prefix_sticky_hits_total.fetch_add(1, std::memory_order_relaxed);
         }
-        proxy_request_to_worker(fd, req, nodes[static_cast<size_t>(idx)], gs);
+
+        const auto& target_wn = nodes[static_cast<size_t>(idx)];
+        // Hold InflightGuard BEFORE auto-wake check so background auto-sleep sees inflight > 0!
+        InflightGuard guard(target_wn);
+
+        bool check_wake = needs_wake;
+        if (!check_wake) {
+            std::lock_guard<std::mutex> lk(gs.mu);
+            check_wake = target_wn->sleeping || target_wn->sleep_in_progress;
+        }
+        if (check_wake) {
+            int up_st = 0;
+            std::string werr;
+            if (!wake_worker(target_wn, /*force=*/false, gs, up_st, werr)) {
+                send_error_json(fd, 503,
+                    werr.empty() ? ("Worker '" + target_wn->spec.name + "' failed to wake up") : werr,
+                    "service_unavailable");
+                ::close(fd);
+                return;
+            }
+        }
+
+        if (gs.cfg.verbose) {
+            std::fprintf(stderr, "[sybila_gateway] %s %s model=%s prefix=0x%llx sticky=%d wake=%d -> worker '%s' (%s)\n",
+                         req.method.c_str(), req.path.c_str(),
+                         model_id.c_str(),
+                         static_cast<unsigned long long>(prefix_hash),
+                         sticky_hit ? 1 : 0,
+                         check_wake ? 1 : 0,
+                         target_wn->spec.name.c_str(),
+                         target_wn->spec.url().c_str());
+        }
+        proxy_request_to_worker(fd, req, target_wn, gs);
         ::close(fd);
         return;
     }
@@ -1614,6 +2000,9 @@ int main(int argc, char** argv) {
     for (const auto& ws : gs.cfg.workers) {
         auto node = std::make_shared<WorkerNode>();
         node->spec = ws;
+        node->last_used_ts.store(gs.boot_ts, std::memory_order_relaxed);
+        node->idle_sleep_sec.store(ws.idle_sleep_sec, std::memory_order_relaxed);
+        node->sleep_level_cfg.store(ws.sleep_level, std::memory_order_relaxed);
         if (node->spec.spawn) {
             (void)spawn_worker_process(*node, gs.default_server_bin);
         }

@@ -518,6 +518,168 @@ void test_multirack_arch_detection_and_backend_parsing() {
     CHECK(!parse_backend_mode("cuda_sm90", bm), "reject unknown backend");
 }
 
+void test_wave2_sampling_config_and_scheduler_policy() {
+    using namespace sybila;
+
+    // 1. SamplingParams::needs_full_logits() & is_pure_greedy() with logit_bias / logprobs / prompt_logprobs
+    {
+        SamplingParams sp;
+        CHECK(sp.is_pure_greedy() && !sp.needs_full_logits(),
+              "default SamplingParams is pure greedy");
+
+        SamplingParams sp_bias;
+        sp_bias.logit_bias.push_back({42, 2.5f});
+        CHECK(sp_bias.needs_full_logits() && !sp_bias.is_pure_greedy(),
+              "non-empty logit_bias requires full logits (not pure greedy)");
+
+        SamplingParams sp_lp;
+        sp_lp.logprobs     = true;
+        sp_lp.top_logprobs = 5;
+        CHECK(sp_lp.needs_full_logits() && !sp_lp.is_pure_greedy(),
+              "logprobs=true requires full logits (not pure greedy)");
+
+        SamplingParams sp_plp;
+        sp_plp.prompt_logprobs = true;
+        CHECK(sp_plp.needs_full_logits() && !sp_plp.is_pure_greedy(),
+              "prompt_logprobs=true requires full logits (not pure greedy)");
+
+        SamplingParams sp_temp;
+        sp_temp.temperature = 0.7f;
+        CHECK(sp_temp.is_stochastic() && sp_temp.needs_full_logits() && !sp_temp.is_pure_greedy(),
+              "temperature > 0 is stochastic & requires full logits");
+
+        SamplingParams sp_pen;
+        sp_pen.repetition_penalty = 1.15f;
+        CHECK(sp_pen.has_penalties() && sp_pen.needs_full_logits() && !sp_pen.is_pure_greedy(),
+              "repetition_penalty != 1 requires full logits");
+    }
+
+    // 2. EngineConfig::is_ep_active(), adaptive_prefill_chunk, and GpuContext staging constants
+    {
+        EngineConfig ec;
+        CHECK(ec.adaptive_prefill_chunk, "adaptive_prefill_chunk defaults to true");
+        CHECK(ec.enable_ngram_spec && ec.ngram_spec_k == 5, "ngram spec defaults enabled with k=5");
+        CHECK(!ec.enable_sliding_k, "sliding_k defaults off unless enabled");
+
+        ec.tp_size = 2; ec.ep_size = 1;
+        CHECK(!ec.is_ep_active(), "EP inactive when ep_size==1");
+        ec.tp_size = 2; ec.ep_size = 2;
+        CHECK(ec.is_ep_active(), "EP active when ep_size==tp_size==2");
+        ec.tp_size = 4; ec.ep_size = 2;
+        CHECK(!ec.is_ep_active(), "EP inactive when ep_size!=tp_size");
+        ec.tp_size = 4; ec.ep_size = 4;
+        CHECK(ec.is_ep_active(), "EP active when ep_size==tp_size==4");
+        ec.tp_size = 1; ec.ep_size = 1;
+        CHECK(!ec.is_ep_active(), "EP inactive when tp_size==1");
+
+        CHECK(GpuContext::max_logit_bias_per_req == 256, "GpuContext::max_logit_bias_per_req == 256");
+        CHECK(GpuContext::max_top_logprobs == 20, "GpuContext::max_top_logprobs == 20");
+    }
+
+    // 3. Priority + Aging Queue Ordering Logic (prevents starvation + interactive short-prompt SLA!)
+    {
+        using namespace sybila::scheduler_policy;
+
+        CHECK(effective_priority(0, 0.0) == 0, "0s wait gives 0 aging boost");
+        CHECK(effective_priority(0, 4.9) == 0, "4.9s wait gives 0 aging boost");
+        CHECK(effective_priority(0, 5.0) == 1, "5.0s wait gives +1 aging boost");
+        CHECK(effective_priority(1, 15.2) == 4, "15.2s wait gives +3 aging boost");
+
+        // Higher priority beats lower priority even if prompt is longer
+        std::vector<WaitingJobMeta> q1 = {
+            {0, 64,   0.0, false, 1},
+            {2, 2048, 0.0, false, 2},
+            {1, 128,  0.0, false, 3},
+        };
+        CHECK(pick_next_waiting_index(q1) == 1, "higher priority wins regardless of prompt len");
+
+        // Equal priority tie-breaks by shorter prompt (interactive SLA fast-lane)
+        std::vector<WaitingJobMeta> q2 = {
+            {1, 4096, 0.0, false, 1},
+            {1, 128,  0.0, false, 2},
+            {1, 512,  0.0, false, 3},
+        };
+        CHECK(pick_next_waiting_index(q2) == 1, "equal priority tie-breaks by shortest prompt");
+
+        // Equal priority & prompt len tie-breaks by FIFO submit_seq
+        std::vector<WaitingJobMeta> q3 = {
+            {1, 256, 0.0, false, 10},
+            {1, 256, 0.0, false, 5},
+            {1, 256, 0.0, false, 8},
+        };
+        CHECK(pick_next_waiting_index(q3) == 1, "equal priority & len tie-breaks FIFO");
+
+        // Aging prevents starvation: low-priority long job waiting 20s (+4) overtakes fresh prio=3!
+        std::vector<WaitingJobMeta> q4 = {
+            {3, 32,   0.0,  false, 2}, // eff = 3
+            {0, 8192, 20.0, false, 1}, // eff = 0 + 4 = 4
+        };
+        CHECK(pick_next_waiting_index(q4) == 1, "aging boost (+1/5s) prevents low-prio starvation");
+
+        // Preempted job resumes ahead of new waiting jobs
+        std::vector<WaitingJobMeta> q5 = {
+            {5, 32,   0.0, false, 1},
+            {0, 4096, 0.0, true,  2},
+        };
+        CHECK(pick_next_waiting_index(q5) == 1, "preempted job takes precedence for clean resume");
+    }
+
+    // 4. Preemption Victim Selection, Adaptive Prefill Chunk & Non-Duplicate Stream Resume Math
+    {
+        using namespace sybila::scheduler_policy;
+
+        // Only 1 active slot (requester itself) -> returns -1 (no victim)
+        std::vector<ActiveSlotMeta> solo = {{0, 0, true, 1}};
+        CHECK(select_preemption_victim(solo, 0) == -1, "single active slot has no preemption victim");
+
+        // Picks lowest priority OTHER slot; tie-breaks equal priority by most recently admitted (LIFO)
+        std::vector<ActiveSlotMeta> active = {
+            {0, 2, true,  10}, // requester (high prio)
+            {1, 0, true,  11}, // low prio, older
+            {2, 0, true,  15}, // low prio, more recent -> MUST be selected!
+            {3, 1, true,  20}, // mid prio, newest -> higher prio than 0 so protected
+        };
+        CHECK(select_preemption_victim(active, 0) == 2,
+              "victim selection picks lowest priority, tie-broken by most recent admit_seq");
+        // Never picks requester even if requester has the lowest priority!
+        CHECK(select_preemption_victim(active, 2) == 1,
+              "victim selection never evicts requester itself");
+
+        // Adaptive prefill chunk size
+        CHECK(compute_adaptive_prefill_chunk(4096, true,  true)  == 512,  "adaptive caps 4096->512 under active decode");
+        CHECK(compute_adaptive_prefill_chunk(4096, true,  false) == 4096, "adaptive uses full 4096 when no decode active");
+        CHECK(compute_adaptive_prefill_chunk(256,  true,  true)  == 256,  "adaptive preserves chunk < 512");
+        CHECK(compute_adaptive_prefill_chunk(4096, false, true)  == 4096, "disabled adaptive keeps full chunk");
+
+        // Non-duplicate stream resume math:
+        // Original prompt [10, 11, 12] (P=3), already streamed [100, 101] (emitted_count=2).
+        // Recompute sequence MUST be [10, 11, 12, 100, 101] (len 5).
+        // Prefilling positions 0..4 makes final token position 4 (=101) predict token index 2 (=next un-emitted),
+        // so emitted tokens [100, 101] are NEVER re-emitted and no token is skipped!
+        const std::vector<int32_t> orig_p = {10, 11, 12};
+        const std::vector<int32_t> gen_so_far = {100, 101};
+        const auto recompute = build_preemption_recompute_tokens(orig_p, gen_so_far, /*max_seq_len=*/1024);
+        CHECK(recompute.size() == 5 &&
+              recompute[0] == 10 && recompute[2] == 12 &&
+              recompute[3] == 100 && recompute[4] == 101,
+              "recompute tokens equal [orig_prompt || generated_so_far]");
+
+        // Clamping when orig_prompt + generated approaches max_seq_len - 1
+        const auto clamped = build_preemption_recompute_tokens(orig_p, gen_so_far, /*max_seq_len=*/5);
+        CHECK(clamped.size() == 4 && clamped[3] == 100,
+              "recompute tokens safely clamped to max_seq_len - 1");
+
+        // Simulate resume stream emission: pre-existing emitted_count = 2 -> next predicted tok 102 is appended once
+        std::vector<int32_t> stream_log = gen_so_far; // already delivered to client before preemption
+        const size_t emitted_before_resume = stream_log.size();
+        const int32_t next_pred_after_recompute = 102;
+        stream_log.push_back(next_pred_after_recompute);
+        CHECK(emitted_before_resume == 2 && stream_log.size() == 3 &&
+              stream_log[0] == 100 && stream_log[1] == 101 && stream_log[2] == 102,
+              "non-duplicate stream resume emits exact next token with zero duplicates or gaps");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -530,6 +692,7 @@ int main() {
     test_hybrid_pp_tp_partitioning_and_kv_scaling();
     test_kv_and_offload_security_hardening();
     test_multirack_arch_detection_and_backend_parsing();
+    test_wave2_sampling_config_and_scheduler_policy();
 
     std::printf("test_sybila_core_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

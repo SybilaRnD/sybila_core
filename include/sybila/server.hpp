@@ -3,6 +3,7 @@
 #include "runtime/mini_json.hpp"
 #include "sybila/chat_tools.hpp"
 #include "sybila/config.hpp"
+#include "sybila/grammar.hpp"
 #include "sybila/presets.hpp"
 #include "sybila/tokenizer.hpp"
 #include "sybila/types.hpp"
@@ -14,15 +15,18 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace sybila::server {
@@ -30,11 +34,17 @@ namespace sybila::server {
 // ============================================================================
 // HTTP & Concurrency Hard Limits (Audit Fixes Q3, Q4, Q8, Q11)
 // ============================================================================
-constexpr size_t kMaxHeaderBytes  = 64ULL * 1024ULL;
-constexpr size_t kMaxBodyBytes    = 512ULL * 1024ULL * 1024ULL; // 512 MiB (images, video frames, 1M ctx via memfd zero-copy!)
-constexpr int    kMaxTrailerLines = 64;                         // cap chunked transfer trailers
-constexpr size_t kMaxQueuedConns  = 256;                       // bounded worker pool backlog
-constexpr size_t kMaxStopStrings  = 16;
+constexpr size_t  kMaxHeaderBytes      = 64ULL * 1024ULL;
+constexpr size_t  kMaxBodyBytes        = 512ULL * 1024ULL * 1024ULL; // 512 MiB (images, video frames, 1M ctx via memfd zero-copy!)
+constexpr int     kMaxTrailerLines     = 64;                         // cap chunked transfer trailers
+constexpr size_t  kMaxQueuedConns      = 256;                        // bounded worker pool backlog
+constexpr size_t  kMaxStopStrings      = 16;
+constexpr size_t  kMaxLogitBiasEntries = 256;
+constexpr int32_t kMaxTopLogprobs      = 20;
+constexpr int32_t kMaxLegacyLogprobs   = 5;
+constexpr int     kMaxBestOfN          = 8;
+constexpr int     kMinPriority         = -100;
+constexpr int     kMaxPriority         = 100;
 
 // ============================================================================
 // Unified Server CLI Options
@@ -53,6 +63,7 @@ struct ServerOpts {
 
     int              tp_size            = 2;
     int              pp_size            = 1;
+    int              ep_size            = 1;
     std::vector<int> devices;
     int              spec_k             = -1;    // -1 = model default
     int              max_batch_size     = 16;
@@ -64,21 +75,26 @@ struct ServerOpts {
     int              burst_steps        = 16;
     int              http_workers       = 32;
 
-    bool enable_hipgraph       = true;
-    bool enable_dual_stream    = false; // zero-jitter MI250 HIPGraph default
-    bool enable_track_a_cumask = false;
-    int  track_a_main_cus      = 96;
-    bool load_spec             = true;
-    bool load_vision           = true;
-    bool load_ple              = true;
-    bool ple_on_host           = true;
-    bool load_engram           = true;
-    bool enable_hsaco          = true;
-    bool kv_quant              = true;
-    bool idx_fp8               = true;
-    bool enable_short_bypass   = true;
-    bool use_mxfp8_decode      = true;
-    bool verbose               = false;
+    bool enable_hipgraph        = true;
+    bool enable_dual_stream     = false; // zero-jitter MI250 HIPGraph default
+    bool enable_track_a_cumask  = false;
+    int  track_a_main_cus       = 96;
+    bool enable_sliding_k       = false;
+    bool enable_ngram_spec      = true;
+    int  ngram_spec_k           = 5;
+    bool adaptive_prefill_chunk = true;
+    bool enable_grammar         = true;
+    bool load_spec              = true;
+    bool load_vision            = true;
+    bool load_ple               = true;
+    bool ple_on_host            = true;
+    bool load_engram            = true;
+    bool enable_hsaco           = true;
+    bool kv_quant               = true;
+    bool idx_fp8                = true;
+    bool enable_short_bypass    = true;
+    bool use_mxfp8_decode       = true;
+    bool verbose                = false;
 
     int vision_device_idx = 0; // rank index inside selected devices (default rank 0)
     int vision_max_size   = 0; // 0 = family default
@@ -91,7 +107,8 @@ struct ServerOpts {
 
 struct HttpRequest {
     std::string method;
-    std::string path;
+    std::string path;   // query-stripped path
+    std::string target; // raw HTTP request target (path + optional ?query)
     std::unordered_map<std::string, std::string> headers;
     std::string body;
     sybila::ipc::ShmBuffer shm_body; // optional zero-copy read-only memfd from AF_UNIX SCM_RIGHTS
@@ -168,6 +185,79 @@ inline bool check_bearer_auth(
     return secure_equals(std::string_view(it->second.data() + b, e - b), expected_api_key);
 }
 
+// Accepts EITHER `Authorization: Bearer <key>` OR Anthropic `x-api-key: <key>` (both constant-time!)
+inline bool check_server_auth(
+    const std::unordered_map<std::string, std::string>& headers,
+    std::string_view expected_api_key) noexcept
+{
+    if (expected_api_key.empty()) return true;
+    const bool bearer_ok = check_bearer_auth(headers, expected_api_key);
+    bool xkey_ok = false;
+    if (auto it = headers.find("x-api-key"); it != headers.end()) {
+        std::string_view val = it->second;
+        size_t b = 0;
+        size_t e = val.size();
+        while (b < e && std::isspace(static_cast<unsigned char>(val[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(val[e - 1]))) --e;
+        xkey_ok = secure_equals(val.substr(b, e - b), expected_api_key);
+    }
+    return bearer_ok || xkey_ok;
+}
+
+// Safe query parameter parser for `/admin/sleep?level=1` (rejects malformed %XX and CTL bytes!)
+inline std::optional<std::string> parse_query_string_param(
+    std::string_view target,
+    std::string_view key)
+{
+    if (key.empty()) return std::nullopt;
+    const size_t q = target.find('?');
+    if (q == std::string_view::npos) return std::nullopt;
+    const std::string_view qs = target.substr(q + 1);
+
+    auto hex_nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+
+    size_t pos = 0;
+    while (pos <= qs.size()) {
+        const size_t amp = qs.find('&', pos);
+        const std::string_view pair = (amp == std::string_view::npos)
+            ? qs.substr(pos)
+            : qs.substr(pos, amp - pos);
+        if (!pair.empty()) {
+            const size_t eq = pair.find('=');
+            const std::string_view k = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
+            if (k == key) {
+                if (eq == std::string_view::npos) return std::string{};
+                const std::string_view raw_v = pair.substr(eq + 1);
+                std::string decoded;
+                decoded.reserve(raw_v.size());
+                for (size_t i = 0; i < raw_v.size(); ++i) {
+                    unsigned char c = static_cast<unsigned char>(raw_v[i]);
+                    if (c == '%' && i + 2 < raw_v.size()) {
+                        const int hi = hex_nibble(raw_v[i + 1]);
+                        const int lo = hex_nibble(raw_v[i + 2]);
+                        if (hi < 0 || lo < 0) return std::nullopt;
+                        c = static_cast<unsigned char>((hi << 4) | lo);
+                        i += 2;
+                    } else if (c == '%') {
+                        return std::nullopt;
+                    }
+                    if (c < 0x20u || c == 0x7Fu) return std::nullopt;
+                    decoded.push_back(static_cast<char>(c));
+                }
+                return decoded;
+            }
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+    return std::nullopt;
+}
+
 // Default GPU selection for total_ranks = pp_size * tp_size:
 //   - Respects explicit `--devices` (or profile `devices`) when provided.
 //   - Otherwise selects sequential logical GPUs 0..total_ranks-1 (respecting ROCR_VISIBLE_DEVICES).
@@ -216,6 +306,7 @@ inline void apply_preset_to_server_opts(const PresetConfig& p, ServerOpts& o) {
     if (p.port)                  o.port                  = *p.port;
     if (p.tp_size)               o.tp_size               = *p.tp_size;
     if (p.pp_size)               o.pp_size               = *p.pp_size;
+    if (p.ep_size)               o.ep_size               = *p.ep_size;
     if (p.devices)               o.devices               = *p.devices;
     if (p.spec_k)                o.spec_k                = *p.spec_k;
     if (p.max_batch_size)        o.max_batch_size        = std::max(1, *p.max_batch_size);
@@ -465,6 +556,7 @@ inline bool parse_server_args(
         else if (a == "--api-key") { auto* v = need("--api-key"); if (!v) return false; o.api_key = v; }
         else if (a == "--tp") { auto* v = need("--tp"); if (!v) return false; o.tp_size = std::atoi(v); }
         else if (a == "--pp") { auto* v = need("--pp"); if (!v) return false; o.pp_size = std::atoi(v); }
+        else if (a == "--ep") { auto* v = need("--ep"); if (!v) return false; o.ep_size = std::atoi(v); }
         else if (a == "--devices") { auto* v = need("--devices"); if (!v) return false; o.devices = parse_csv_ints(v); cli_devices_explicit = true; }
         else if (a == "--spec-k" || a == "--mtp-k") { auto* v = need(a.c_str()); if (!v) return false; o.spec_k = std::atoi(v); }
         else if (a == "--max-batch-size" || a == "--max-batch") { auto* v = need(a.c_str()); if (!v) return false; o.max_batch_size = std::max(1, std::atoi(v)); }
@@ -491,6 +583,24 @@ inline bool parse_server_args(
         else if (a == "--no-dual-stream") { o.enable_dual_stream = false; }
         else if (a == "--track-a-cumask") { o.enable_track_a_cumask = true; }
         else if (a == "--track-a-main-cus") { auto* v = need("--track-a-main-cus"); if (!v) return false; o.track_a_main_cus = std::atoi(v); }
+        else if (a == "--sliding-k") { o.enable_sliding_k = true; }
+        else if (a == "--no-sliding-k") { o.enable_sliding_k = false; }
+        else if (a == "--ngram-spec") { o.enable_ngram_spec = true; }
+        else if (a == "--no-ngram-spec") { o.enable_ngram_spec = false; }
+        else if (a == "--ngram-k") {
+            auto* v = need("--ngram-k"); if (!v) return false;
+            char* ep = nullptr;
+            const long nk = std::strtol(v, &ep, 10);
+            if (ep == v || *ep != '\0' || nk < 0 || nk > kMaxSpecK) {
+                if (err) *err = "--ngram-k must be an integer in [0, 10]";
+                return false;
+            }
+            o.ngram_spec_k = static_cast<int>(nk);
+        }
+        else if (a == "--adaptive-chunk") { o.adaptive_prefill_chunk = true; }
+        else if (a == "--no-adaptive-chunk") { o.adaptive_prefill_chunk = false; }
+        else if (a == "--grammar") { o.enable_grammar = true; }
+        else if (a == "--no-grammar") { o.enable_grammar = false; }
         else if (a == "--no-spec" || a == "--no-mtp") { o.load_spec = false; o.spec_k = 0; }
         else if (a == "--no-vision") { o.load_vision = false; }
         else if (a == "--vision") { o.load_vision = true; }
@@ -551,6 +661,18 @@ inline bool parse_server_args(
     }
     if (o.pp_size != 1 && o.pp_size != 2 && o.pp_size != 4 && o.pp_size != 8) {
         if (err) *err = "Invalid --pp (must be 1, 2, 4, or 8)";
+        return false;
+    }
+    if (o.ep_size != 1 && o.ep_size != 2 && o.ep_size != 4 && o.ep_size != 8) {
+        if (err) *err = "Invalid --ep (must be 1, 2, 4, or 8)";
+        return false;
+    }
+    if (o.ep_size > 1 && o.ep_size != o.tp_size) {
+        if (err) *err = "--ep (>1) must equal --tp (Zero-All-to-All TP+EP, DP=1)";
+        return false;
+    }
+    if (o.ngram_spec_k < 0 || o.ngram_spec_k > kMaxSpecK) {
+        if (err) *err = "--ngram-k must be in [0, 10]";
         return false;
     }
     const int total_ranks = o.pp_size * o.tp_size;
@@ -630,6 +752,83 @@ private:
     std::deque<int32_t>     tokens_;
     bool                    finished_ = false;
     std::atomic<bool>       cancelled_{false};
+};
+
+// Multi-branch + Logprobs-aware Non-Blocking SSE Event Queue (supports Best-of-N & logprobs!)
+struct SseTokenEvent {
+    int              branch_idx = 0;
+    int32_t          token_id   = -1;
+    bool             has_lp     = false;
+    TokenLogprobInfo lp;
+};
+
+class SseEventQueue {
+public:
+    bool push(int branch_idx, int32_t tid, const TokenLogprobInfo* lp = nullptr) {
+        if (cancelled_.load(std::memory_order_acquire)) return false;
+        if (branch_idx >= 0 && branch_idx < 32) {
+            const uint32_t bit = 1u << static_cast<unsigned>(branch_idx);
+            if ((cancelled_branches_.load(std::memory_order_acquire) & bit) != 0u) return false;
+        }
+        SseTokenEvent ev;
+        ev.branch_idx = branch_idx;
+        ev.token_id   = tid;
+        if (lp) {
+            ev.has_lp = true;
+            ev.lp     = *lp;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            events_.push_back(std::move(ev));
+        }
+        cv_.notify_one();
+        return true;
+    }
+
+    void mark_done() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            finished_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    void cancel() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cancelled_.store(true, std::memory_order_release);
+        }
+        cv_.notify_all();
+    }
+
+    void cancel_branch(int branch_idx) {
+        if (branch_idx >= 0 && branch_idx < 32) {
+            cancelled_branches_.fetch_or(1u << static_cast<unsigned>(branch_idx), std::memory_order_release);
+        }
+    }
+
+    bool is_cancelled() const noexcept {
+        return cancelled_.load(std::memory_order_acquire);
+    }
+
+    bool pop_batch(std::vector<SseTokenEvent>& out) {
+        out.clear();
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&]() { return !events_.empty() || finished_ || cancelled_.load(std::memory_order_acquire); });
+        while (!events_.empty()) {
+            out.push_back(std::move(events_.front()));
+            events_.pop_front();
+        }
+        return !out.empty() || (!finished_ && !cancelled_.load(std::memory_order_acquire));
+    }
+
+private:
+    std::mutex                mu_;
+    std::condition_variable   cv_;
+    std::deque<SseTokenEvent> events_;
+    bool                      finished_ = false;
+    std::atomic<bool>         cancelled_{false};
+    std::atomic<uint32_t>     cancelled_branches_{0u};
 };
 
 // ============================================================================
@@ -715,6 +914,105 @@ inline bool parse_sampling_params(
             sp.stop_token_ids.push_back(static_cast<int32_t>(item.ival));
         }
     }
+    if (const auto* j = root.get("logit_bias"); j && !j->is_null()) {
+        if (!j->is_object()) { err = "logit_bias must be a JSON object mapping token_id string to bias"; return false; }
+        if (j->oval.size() > kMaxLogitBiasEntries) {
+            err = "logit_bias exceeds maximum 256 entries";
+            return false;
+        }
+        sp.logit_bias.clear();
+        sp.logit_bias.reserve(j->oval.size());
+        for (const auto& [k, v] : j->oval) {
+            if (k.empty() || k.size() > 10) {
+                err = "logit_bias key '" + k + "' must be a non-negative integer token ID";
+                return false;
+            }
+            int64_t tid = 0;
+            for (unsigned char c : k) {
+                if (c < '0' || c > '9') {
+                    err = "logit_bias key '" + k + "' must be a non-negative integer token ID";
+                    return false;
+                }
+                tid = tid * 10 + static_cast<int64_t>(c - '0');
+                if (tid > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+                    err = "logit_bias token ID overflow";
+                    return false;
+                }
+            }
+            if (vocab_size > 0 && tid >= static_cast<int64_t>(vocab_size)) {
+                err = "logit_bias token ID " + k + " out of bounds [0, " + std::to_string(vocab_size) + ")";
+                return false;
+            }
+            if (!v.is_number()) {
+                err = "logit_bias value for token '" + k + "' must be a number in [-100, 100]";
+                return false;
+            }
+            const double dv = v.as_double(std::numeric_limits<double>::quiet_NaN());
+            if (!std::isfinite(dv) || dv < -100.0 || dv > 100.0) {
+                err = "logit_bias value for token '" + k + "' must be finite and in [-100, 100]";
+                return false;
+            }
+            sp.logit_bias.emplace_back(static_cast<int32_t>(tid), static_cast<float>(dv));
+        }
+        std::sort(sp.logit_bias.begin(), sp.logit_bias.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+    if (const auto* j = root.get("logprobs"); j && !j->is_null()) {
+        if (j->is_bool()) {
+            sp.logprobs = j->bval;
+        } else if (j->is_int() && !j->is_u64_overflow) {
+            if (j->ival < 0 || j->ival > kMaxLegacyLogprobs) {
+                err = "logprobs integer must be in [0, 5]";
+                return false;
+            }
+            sp.logprobs     = (j->ival > 0);
+            sp.top_logprobs = static_cast<int32_t>(j->ival);
+        } else {
+            err = "logprobs must be a boolean or integer in [0, 5]";
+            return false;
+        }
+    }
+    if (const auto* j = root.get("top_logprobs"); j && !j->is_null()) {
+        if (!j->is_int() || j->is_u64_overflow || j->ival < 0 || j->ival > kMaxTopLogprobs) {
+            err = "top_logprobs must be an integer in [0, 20]";
+            return false;
+        }
+        sp.top_logprobs = static_cast<int32_t>(j->ival);
+        if (sp.top_logprobs > 0) sp.logprobs = true;
+    }
+    if (const auto* j = root.get("prompt_logprobs"); j && !j->is_null()) {
+        if (!j->is_bool()) { err = "prompt_logprobs must be a boolean"; return false; }
+        sp.prompt_logprobs = j->bval;
+    }
+    if (const auto* j = root.get("echo_logprobs"); j && !j->is_null()) {
+        if (!j->is_bool()) { err = "echo_logprobs must be a boolean"; return false; }
+        sp.prompt_logprobs = sp.prompt_logprobs || j->bval;
+    }
+    return true;
+}
+
+inline bool parse_request_n(const json::JsonValue& root, int& out_n, std::string& err) {
+    out_n = 1;
+    const auto* j = root.get("n");
+    if (!j || j->is_null()) return true;
+    if (!j->is_int() || j->is_u64_overflow || j->ival < 1 || j->ival > kMaxBestOfN) {
+        err = "'n' must be an integer in [1, 8]";
+        return false;
+    }
+    out_n = static_cast<int>(j->ival);
+    return true;
+}
+
+inline bool parse_request_priority(const json::JsonValue& root, int& out_priority, std::string& err) {
+    out_priority = 0;
+    const auto* j = root.get("priority");
+    if (!j || j->is_null()) return true;
+    if (!j->is_int() || j->is_u64_overflow) {
+        err = "'priority' must be an integer";
+        return false;
+    }
+    out_priority = static_cast<int>(
+        std::clamp<int64_t>(j->ival, static_cast<int64_t>(kMinPriority), static_cast<int64_t>(kMaxPriority)));
     return true;
 }
 
@@ -876,6 +1174,317 @@ inline bool parse_chat_render_options(
 }
 
 // ============================================================================
+// Constrained Decoding GrammarSpec Builder (JSON Object, JSON Schema, Regex, Forced Tool)
+// ============================================================================
+
+inline bool build_grammar_spec_from_request(
+    const json::JsonValue& root,
+    ModelFamily family,
+    const proto::ChatRenderOptions& ropts,
+    grammar::GrammarSpec& out,
+    std::string& err)
+{
+    out = grammar::GrammarSpec{};
+    err.clear();
+
+    const json::JsonValue* jregex = root.get("guided_regex");
+    const bool has_regex = (jregex && !jregex->is_null());
+    if (has_regex && !jregex->is_string()) {
+        err = "'guided_regex' must be a string";
+        return false;
+    }
+
+    const json::JsonValue* rf = ropts.response_format ? ropts.response_format : root.get("response_format");
+    bool has_rf_constraint = false;
+    if (rf && !rf->is_null()) {
+        if (!rf->is_object()) {
+            err = "'response_format' must be a JSON object";
+            return false;
+        }
+        const auto* jtype = rf->get("type");
+        if (!jtype || !jtype->is_string()) {
+            err = "'response_format.type' must be a string";
+            return false;
+        }
+        if (jtype->sval == "json_object" || jtype->sval == "json_schema") {
+            has_rf_constraint = true;
+        } else if (jtype->sval != "text") {
+            err = "Unsupported response_format.type: '" + jtype->sval + "'";
+            return false;
+        }
+    }
+
+    if (has_regex && has_rf_constraint) {
+        err = "Cannot specify both 'guided_regex' and a structured 'response_format'";
+        return false;
+    }
+
+    // 1. guided_regex
+    if (has_regex) {
+        out.kind          = grammar::GrammarKind::kRegex;
+        out.regex_pattern = jregex->sval;
+        return true;
+    }
+
+    // 2. response_format (json_object / json_schema)
+    if (has_rf_constraint) {
+        const std::string& rftype = rf->get("type")->sval;
+        if (rftype == "json_object") {
+            out.kind             = grammar::GrammarKind::kJsonObject;
+            out.allow_whitespace = true;
+            return true;
+        }
+        const json::JsonValue* js_wrap = rf->get("json_schema");
+        if (!js_wrap || !js_wrap->is_object()) {
+            err = "'response_format' with type=\"json_schema\" requires object 'json_schema'";
+            return false;
+        }
+        const json::JsonValue* jschema = js_wrap->get("schema");
+        if (!jschema || !jschema->is_object()) {
+            err = "'response_format.json_schema' requires object 'schema'";
+            return false;
+        }
+        out.kind             = grammar::GrammarKind::kJsonSchema;
+        out.schema_json      = proto::serialize_json_value(*jschema, /*python_spaces=*/false);
+        out.allow_whitespace = true;
+        return true;
+    }
+
+    // 3. Forced tool_choice ("required" or specific function object)
+    const json::JsonValue* tc    = ropts.tool_choice ? ropts.tool_choice : root.get("tool_choice");
+    const json::JsonValue* tools = ropts.tools       ? ropts.tools       : root.get("tools");
+    if (!tc || tc->is_null()) return true;
+
+    bool force_required = false;
+    std::string forced_fn;
+    if (tc->is_string()) {
+        if (tc->sval == "required") {
+            force_required = true;
+        } else if (tc->sval == "auto" || tc->sval == "none") {
+            return true;
+        } else {
+            err = "Unsupported tool_choice: '" + tc->sval + "'";
+            return false;
+        }
+    } else if (tc->is_object()) {
+        const auto* jt = tc->get("type");
+        if (jt && jt->is_string() && jt->sval == "function") {
+            if (const auto* jfn = tc->get("function"); jfn && jfn->is_object()) {
+                if (const auto* jn = jfn->get("name"); jn && jn->is_string()) forced_fn = jn->sval;
+            } else if (const auto* jn = tc->get("name"); jn && jn->is_string()) {
+                forced_fn = jn->sval;
+            }
+            if (forced_fn.empty()) {
+                err = "Forced tool_choice object missing non-empty function 'name'";
+                return false;
+            }
+        } else if (jt && jt->is_string() && (jt->sval == "auto" || jt->sval == "none")) {
+            return true;
+        } else if (jt && jt->is_string() && jt->sval == "any") {
+            force_required = true;
+        } else {
+            err = "Unsupported tool_choice object";
+            return false;
+        }
+    } else {
+        err = "'tool_choice' must be a string or object";
+        return false;
+    }
+
+    if (!force_required && forced_fn.empty()) return true;
+
+    if (!tools || !tools->is_array() || tools->aval.empty()) {
+        err = "Forced tool_choice requires a non-empty 'tools' array";
+        return false;
+    }
+
+    std::vector<grammar::ToolSchemaSpec> allowed;
+    allowed.reserve(tools->aval.size());
+    std::string forced_schema;
+    bool found_forced = false;
+
+    for (const auto& item : tools->aval) {
+        if (!item.is_object()) {
+            err = "'tools' array elements must be objects";
+            return false;
+        }
+        const json::JsonValue* fn = item.get("function") ? item.get("function") : &item;
+        if (!fn || !fn->is_object()) {
+            err = "Tool entry missing 'function' object";
+            return false;
+        }
+        const auto* jn = fn->get("name");
+        if (!jn || !jn->is_string() || jn->sval.empty()) {
+            err = "Tool entry missing non-empty 'name'";
+            return false;
+        }
+        std::string schema_str;
+        if (const auto* jp = fn->get("parameters"); jp && jp->is_object()) {
+            schema_str = proto::serialize_json_value(*jp, /*python_spaces=*/false);
+        }
+        if (!forced_fn.empty() && jn->sval == forced_fn) {
+            found_forced  = true;
+            forced_schema = schema_str;
+        }
+        allowed.push_back(grammar::ToolSchemaSpec{jn->sval, std::move(schema_str)});
+    }
+
+    if (!forced_fn.empty() && !found_forced) {
+        err = "Forced tool_choice function '" + forced_fn + "' not found in 'tools'";
+        return false;
+    }
+
+    out.kind             = grammar::GrammarKind::kToolCall;
+    out.allow_whitespace = true;
+    out.allowed_tools    = std::move(allowed);
+    if (!forced_fn.empty()) {
+        out.forced_tool_name = std::move(forced_fn);
+        out.schema_json      = std::move(forced_schema);
+    }
+
+    switch (family) {
+        case ModelFamily::kNemoChonk:
+            out.tool_call_prefix = "[TOOL_CALLS]";
+            out.tool_args_prefix = "[ARGS]";
+            out.tool_call_suffix.clear();
+            break;
+        case ModelFamily::kQwen4:
+            out.tool_call_prefix = "<tool_call>";
+            out.tool_args_prefix.clear();
+            out.tool_call_suffix = "</tool_call>";
+            break;
+        default:
+            out.tool_call_prefix.clear();
+            out.tool_args_prefix.clear();
+            out.tool_call_suffix.clear();
+            break;
+    }
+    return true;
+}
+
+// ============================================================================
+// OpenAI Logprobs JSON Formatters (Chat Completions & Legacy Completions)
+// ============================================================================
+
+inline std::string format_logprob_float(float v) {
+    if (!std::isfinite(v)) {
+        return (std::isinf(v) && v < 0.0f) ? "-9999.0" : "0.0";
+    }
+    if (v == 0.0f) return "0.0";
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.7g", static_cast<double>(v));
+    std::string s(buf);
+    for (char& ch : s) {
+        if (ch == ',') ch = '.';
+    }
+    return s;
+}
+
+inline void append_token_bytes_json(std::string_view raw, std::string& out) {
+    out.push_back('[');
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += std::to_string(static_cast<unsigned>(static_cast<unsigned char>(raw[i])));
+    }
+    out.push_back(']');
+}
+
+inline std::string sanitize_token_utf8(std::string_view raw) {
+    proto::Utf8StreamDecoder u8;
+    std::string s = u8.push(raw);
+    s += u8.flush();
+    return s;
+}
+
+inline std::string format_single_token_logprob_json(
+    const TokenLogprobInfo& lp,
+    const ITokenizer& tok)
+{
+    const std::string raw  = tok.decode_token_bytes(lp.token_id, /*skip_special_tokens=*/false);
+    const std::string safe = sanitize_token_utf8(raw);
+
+    std::string out;
+    out.reserve(96 + lp.top_logprobs.size() * 64);
+    out += "{\"token\":" + proto::json_quote(safe) +
+           ",\"logprob\":" + format_logprob_float(lp.logprob) +
+           ",\"bytes\":";
+    append_token_bytes_json(raw, out);
+    out += ",\"top_logprobs\":[";
+    for (size_t i = 0; i < lp.top_logprobs.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        const auto& top = lp.top_logprobs[i];
+        const std::string traw  = tok.decode_token_bytes(top.token_id, /*skip_special_tokens=*/false);
+        const std::string tsafe = sanitize_token_utf8(traw);
+        out += "{\"token\":" + proto::json_quote(tsafe) +
+               ",\"logprob\":" + format_logprob_float(top.logprob) +
+               ",\"bytes\":";
+        append_token_bytes_json(traw, out);
+        out.push_back('}');
+    }
+    out += "]}";
+    return out;
+}
+
+inline std::string format_chat_logprobs_json(
+    const std::vector<TokenLogprobInfo>& lps,
+    const ITokenizer& tok)
+{
+    std::string out = "{\"content\":[";
+    for (size_t i = 0; i < lps.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += format_single_token_logprob_json(lps[i], tok);
+    }
+    out += "]}";
+    return out;
+}
+
+inline std::string format_legacy_completions_logprobs_json(
+    const std::vector<TokenLogprobInfo>& lps,
+    const ITokenizer& tok)
+{
+    std::string tokens_arr = "[";
+    std::string lps_arr    = "[";
+    std::string tops_arr   = "[";
+    std::string offs_arr   = "[";
+    size_t offset = 0;
+
+    for (size_t i = 0; i < lps.size(); ++i) {
+        if (i > 0) {
+            tokens_arr.push_back(',');
+            lps_arr.push_back(',');
+            tops_arr.push_back(',');
+            offs_arr.push_back(',');
+        }
+        const auto& lp = lps[i];
+        const std::string raw  = tok.decode_token_bytes(lp.token_id, /*skip_special_tokens=*/false);
+        const std::string safe = sanitize_token_utf8(raw);
+        tokens_arr += proto::json_quote(safe);
+        lps_arr    += format_logprob_float(lp.logprob);
+        offs_arr   += std::to_string(offset);
+        offset     += safe.size();
+
+        tops_arr.push_back('{');
+        for (size_t j = 0; j < lp.top_logprobs.size(); ++j) {
+            if (j > 0) tops_arr.push_back(',');
+            const auto& top = lp.top_logprobs[j];
+            const std::string tsafe = sanitize_token_utf8(
+                tok.decode_token_bytes(top.token_id, /*skip_special_tokens=*/false));
+            tops_arr += proto::json_quote(tsafe) + ":" + format_logprob_float(top.logprob);
+        }
+        tops_arr.push_back('}');
+    }
+    tokens_arr.push_back(']');
+    lps_arr.push_back(']');
+    tops_arr.push_back(']');
+    offs_arr.push_back(']');
+
+    return "{\"tokens\":" + tokens_arr +
+           ",\"token_logprobs\":" + lps_arr +
+           ",\"top_logprobs\":" + tops_arr +
+           ",\"text_offset\":" + offs_arr + "}";
+}
+
+// ============================================================================
 // OpenAI Finish Reason & SSE JSON Builders (Audit Fix Q11!)
 // ============================================================================
 
@@ -916,6 +1525,20 @@ inline std::string build_tool_delta_json(const proto::StreamToolCallDelta& td) {
     return dj;
 }
 
+inline std::string build_usage_json(
+    int prompt_tokens,
+    int completion_tokens,
+    int cached_tokens = 0)
+{
+    const int p = std::max(0, prompt_tokens);
+    const int c = std::max(0, completion_tokens);
+    const int k = std::max(0, cached_tokens);
+    return "{\"prompt_tokens\":" + std::to_string(p) +
+           ",\"completion_tokens\":" + std::to_string(c) +
+           ",\"total_tokens\":" + std::to_string(p + c) +
+           ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(k) + "}}";
+}
+
 inline std::string build_chat_sse_chunk(
     std::string_view req_id,
     int64_t created,
@@ -924,20 +1547,25 @@ inline std::string build_chat_sse_chunk(
     const char* finish_reason,
     bool include_usage = false,
     int prompt_tokens = 0,
-    int completion_tokens = 0)
+    int completion_tokens = 0,
+    int cached_tokens = 0,
+    int choice_index = 0,
+    std::string_view logprobs_json = {})
 {
     std::string s = "data: {\"id\":" + proto::json_quote(req_id) +
         ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
         ",\"model\":" + proto::json_quote(model_name) +
-        ",\"choices\":[{\"index\":0,\"delta\":";
+        ",\"choices\":[{\"index\":" + std::to_string(choice_index) + ",\"delta\":";
     s.append(delta_json);
+    if (!logprobs_json.empty()) {
+        s += ",\"logprobs\":";
+        s.append(logprobs_json);
+    }
     s += ",\"finish_reason\":";
     s += finish_reason ? proto::json_quote(finish_reason) : "null";
     s += "}]";
     if (include_usage) {
-        s += ",\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-             ",\"completion_tokens\":" + std::to_string(completion_tokens) +
-             ",\"total_tokens\":" + std::to_string(prompt_tokens + completion_tokens) + "}";
+        s += ",\"usage\":" + build_usage_json(prompt_tokens, completion_tokens, cached_tokens);
     }
     s += "}\n\n";
     return s;
@@ -951,19 +1579,26 @@ inline std::string build_text_sse_chunk(
     const char* finish_reason,
     bool include_usage = false,
     int prompt_tokens = 0,
-    int completion_tokens = 0)
+    int completion_tokens = 0,
+    int cached_tokens = 0,
+    int choice_index = 0,
+    std::string_view logprobs_json = {})
 {
     std::string s = "data: {\"id\":" + proto::json_quote(req_id) +
         ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
         ",\"model\":" + proto::json_quote(model_name) +
         ",\"choices\":[{\"text\":" + proto::json_quote(text) +
-        ",\"index\":0,\"logprobs\":null,\"finish_reason\":";
+        ",\"index\":" + std::to_string(choice_index) + ",\"logprobs\":";
+    if (!logprobs_json.empty()) {
+        s.append(logprobs_json);
+    } else {
+        s += "null";
+    }
+    s += ",\"finish_reason\":";
     s += finish_reason ? proto::json_quote(finish_reason) : "null";
     s += "}]";
     if (include_usage) {
-        s += ",\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-             ",\"completion_tokens\":" + std::to_string(completion_tokens) +
-             ",\"total_tokens\":" + std::to_string(prompt_tokens + completion_tokens) + "}";
+        s += ",\"usage\":" + build_usage_json(prompt_tokens, completion_tokens, cached_tokens);
     }
     s += "}\n\n";
     return s;

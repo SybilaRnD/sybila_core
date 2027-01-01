@@ -498,10 +498,12 @@ void moe_fp8_g2_reduce_mrow_kernel(
             }
         }
         e_cur = e_nxt;
-        #pragma unroll
-        for (int r = 0; r < ROWS_PER_GROUP; ++r) {
-            w2_cur[r] = w2_nxt[r];
-            w4_cur[r] = w4_nxt[r];
+        if (e_nxt >= 0) {
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_GROUP; ++r) {
+                w2_cur[r] = w2_nxt[r];
+                w4_cur[r] = w4_nxt[r];
+            }
         }
     }
 
@@ -1498,7 +1500,9 @@ void sybila_moe_fp8_g1_swiglu(
     int32_t        topk,
     hipStream_t    stream
 ) {
-    if (num_tokens <= 0 || inter_local <= 0 || hidden_size <= 0 || n_sc_l <= 0 || topk <= 0) return;
+    if (num_tokens <= 0 || inter_local <= 0 || hidden_size <= 0 || n_sc_l <= 0 || topk <= 0 ||
+        x_bf16 == nullptr || w13_fp8 == nullptr || s13_f32 == nullptr ||
+        topk_ids == nullptr || inter_bf16 == nullptr) return;
     if ((hidden_size & 127) != 0) return;
     const int64_t total_slots = int64_t(num_tokens) * int64_t(topk);
     if (total_slots <= 0 || total_slots > 0x7FFFFFFFLL) return;
@@ -1527,6 +1531,8 @@ void sybila_moe_fp8_g1_swiglu(
     }
 }
 
+// Decode FP8 G2 + Reduce: skips eid < 0 without reading expert weights and
+// ALWAYS writes 0.0f to out_f32[tok, :] when all topk experts are < 0 (EP safe).
 void sybila_moe_fp8_g2_reduce(
     const void*    inter_bf16,
     const uint8_t* w2_fp8,
@@ -1541,7 +1547,9 @@ void sybila_moe_fp8_g2_reduce(
     int32_t        topk,
     hipStream_t    stream
 ) {
-    if (num_tokens <= 0 || inter_local <= 0 || hidden_size <= 0 || n_sc_l <= 0 || topk <= 0) return;
+    if (num_tokens <= 0 || inter_local <= 0 || hidden_size <= 0 || n_sc_l <= 0 || topk <= 0 ||
+        inter_bf16 == nullptr || w2_fp8 == nullptr || s2_f32 == nullptr ||
+        topk_ids == nullptr || topk_weights == nullptr || out_f32 == nullptr) return;
     const uint16_t* i_u16 = reinterpret_cast<const uint16_t*>(inter_bf16);
 
     if ((hidden_size & 127) == 0) {
@@ -1632,7 +1640,9 @@ void sybila_moe_fp8_grouped_g1_swiglu(
     int32_t        topk,
     hipStream_t    stream
 ) {
-    if (max_tiles <= 0 || inter_local <= 0 || hidden_size <= 0 || n_sc_l <= 0 || topk <= 0) return;
+    if (max_tiles <= 0 || inter_local <= 0 || hidden_size <= 0 || n_sc_l <= 0 || topk <= 0 ||
+        x_bf16 == nullptr || w13_fp8 == nullptr || s13_f32 == nullptr ||
+        num_tiles_dev == nullptr || inter_bf16 == nullptr) return;
     if ((hidden_size & 127) != 0) return;
     const uint16_t* x_u16 = reinterpret_cast<const uint16_t*>(x_bf16);
     uint16_t*       i_u16 = reinterpret_cast<uint16_t*>(inter_bf16);
@@ -1650,6 +1660,8 @@ void sybila_moe_fp8_grouped_g1_swiglu(
     }
 }
 
+// Grouped FP8 G2 + weighted atomicAdd: caller MUST hipMemsetAsync(out_f32, 0, ...)
+// beforehand; num_tiles_dev[0] == 0 is a clean no-op (EP zero-match safe).
 void sybila_moe_fp8_grouped_g2_reduce(
     const void*    inter_bf16,
     const uint8_t* w2_fp8,
@@ -1668,7 +1680,9 @@ void sybila_moe_fp8_grouped_g2_reduce(
     int32_t        topk,
     hipStream_t    stream
 ) {
-    if (max_tiles <= 0 || inter_local <= 0 || hidden_size <= 0 || n_sc_l <= 0 || topk <= 0) return;
+    if (max_tiles <= 0 || inter_local <= 0 || hidden_size <= 0 || n_sc_l <= 0 || topk <= 0 ||
+        inter_bf16 == nullptr || w2_fp8 == nullptr || s2_f32 == nullptr ||
+        num_tiles_dev == nullptr || out_f32 == nullptr) return;
     const uint16_t* i_u16 = reinterpret_cast<const uint16_t*>(inter_bf16);
     const dim3 block(256);
 

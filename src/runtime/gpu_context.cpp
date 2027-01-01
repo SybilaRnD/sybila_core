@@ -263,6 +263,8 @@ void free_rank_arena(CommonScratchArena& a, bool is_root) {
         if (a.sampling_emitted_ids)  { (void)hipFree(a.sampling_emitted_ids);  a.sampling_emitted_ids = nullptr; }
         if (a.sampling_num_accepted) { (void)hipFree(a.sampling_num_accepted); a.sampling_num_accepted = nullptr; }
         if (a.sampling_draft_preds)  { (void)hipFree(a.sampling_draft_preds);  a.sampling_draft_preds = nullptr; }
+        if (a.root_staging_base)     { (void)hipFree(a.root_staging_base);     a.root_staging_base = nullptr; }
+        if (a.vocab_bitmask_host)    { (void)hipHostFree(a.vocab_bitmask_host); a.vocab_bitmask_host = nullptr; }
     }
     a = CommonScratchArena{};
 }
@@ -780,6 +782,7 @@ bool GpuContext::init(const EngineConfig& config,
         ar.hidden_size   = hidden_size;
         ar.mtp_state_dim = eff_mtp_dim;
         ar.pp_act_dim    = eff_pp_act_dim;
+        ar.bitmask_words = std::max(1, manifest.prompt_seen_words());
 
         size_t off = 0;
         auto plan = [&](size_t bytes) -> size_t {
@@ -1035,6 +1038,12 @@ bool GpuContext::init(const EngineConfig& config,
         return false;
     }
 
+    if (!alloc_root_staging_buffers()) {
+        std::fprintf(stderr, "[sybila] ERROR: GpuContext::alloc_root_staging_buffers failed\n");
+        shutdown();
+        return false;
+    }
+
     track_a_streams_ready = cfg.enable_track_a_cumask && all_track_a_ok.load();
     impl_->initialized    = true;
 
@@ -1049,6 +1058,101 @@ bool GpuContext::init(const EngineConfig& config,
         static_cast<double>(arena[root].total_bytes) / (1024.0 * 1024.0),
         ring_max_dim, eff_pp_act_dim, track_a_streams_ready ? 1 : 0);
     return true;
+}
+
+bool GpuContext::alloc_root_staging_buffers() {
+    const int root = last_stage_root();
+    if (root < 0 || root >= kMaxTp) return false;
+    auto& ar = arena[root];
+    if (ar.root_staging_base != nullptr && ar.vocab_bitmask_host != nullptr) {
+        return true;
+    }
+    if (ar.root_staging_base != nullptr || ar.vocab_bitmask_host != nullptr) {
+        free_root_staging_buffers();
+    }
+
+    const int dev = cfg.device_ids[static_cast<size_t>(root)];
+    if (hipSetDevice(dev) != hipSuccess) return false;
+
+    const int max_reqs     = std::max(1, ar.max_reqs);
+    const int max_dec_toks = std::max(1, ar.max_dec_toks);
+    const int bm_words     = std::max(1, manifest.prompt_seen_words());
+    ar.bitmask_words       = bm_words;
+
+    size_t off = 0;
+    auto plan = [&](size_t bytes) -> size_t {
+        const size_t cur = align_up(off, 256);
+        off = cur + align_up(bytes, 256);
+        return cur;
+    };
+
+    const size_t bm_bytes       = static_cast<size_t>(max_reqs) * static_cast<size_t>(bm_words) * sizeof(uint32_t);
+    const size_t off_bm         = plan(bm_bytes);
+    const size_t off_bias_ids   = plan(static_cast<size_t>(max_reqs) * static_cast<size_t>(max_logit_bias_per_req) * sizeof(int32_t));
+    const size_t off_bias_vals  = plan(static_cast<size_t>(max_reqs) * static_cast<size_t>(max_logit_bias_per_req) * sizeof(float));
+    const size_t off_bias_cnts  = plan(static_cast<size_t>(max_reqs) * sizeof(int32_t));
+    const size_t off_lp_cids    = plan(static_cast<size_t>(max_dec_toks) * sizeof(int32_t));
+    const size_t off_lp_chosen  = plan(static_cast<size_t>(max_dec_toks) * sizeof(float));
+    const size_t off_lp_top_ids = plan(static_cast<size_t>(max_dec_toks) * static_cast<size_t>(max_top_logprobs) * sizeof(int32_t));
+    const size_t off_lp_top_val = plan(static_cast<size_t>(max_dec_toks) * static_cast<size_t>(max_top_logprobs) * sizeof(float));
+
+    if (hipMalloc(&ar.root_staging_base, off) != hipSuccess) {
+        free_root_staging_buffers();
+        return false;
+    }
+
+    auto ptr_at = [&](size_t o) -> void* {
+        return static_cast<uint8_t*>(ar.root_staging_base) + o;
+    };
+    ar.vocab_bitmask_dev      = static_cast<uint32_t*>(ptr_at(off_bm));
+    ar.logit_bias_ids_dev     = static_cast<int32_t*>(ptr_at(off_bias_ids));
+    ar.logit_bias_vals_dev    = static_cast<float*>(ptr_at(off_bias_vals));
+    ar.logit_bias_counts_dev  = static_cast<int32_t*>(ptr_at(off_bias_cnts));
+    ar.logprob_chosen_ids_dev = static_cast<int32_t*>(ptr_at(off_lp_cids));
+    ar.chosen_logprobs_dev    = static_cast<float*>(ptr_at(off_lp_chosen));
+    ar.top_logprob_ids_dev    = static_cast<int32_t*>(ptr_at(off_lp_top_ids));
+    ar.top_logprob_vals_dev   = static_cast<float*>(ptr_at(off_lp_top_val));
+
+    const hipStream_t st = main_streams[root];
+    (void)hipMemsetAsync(ar.root_staging_base, 0, off, st);
+    (void)hipMemsetAsync(ar.vocab_bitmask_dev, 0xFF, bm_bytes, st);
+
+    if (hipHostMalloc(reinterpret_cast<void**>(&ar.vocab_bitmask_host), bm_bytes, hipHostMallocMapped) != hipSuccess) {
+        free_root_staging_buffers();
+        return false;
+    }
+    std::memset(ar.vocab_bitmask_host, 0xFF, bm_bytes);
+    (void)hipStreamSynchronize(st);
+    return true;
+}
+
+void GpuContext::free_root_staging_buffers() {
+    const int root = last_stage_root();
+    if (root < 0 || root >= kMaxTp) return;
+    auto& ar = arena[root];
+    if (ar.root_staging_base == nullptr && ar.vocab_bitmask_host == nullptr) return;
+
+    const int dev = cfg.device_ids[static_cast<size_t>(root)];
+    (void)hipSetDevice(dev);
+    if (main_streams[root]) {
+        (void)hipStreamSynchronize(main_streams[root]);
+    }
+    if (ar.root_staging_base != nullptr) {
+        (void)hipFree(ar.root_staging_base);
+        ar.root_staging_base = nullptr;
+    }
+    if (ar.vocab_bitmask_host != nullptr) {
+        (void)hipHostFree(ar.vocab_bitmask_host);
+        ar.vocab_bitmask_host = nullptr;
+    }
+    ar.vocab_bitmask_dev      = nullptr;
+    ar.logit_bias_ids_dev     = nullptr;
+    ar.logit_bias_vals_dev    = nullptr;
+    ar.logit_bias_counts_dev  = nullptr;
+    ar.logprob_chosen_ids_dev = nullptr;
+    ar.chosen_logprobs_dev    = nullptr;
+    ar.top_logprob_ids_dev    = nullptr;
+    ar.top_logprob_vals_dev   = nullptr;
 }
 
 void GpuContext::shutdown() {

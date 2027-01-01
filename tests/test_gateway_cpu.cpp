@@ -1,6 +1,7 @@
 #include "sybila/gateway.hpp"
 #include "sybila/uds_shm.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -271,6 +272,306 @@ void test_memfd_scm_rights_zero_copy() {
     ::close(sv[1]);
 }
 
+void test_prefix_hash_extraction() {
+    // 1. OpenAI chat messages: multi-turn conversation keeps IDENTICAL prefix hash (messages[0] invariant!)
+    const std::string turn1 = R"({"model":"qwen4","messages":[{"role":"system","content":"You are an expert systems engineer specializing in C++20 and GPU kernels."},{"role":"user","content":"Question 1"}]})";
+    const std::string turn2 = R"({"model":"qwen4","messages":[{"role":"system","content":"You are an expert systems engineer specializing in C++20 and GPU kernels."},{"role":"user","content":"Question 1"},{"role":"assistant","content":"Answer 1"},{"role":"user","content":"Question 2"}]})";
+    const std::string diff_sys = R"({"model":"qwen4","messages":[{"role":"system","content":"You are a pirate captain."},{"role":"user","content":"Question 1"}]})";
+    const uint64_t h1 = extract_json_prefix_hash(turn1);
+    const uint64_t h2 = extract_json_prefix_hash(turn2);
+    const uint64_t h3 = extract_json_prefix_hash(diff_sys);
+    CHECK(h1 != 0ULL && h1 == h2, "multi-turn chat produces identical prefix hash");
+    CHECK(h3 != 0ULL && h3 != h1, "different system messages produce different prefix hashes");
+
+    // 2. Anthropic top-level "system" (string AND array blocks) takes priority over "messages"
+    const std::string anth_a = R"({"model":"qwen4","system":"Strict Anthropic system anchor","messages":[{"role":"user","content":"A"}]})";
+    const std::string anth_b = R"({"model":"qwen4","messages":[{"role":"user","content":"B"}],"system":"Strict Anthropic system anchor"})";
+    const uint64_t ha = extract_json_prefix_hash(anth_a);
+    const uint64_t hb = extract_json_prefix_hash(anth_b);
+    CHECK(ha != 0ULL && ha == hb, "Anthropic top-level system matches regardless of key order & user turn");
+
+    const std::string anth_arr = R"({"model":"qwen4","system":[{"type":"text","text":"Block one"},{"type":"text","text":"Block two"}],"messages":[{"role":"user","content":"hi"}]})";
+    CHECK(extract_json_prefix_hash(anth_arr) != 0ULL, "Anthropic system content-block array hashed");
+
+    // 3. OpenAI Responses API "instructions" & "input"
+    const std::string resp_a = R"({"model":"qwen4","instructions":"Always output JSON.","input":"First question"})";
+    const std::string resp_b = R"({"model":"qwen4","instructions":"Always output JSON.","input":"Second question"})";
+    const std::string resp_inp = R"({"model":"qwen4","input":"Standalone responses input"})";
+    CHECK(extract_json_prefix_hash(resp_a) != 0ULL &&
+          extract_json_prefix_hash(resp_a) == extract_json_prefix_hash(resp_b),
+          "Responses API instructions produces stable prefix hash");
+    CHECK(extract_json_prefix_hash(resp_inp) != 0ULL &&
+          extract_json_prefix_hash(resp_inp) != extract_json_prefix_hash(resp_a),
+          "Responses API input hashed when instructions absent");
+
+    // 4. Completions "prompt" capped at ~1024 bytes: identical 1024-byte prefix + different tail => same hash!
+    const std::string common_prefix(1200, 'P');
+    const std::string p_short_tail = std::string(R"({"model":"qwen4","prompt":")") + common_prefix + R"(TAIL_ONE"})";
+    const std::string p_huge_tail  = std::string(R"({"model":"qwen4","prompt":")") + common_prefix + std::string(8ULL * 1024ULL * 1024ULL, 'X') + R"("})";
+    const uint64_t hp1 = extract_json_prefix_hash(p_short_tail);
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t hp2 = extract_json_prefix_hash(p_huge_tail);
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+    CHECK(hp1 != 0ULL && hp1 == hp2, "8 MiB prompt matches 1024-byte prefix hash identically");
+    CHECK(us < 500, "8 MiB extract_json_prefix_hash runs in bounded O(1) microseconds");
+
+    // 5. Escaped characters & missing prefix fields
+    CHECK(extract_json_prefix_hash(R"({"model":"qwen4","prompt":"line1\nline2\"quoted\""})") != 0ULL,
+          "escaped prompt string hashed cleanly");
+    CHECK(extract_json_prefix_hash(R"({"model":"qwen4","tokens":[1,2,3]})") == 0ULL,
+          "body without prefix fields returns 0");
+    CHECK(extract_json_prefix_hash(R"({"model":"qwen4","messages":[]})") == 0ULL,
+          "empty messages array returns 0");
+    CHECK(extract_json_prefix_hash(R"({"model":"qwen4","system":""})") == 0ULL,
+          "empty system string returns 0");
+
+    // 6. Malformed & deeply nested JSON (must never crash/overflow stack and return 0!)
+    CHECK(extract_json_prefix_hash("") == 0ULL, "empty body returns 0");
+    CHECK(extract_json_prefix_hash("[1,2,3]") == 0ULL, "non-object JSON returns 0");
+    CHECK(extract_json_prefix_hash(R"({"prompt":"unterminated)") == 0ULL, "unterminated string returns 0");
+    CHECK(extract_json_prefix_hash(R"({"prompt": "bad\xescape"})") == 0ULL, "invalid escape returns 0");
+    const std::string ctl_prompt = std::string(R"({"prompt":"a)") + '\x02' + R"(b"})";
+    CHECK(extract_json_prefix_hash(ctl_prompt) == 0ULL, "unescaped control byte rejected");
+    const std::string deep_prefix = std::string(R"({"a":)") + std::string(300, '[') + std::string(300, ']') + R"(,"prompt":"hi"})";
+    CHECK(extract_json_prefix_hash(deep_prefix) == 0ULL, "300-deep nested pre-field safely returns 0");
+    const std::string deep_msgs = std::string(R"({"messages":)") + std::string(100, '[') + R"("hi")" + std::string(100, ']') + "}";
+    CHECK(extract_json_prefix_hash(deep_msgs) == 0ULL, "100-deep nested messages safely returns 0");
+}
+
+void test_rendezvous_routing_and_bounded_imbalance() {
+    std::vector<WorkerStatusView> ws(4);
+    for (int i = 0; i < 4; ++i) {
+        ws[static_cast<size_t>(i)].name = "qwen-" + std::to_string(i);
+        ws[static_cast<size_t>(i)].healthy = true;
+        ws[static_cast<size_t>(i)].live_models = {"Qwen4-35B"};
+    }
+
+    const uint64_t ph = extract_json_prefix_hash(R"({"model":"Qwen4-35B","system":"Stable prefix prompt for agent A"})");
+    CHECK(ph != 0ULL, "non-zero prefix hash generated");
+
+    // 1. Sticky routing: repeated requests with different rr_cursor MUST land on the SAME preferred worker!
+    bool un = false, sticky = false, wake = false;
+    const int pref = select_worker_for_model(ws, "Qwen4-35B", "", 0, &un, ph, 2, &sticky, &wake);
+    CHECK(pref >= 0 && sticky && !un && !wake, "initial prefix routing hits sticky preferred worker");
+    for (uint64_t cur = 1; cur < 16; ++cur) {
+        bool s2 = false;
+        const int r = select_worker_for_model(ws, "Qwen4-35B", "", cur, &un, ph, 2, &s2, &wake);
+        CHECK(r == pref && s2, "same prefix stays sticky across varying rr_cursor");
+    }
+
+    // 2. Bounded imbalance: load == min_load + cap (2 <= 0 + 2) STILL sticks!
+    ws[static_cast<size_t>(pref)].active_requests = 2;
+    ws[static_cast<size_t>(pref)].inflight_proxy = 0;
+    {
+        bool s_bound = false;
+        const int r = select_worker_for_model(ws, "Qwen4-35B", "", 0, &un, ph, 2, &s_bound, &wake);
+        CHECK(r == pref && s_bound, "preferred worker within imbalance cap (load=2 <= 0+2) stays sticky");
+    }
+
+    // 3. Exceeding cap: load == min_load + cap + 1 (3 > 0 + 2) falls back to least-busy replica!
+    ws[static_cast<size_t>(pref)].active_requests = 2;
+    ws[static_cast<size_t>(pref)].inflight_proxy = 1; // total load = 3 > 2
+    {
+        bool s_over = false;
+        const int r = select_worker_for_model(ws, "Qwen4-35B", "", 0, &un, ph, 2, &s_over, &wake);
+        CHECK(r >= 0 && r != pref && !s_over, "overloaded preferred worker spills to least-busy replica");
+    }
+
+    // 4. Rendezvous stability when an unrelated worker leaves: keys not owned by removed worker stay put!
+    for (auto& w : ws) { w.active_requests = 0; w.inflight_proxy = 0; }
+    int stay_count = 0;
+    int tested = 0;
+    for (uint64_t k = 1; k <= 64; ++k) {
+        const uint64_t h = splitmix64(k * 0x1234567ULL);
+        const int before = select_worker_for_model(ws, "Qwen4-35B", "", 0, nullptr, h, 2);
+        if (before == 3) continue; // worker 3 is the one we will take down
+        ++tested;
+        ws[3].healthy = false;
+        const int after = select_worker_for_model(ws, "Qwen4-35B", "", 0, nullptr, h, 2);
+        ws[3].healthy = true;
+        if (before == after) ++stay_count;
+    }
+    CHECK(tested > 20 && stay_count == tested, "rendezvous hashing keeps 100% of unaffected keys on same worker when another leaves");
+}
+
+void test_auth_and_route_allowlist() {
+    // 1. Both Authorization: Bearer and Anthropic x-api-key accepted in constant time
+    std::unordered_map<std::string, std::string> h_bearer{{"authorization", "Bearer sk-ant-secret-123"}};
+    std::unordered_map<std::string, std::string> h_xkey{{"x-api-key", "sk-ant-secret-123"}};
+    std::unordered_map<std::string, std::string> h_xkey_ws{{"x-api-key", "  sk-ant-secret-123 \t"}};
+    std::unordered_map<std::string, std::string> h_wrong{{"x-api-key", "sk-ant-secret-124"}};
+    std::unordered_map<std::string, std::string> h_short{{"x-api-key", "sk-ant"}};
+    std::unordered_map<std::string, std::string> h_empty{};
+
+    CHECK(check_gateway_auth(h_bearer, "sk-ant-secret-123"), "gateway auth accepts Bearer token");
+    CHECK(check_gateway_auth(h_xkey, "sk-ant-secret-123"), "gateway auth accepts Anthropic x-api-key");
+    CHECK(check_gateway_auth(h_xkey_ws, "sk-ant-secret-123"), "gateway auth trims whitespace around x-api-key");
+    CHECK(!check_gateway_auth(h_wrong, "sk-ant-secret-123"), "gateway auth rejects mismatched x-api-key");
+    CHECK(!check_gateway_auth(h_short, "sk-ant-secret-123"), "gateway auth rejects prefix-truncated x-api-key");
+    CHECK(!check_gateway_auth(h_empty, "sk-ant-secret-123"), "gateway auth rejects missing auth header");
+    CHECK(check_gateway_auth(h_empty, ""), "gateway auth allows empty headers when api_key unset");
+
+    // 2. Strict inference route allowlist
+    CHECK(is_allowed_inference_route("POST", "/v1/chat/completions"), "allow POST /v1/chat/completions");
+    CHECK(is_allowed_inference_route("POST", "/v1/completions"), "allow POST /v1/completions");
+    CHECK(is_allowed_inference_route("POST", "/v1/messages"), "allow POST /v1/messages");
+    CHECK(is_allowed_inference_route("POST", "/v1/responses"), "allow POST /v1/responses");
+    CHECK(is_allowed_inference_route("POST", "/tokenize"), "allow POST /tokenize");
+    CHECK(is_allowed_inference_route("POST", "/detokenize"), "allow POST /detokenize");
+
+    CHECK(!is_allowed_inference_route("GET", "/v1/messages"), "reject GET /v1/messages");
+    CHECK(!is_allowed_inference_route("GET", "/tokenize"), "reject GET /tokenize");
+    CHECK(!is_allowed_inference_route("POST", "/v1/files"), "reject non-allowlisted /v1/files");
+    CHECK(!is_allowed_inference_route("POST", "/admin/sleep"), "reject /admin/sleep on inference allowlist");
+    CHECK(!is_allowed_inference_route("POST", "/v1/messages/extra"), "reject suffix path traversal");
+
+    // 3. Query param parsing for /admin/sleep & /admin/wake_up
+    auto q1 = parse_query_param("/admin/sleep?worker=qwen-a&level=2", "worker");
+    auto q2 = parse_query_param("/admin/sleep?worker=qwen-a&level=2", "level");
+    auto q3 = parse_query_param("/admin/sleep?worker=qwen%2Da", "worker");
+    auto q_miss = parse_query_param("/admin/sleep?worker=qwen-a", "level");
+    auto q_ctl = parse_query_param("/admin/sleep?worker=bad%0d%0aheader", "worker");
+    CHECK(q1.has_value() && *q1 == "qwen-a", "parse worker query param");
+    CHECK(q2.has_value() && *q2 == "2", "parse level query param");
+    CHECK(q3.has_value() && *q3 == "qwen-a", "percent-decode safe query param");
+    CHECK(!q_miss.has_value(), "missing query param returns nullopt");
+    CHECK(!q_ctl.has_value(), "CR/LF in percent-encoded query param rejected");
+}
+
+void test_prometheus_metrics_merge() {
+    std::vector<WorkerMetricsSample> samples;
+    samples.push_back(WorkerMetricsSample{
+        "qwen-a",
+        "# HELP sybila_requests_total Total requests\n"
+        "# TYPE sybila_requests_total counter\n"
+        "sybila_requests_total{model=\"Qwen4\"} 10\n"
+        "# HELP sybila_kv_cache_usage_ratio KV ratio\n"
+        "# TYPE sybila_kv_cache_usage_ratio gauge\n"
+        "sybila_kv_cache_usage_ratio 0.42\n"
+        "# HELP sybila_ttft_sec TTFT\n"
+        "# TYPE sybila_ttft_sec histogram\n"
+        "sybila_ttft_sec_bucket{model=\"a}b\",le=\"0.1\"} 4\n"
+        "sybila_ttft_sec_bucket{model=\"a}b\",le=\"+Inf\"} 10\n"
+        "sybila_ttft_sec_sum{model=\"a}b\"} 1.25\n"
+        "sybila_ttft_sec_count{model=\"a}b\"} 10\n"
+    });
+    samples.push_back(WorkerMetricsSample{
+        "qwen-b",
+        "# HELP sybila_requests_total Total requests\n"
+        "# TYPE sybila_requests_total counter\n"
+        "sybila_requests_total{model=\"Qwen4\"} 7\n"
+        "# HELP sybila_kv_cache_usage_ratio KV ratio\n"
+        "# TYPE sybila_kv_cache_usage_ratio gauge\n"
+        "sybila_kv_cache_usage_ratio 0.15\n"
+        "# HELP sybila_ttft_sec TTFT\n"
+        "# TYPE sybila_ttft_sec histogram\n"
+        "sybila_ttft_sec_bucket{model=\"Qwen4\",le=\"0.1\"} 3\n"
+        "sybila_ttft_sec_count{model=\"Qwen4\"} 7\n"
+    });
+
+    std::vector<WorkerStatusView> ws(2);
+    ws[0].name = "qwen-a"; ws[0].healthy = true;  ws[0].sleeping = false; ws[0].inflight_proxy = 3;
+    ws[1].name = "qwen-b"; ws[1].healthy = true;  ws[1].sleeping = true;  ws[1].inflight_proxy = 0;
+
+    GatewayMetricsSnapshot gw;
+    gw.requests_total = 17;
+    gw.prefix_sticky_hits_total = 12;
+    gw.wake_events_total = 2;
+
+    const std::string out = merge_worker_prometheus_metrics(samples, ws, gw);
+
+    auto count_substr = [](const std::string& hay, const std::string& needle) -> size_t {
+        size_t c = 0, p = 0;
+        while ((p = hay.find(needle, p)) != std::string::npos) { ++c; p += needle.size(); }
+        return c;
+    };
+
+    // Deduplicated # HELP and # TYPE headers across workers!
+    CHECK(count_substr(out, "# HELP sybila_requests_total") == 1, "HELP header deduplicated across workers");
+    CHECK(count_substr(out, "# TYPE sybila_requests_total counter") == 1, "TYPE header deduplicated across workers");
+    CHECK(count_substr(out, "# HELP sybila_ttft_sec") == 1, "histogram HELP header deduplicated");
+
+    // worker="<name>" injected on both labeled and unlabeled metrics, including quoted '}' in label value!
+    CHECK(out.find("sybila_requests_total{worker=\"qwen-a\",model=\"Qwen4\"} 10\n") != std::string::npos,
+          "worker label injected onto labeled metric (worker a)");
+    CHECK(out.find("sybila_requests_total{worker=\"qwen-b\",model=\"Qwen4\"} 7\n") != std::string::npos,
+          "worker label injected onto labeled metric (worker b)");
+    CHECK(out.find("sybila_kv_cache_usage_ratio{worker=\"qwen-a\"} 0.42\n") != std::string::npos,
+          "worker label injected onto unlabeled metric (worker a)");
+    CHECK(out.find("sybila_kv_cache_usage_ratio{worker=\"qwen-b\"} 0.15\n") != std::string::npos,
+          "worker label injected onto unlabeled metric (worker b)");
+    CHECK(out.find("sybila_ttft_sec_bucket{worker=\"qwen-a\",model=\"a}b\",le=\"0.1\"} 4\n") != std::string::npos,
+          "quoted brace inside label value handled cleanly");
+
+    // Gateway counters & per-worker gauges present
+    CHECK(out.find("sybila_gateway_requests_total 17\n") != std::string::npos, "gateway requests_total emitted");
+    CHECK(out.find("sybila_gateway_prefix_sticky_hits_total 12\n") != std::string::npos, "gateway prefix_sticky_hits_total emitted");
+    CHECK(out.find("sybila_gateway_wake_events_total 2\n") != std::string::npos, "gateway wake_events_total emitted");
+    CHECK(out.find("sybila_gateway_worker_up{worker=\"qwen-a\"} 1\n") != std::string::npos, "worker_up emitted");
+    CHECK(out.find("sybila_gateway_worker_sleeping{worker=\"qwen-a\"} 0\n") != std::string::npos, "awake worker_sleeping=0");
+    CHECK(out.find("sybila_gateway_worker_sleeping{worker=\"qwen-b\"} 1\n") != std::string::npos, "sleeping worker_sleeping=1");
+    CHECK(out.find("sybila_gateway_worker_inflight{worker=\"qwen-a\"} 3\n") != std::string::npos, "worker_inflight emitted");
+}
+
+void test_sleep_wake_selection_and_config() {
+    // 1. Config parsing for prefix routing & idle_sleep_sec / sleep_level
+    const std::string cfg_json = R"({
+      "port": 8080,
+      "prefix_aware_routing": false,
+      "prefix_imbalance_cap": 5,
+      "workers": [
+        {
+          "name": "qwen-sleepy",
+          "url": "http://127.0.0.1:8100",
+          "models": ["Qwen4-35B"],
+          "idle_sleep_sec": 300,
+          "sleep_level": 2
+        }
+      ]
+    })";
+    GatewayConfig cfg;
+    std::string err;
+    CHECK(load_gateway_config_json(cfg_json, cfg, &err), "load config with prefix routing & sleep fields");
+    CHECK(!cfg.prefix_aware_routing && cfg.prefix_imbalance_cap == 5, "prefix routing config fields parsed");
+    CHECK(cfg.workers.size() == 1 && cfg.workers[0].idle_sleep_sec == 300 && cfg.workers[0].sleep_level == 2,
+          "worker idle_sleep_sec & sleep_level parsed");
+
+    // 2. Sleeping worker selection: prefers awake replica when available, selects sleeping for auto-wake when none awake!
+    std::vector<WorkerStatusView> ws(3);
+    ws[0].name = "qwen-awake"; ws[0].healthy = true;  ws[0].sleeping = false; ws[0].live_models = {"Qwen4"};
+    ws[1].name = "qwen-sleep"; ws[1].healthy = true;  ws[1].sleeping = true;  ws[1].sleep_level = 1; ws[1].live_models = {"Qwen4"};
+    ws[2].name = "chonk-sleep"; ws[2].healthy = true; ws[2].sleeping = true;  ws[2].sleep_level = 1; ws[2].live_models = {"NemoChonk"};
+
+    bool un = false, sticky = false, wake = false;
+    int r_qwen = select_worker_for_model(ws, "Qwen4", "", 0, &un, 0xABCDULL, 2, &sticky, &wake);
+    CHECK(r_qwen == 0 && !wake && !un, "awake worker preferred over sleeping replica");
+
+    int r_chonk = select_worker_for_model(ws, "NemoChonk", "", 0, &un, 0xABCDULL, 2, &sticky, &wake);
+    CHECK(r_chonk == 2 && wake && !un, "sleeping worker selected with out_needs_wake=true");
+
+    // Both Qwen replicas sleeping -> selects sleeping replica for auto-wake!
+    ws[0].sleeping = true;
+    int r_qwen_wake = select_worker_for_model(ws, "Qwen4", "", 0, &un, 0xABCDULL, 2, &sticky, &wake);
+    CHECK((r_qwen_wake == 0 || r_qwen_wake == 1) && wake && !un, "all-sleeping replicas select one with needs_wake=true");
+
+    // Crashed worker (healthy=false, sleeping=false) is NOT selected for auto-wake (returns -1 + 503!)
+    ws[2].healthy = false;
+    ws[2].sleeping = false;
+    int r_crashed = select_worker_for_model(ws, "NemoChonk", "", 0, &un, 0, 2, &sticky, &wake);
+    CHECK(r_crashed == -1 && un && !wake, "crashed worker returns 503, never triggers wake");
+
+    // Aggregated /v1/models still advertises sleeping workers (for transparent auto-wake) but skips crashed ones!
+    auto agg = aggregate_healthy_models(ws, 1234);
+    CHECK(agg.size() == 1 && agg[0].id == "Qwen4", "sleeping models advertised in /v1/models, crashed excluded");
+
+    // Single sleeping worker auto-routes when client omits model
+    std::vector<WorkerStatusView> solo(1);
+    solo[0].name = "solo-sleep"; solo[0].healthy = true; solo[0].sleeping = true; solo[0].live_models = {"SoloModel"};
+    int r_solo = select_worker_for_model(solo, "", "", 0, &un, 0, 2, &sticky, &wake);
+    CHECK(r_solo == 0 && wake && !un, "single sleeping worker auto-routes with needs_wake=true");
+}
+
 } // namespace
 
 int main() {
@@ -278,6 +579,11 @@ int main() {
     test_routing_and_load_balancing();
     test_config_and_spawn_argv();
     test_memfd_scm_rights_zero_copy();
+    test_prefix_hash_extraction();
+    test_rendezvous_routing_and_bounded_imbalance();
+    test_auth_and_route_allowlist();
+    test_prometheus_metrics_merge();
+    test_sleep_wake_selection_and_config();
     std::printf("=== test_gateway_cpu SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

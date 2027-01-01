@@ -1,7 +1,11 @@
 #include "sybila/server.hpp"
+#include "sybila/anthropic_proto.hpp"
 #include "sybila/chat_tools.hpp"
 #include "sybila/config.hpp"
 #include "sybila/engine.hpp"
+#include "sybila/grammar.hpp"
+#include "sybila/metrics.hpp"
+#include "sybila/responses_proto.hpp"
 #include "sybila/tokenizer.hpp"
 #include "sybila/vision.hpp"
 #include "runtime/mini_json.hpp"
@@ -78,8 +82,14 @@ void print_usage(const char* prog) {
         "  --api-key <secret>          Optional Bearer token (or SYBILA_API_KEY env)\n"
         "  --tp <1|2|4|8>              Tensor-parallel size (default: 2)\n"
         "  --pp <1|2|4|8>              Pipeline-parallel stages (default: 1; hybrid PP x TP <= 8)\n"
-        "  --devices <csv>             GPU device IDs (safe default: 6 for TP1, 2..5 for TP2/4)\n"
+        "  --ep <1|2|4|8>              Zero-All-to-All Expert Parallelism (1=off or == --tp)\n"
+        "  --devices <csv>             GPU device IDs (safe default: 0..pp*tp-1)\n"
         "  --spec-k <0..10>            Speculative draft depth (alias: --mtp-k; -1=auto)\n"
+        "  --sliding-k / --no-sliding-k Enable or disable adaptive Sliding-K speculative depth\n"
+        "  --ngram-spec / --no-ngram-spec Enable or disable prompt-lookup N-gram drafter\n"
+        "  --ngram-k <0..10>           Max N-gram speculative lookahead (default: 5)\n"
+        "  --adaptive-chunk / --no-adaptive-chunk Enable or disable adaptive prefill chunking\n"
+        "  --no-grammar                Disable constrained decoding (JSON schema/regex/tool grammar)\n"
         "  --max-batch-size <N>        Continuous batching capacity (default: 16)\n"
         "  --max-seq-len <N>           Max sequence length (default: 65536, up to 1048576)\n"
         "  --kv-pool-tokens <N>        Explicit KV pool tokens (0 = auto)\n"
@@ -367,6 +377,7 @@ bool read_http_headers(
         return false;
     }
     const size_t qpos = full_target.find('?');
+    req.target.assign(full_target);
     req.path.assign((qpos == std::string_view::npos) ? full_target : full_target.substr(0, qpos));
 
     bool seen_cl = false;
@@ -512,6 +523,7 @@ const char* status_text(int code) {
         case 204: return "No Content";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
@@ -522,6 +534,24 @@ const char* status_text(int code) {
     }
 }
 
+bool is_local_or_uds_peer(int fd, bool using_uds) noexcept {
+    if (using_uds) return true;
+    struct sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+    if (::getpeername(fd, reinterpret_cast<struct sockaddr*>(&ss), &len) != 0) return false;
+    if (ss.ss_family == AF_UNIX) return true;
+    if (ss.ss_family == AF_INET) {
+        const auto* s4 = reinterpret_cast<const struct sockaddr_in*>(&ss);
+        return (ntohl(s4->sin_addr.s_addr) & 0xFF000000u) == 0x7F000000u; // 127.0.0.0/8
+    }
+    if (ss.ss_family == AF_INET6) {
+        const auto* s6 = reinterpret_cast<const struct sockaddr_in6*>(&ss);
+        if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) return true;
+        if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr) && s6->sin6_addr.s6_addr[12] == 127u) return true;
+    }
+    return false;
+}
+
 void send_json_response(int fd, int status, std::string_view body) {
     std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + status_text(status) +
         "\r\nContent-Type: application/json; charset=utf-8\r\n"
@@ -529,8 +559,19 @@ void send_json_response(int fd, int status, std::string_view body) {
         "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
         "Cache-Control: no-store\r\n"
         "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+        "Access-Control-Allow-Headers: Authorization, x-api-key, anthropic-version, Content-Type\r\n"
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+    if (!send_all(fd, hdr)) return;
+    if (!body.empty()) (void)send_all(fd, body);
+}
+
+void send_text_response(int fd, int status, std::string_view content_type, std::string_view body) {
+    std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + status_text(status) +
+        "\r\nContent-Type: " + std::string(content_type) + "\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
+        "Cache-Control: no-store\r\n"
         "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n";
     if (!send_all(fd, hdr)) return;
     if (!body.empty()) (void)send_all(fd, body);
@@ -540,6 +581,10 @@ void send_error_json(int fd, int status, std::string_view msg, std::string_view 
     std::string b = "{\"error\":{\"message\":" + json_quote(msg) +
                     ",\"type\":" + json_quote(type) + ",\"code\":null}}";
     send_json_response(fd, status, b);
+}
+
+void send_anthropic_error_json(int fd, int status, std::string_view type, std::string_view msg) {
+    send_json_response(fd, status, sybila::anthropic::build_error_json(type, msg));
 }
 
 bool send_sse_headers(int fd) {
@@ -558,21 +603,188 @@ bool send_sse_headers(int fd) {
 // Unified Server Context & OpenAI Route Handlers
 // ============================================================================
 struct ServerContext {
-    ServerOpts                               opt;
-    sybila::ModelManifest                    manifest;
-    sybila::SamplingParams                   default_sampling;
-    bool                                     default_sampling_from_gen_cfg = false;
-    std::unique_ptr<sybila::ITokenizer>      tok;
+    ServerOpts                                     opt;
+    sybila::ModelManifest                          manifest;
+    sybila::SamplingParams                         default_sampling;
+    bool                                           default_sampling_from_gen_cfg = false;
+    std::unique_ptr<sybila::ITokenizer>            tok;
     std::unique_ptr<sybila::proto::IChatToolCodec> codec;
-    sybila::VisionFrontend                   vision;
-    sybila::SybilaEngine                     engine;
-    int64_t                                  boot_ts = 0;
+    sybila::grammar::VocabIndex                    vocab_index;
+    sybila::VisionFrontend                         vision;
+    sybila::SybilaEngine                           engine;
+    int64_t                                        boot_ts = 0;
+
+    std::mutex vis_metrics_mu;
+    uint64_t   synced_vis_hits   = 0;
+    uint64_t   synced_vis_misses = 0;
 };
+
+void sync_vision_cache_metrics(ServerContext& sctx) {
+    const uint64_t cur_h = sctx.vision.cache_hits();
+    const uint64_t cur_m = sctx.vision.cache_misses();
+    std::lock_guard<std::mutex> lk(sctx.vis_metrics_mu);
+    while (sctx.synced_vis_hits < cur_h) {
+        sctx.engine.metrics_registry().inc_vision_cache(true);
+        ++sctx.synced_vis_hits;
+    }
+    while (sctx.synced_vis_misses < cur_m) {
+        sctx.engine.metrics_registry().inc_vision_cache(false);
+        ++sctx.synced_vis_misses;
+    }
+}
+
+bool attach_optional_grammar(
+    const JsonValue& root,
+    ServerContext& sctx,
+    sybila::proto::ChatRenderOptions& ropts,
+    sybila::AsyncRequest& areq,
+    std::string& err)
+{
+    sybila::grammar::GrammarSpec gspec;
+    if (!build_grammar_spec_from_request(root, sctx.manifest.family, ropts, gspec, err)) {
+        return false;
+    }
+    if (gspec.kind == sybila::grammar::GrammarKind::kNone) return true;
+    if (!sctx.opt.enable_grammar || !sctx.vocab_index.is_built()) {
+        err = "Constrained decoding grammar is disabled on this server (--no-grammar)";
+        return false;
+    }
+    auto compiled = sybila::grammar::CompiledGrammar::compile(gspec, &err);
+    if (!compiled) {
+        if (err.empty()) err = "Failed compiling grammar/schema";
+        return false;
+    }
+    areq.grammar     = std::move(compiled);
+    areq.vocab_index = &sctx.vocab_index;
+
+    // On thinking-by-default models (Qwen4/DSV4.1), byte-level grammar starts at token 0;
+    // unless caller explicitly opted into thinking/reasoning, avoid auto-opening <think>.
+    if ((sctx.manifest.family == sybila::ModelFamily::kQwen4 ||
+         sctx.manifest.family == sybila::ModelFamily::kDsv41) &&
+        !ropts.has_enable_thinking && ropts.reasoning_effort.empty()) {
+        ropts.has_enable_thinking = true;
+        ropts.enable_thinking     = false;
+    }
+    return true;
+}
 
 std::string fmt_json_float(float v) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%.6g", static_cast<double>(v));
     return std::string(buf);
+}
+
+void handle_tokenize(int fd, const HttpRequest& req, ServerContext& sctx) {
+    JsonValue root;
+    std::string jerr;
+    const std::string_view bv = req.body_view();
+    if (!sybila::json::parse(bv.data(), bv.size(), root, &jerr) || !root.is_object()) {
+        send_error_json(fd, 400, "Invalid JSON body: " + jerr);
+        return;
+    }
+
+    bool add_special_tokens = true;
+    if (const auto* jas = root.get("add_special_tokens"); jas && !jas->is_null()) {
+        if (!jas->is_bool()) {
+            send_error_json(fd, 400, "'add_special_tokens' must be a boolean");
+            return;
+        }
+        add_special_tokens = jas->bval;
+    }
+
+    const JsonValue* jprompt = root.get("prompt");
+    const JsonValue* jmsgs   = root.get("messages");
+    const bool has_prompt = (jprompt && !jprompt->is_null());
+    const bool has_msgs   = (jmsgs   && !jmsgs->is_null());
+    if (has_prompt == has_msgs) {
+        send_error_json(fd, 400, "Provide exactly one of 'prompt' (string) or 'messages' (array)");
+        return;
+    }
+
+    std::vector<int32_t> tokens;
+    if (has_prompt) {
+        if (!jprompt->is_string()) {
+            send_error_json(fd, 400, "'prompt' must be a string");
+            return;
+        }
+        const bool add_bos = add_special_tokens && (sctx.manifest.family != sybila::ModelFamily::kQwen4);
+        tokens = sctx.tok->encode(jprompt->sval, add_bos, /*add_eos=*/false, /*allow_special=*/false);
+    } else {
+        if (!jmsgs->is_array() || jmsgs->aval.empty()) {
+            send_error_json(fd, 400, "'messages' must be a non-empty array");
+            return;
+        }
+        sybila::proto::ChatRenderOptions ropts;
+        std::string opt_err;
+        if (!parse_chat_render_options(root, sctx.manifest.family, ropts, opt_err)) {
+            send_error_json(fd, 400, opt_err);
+            return;
+        }
+        auto rendered = sctx.codec->render_conversation(*jmsgs, *sctx.tok, ropts);
+        if (!rendered.ok) {
+            send_error_json(fd, 400, "Failed rendering conversation: " + rendered.error);
+            return;
+        }
+        tokens = std::move(rendered.unexpanded_tokens);
+    }
+
+    std::string resp;
+    resp.reserve(64 + tokens.size() * 8);
+    resp += "{\"tokens\":[";
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (i > 0) resp.push_back(',');
+        resp += std::to_string(tokens[i]);
+    }
+    resp += "],\"count\":" + std::to_string(tokens.size()) +
+            ",\"max_model_len\":" + std::to_string(sctx.engine.config().max_seq_len) + "}";
+    send_json_response(fd, 200, resp);
+}
+
+void handle_detokenize(int fd, const HttpRequest& req, ServerContext& sctx) {
+    JsonValue root;
+    std::string jerr;
+    const std::string_view bv = req.body_view();
+    if (!sybila::json::parse(bv.data(), bv.size(), root, &jerr) || !root.is_object()) {
+        send_error_json(fd, 400, "Invalid JSON body: " + jerr);
+        return;
+    }
+
+    const JsonValue* jtoks = root.get("tokens");
+    if (!jtoks || !jtoks->is_array()) {
+        send_error_json(fd, 400, "Missing or non-array 'tokens'");
+        return;
+    }
+    bool skip_special = false;
+    if (const auto* jss = root.get("skip_special_tokens"); jss && !jss->is_null()) {
+        if (!jss->is_bool()) {
+            send_error_json(fd, 400, "'skip_special_tokens' must be a boolean");
+            return;
+        }
+        skip_special = jss->bval;
+    }
+
+    const size_t max_toks = static_cast<size_t>(std::max(sctx.engine.config().max_seq_len, 1048576));
+    if (jtoks->aval.size() > max_toks) {
+        send_error_json(fd, 400, "'tokens' array exceeds maximum allowed length");
+        return;
+    }
+
+    const int vocab_size = sctx.manifest.vocab_size;
+    std::vector<int32_t> ids;
+    ids.reserve(jtoks->aval.size());
+    for (size_t i = 0; i < jtoks->aval.size(); ++i) {
+        const auto& v = jtoks->aval[i];
+        if (!v.is_int() || v.is_u64_overflow || v.ival < 0 ||
+            (vocab_size > 0 && v.ival >= static_cast<int64_t>(vocab_size))) {
+            send_error_json(fd, 400, "'tokens' entry at index " + std::to_string(i) +
+                            " out of bounds [0, " + std::to_string(vocab_size) + ")");
+            return;
+        }
+        ids.push_back(static_cast<int32_t>(v.ival));
+    }
+
+    const std::string prompt = sctx.tok->decode(ids, skip_special);
+    send_json_response(fd, 200, "{\"prompt\":" + json_quote(prompt) + "}");
 }
 
 void handle_chat_completions(int fd, const HttpRequest& req, ServerContext& sctx) {
@@ -603,14 +815,32 @@ void handle_chat_completions(int fd, const HttpRequest& req, ServerContext& sctx
         return;
     }
 
+    int req_n = 1;
+    if (!parse_request_n(root, req_n, opt_err)) {
+        send_error_json(fd, 400, opt_err);
+        return;
+    }
+    int req_priority = 0;
+    if (!parse_request_priority(root, req_priority, opt_err)) {
+        send_error_json(fd, 400, opt_err);
+        return;
+    }
+
+    sybila::AsyncRequest areq;
+    areq.stop_on_eos = true;
+    areq.priority    = req_priority;
+    areq.n           = req_n;
+
+    if (!attach_optional_grammar(root, sctx, ropts, areq, opt_err)) {
+        send_error_json(fd, 400, opt_err);
+        return;
+    }
+
     auto rendered = sctx.codec->render_conversation(*jmsgs, *sctx.tok, ropts);
     if (!rendered.ok) {
         send_error_json(fd, 400, "Failed rendering conversation: " + rendered.error);
         return;
     }
-
-    sybila::AsyncRequest areq;
-    areq.stop_on_eos    = true;
     areq.sys_anchor_len = rendered.sys_anchor_len;
 
     // Unified multimodal preparation (HTTP strictly enforces data:image/...;base64,... and <= 64 images!)
@@ -623,9 +853,11 @@ void handle_chat_completions(int fd, const HttpRequest& req, ServerContext& sctx
         if (!sctx.vision.prepare_multimodal_prompt(
                 rendered.unexpanded_tokens, rendered.image_urls,
                 areq.prompt, areq.mm, &mm_err, /*allow_local_files=*/false)) {
+            sync_vision_cache_metrics(sctx);
             send_error_json(fd, 400, mm_err);
             return;
         }
+        sync_vision_cache_metrics(sctx);
     } else {
         areq.prompt = std::move(rendered.unexpanded_tokens);
     }
@@ -660,6 +892,9 @@ void handle_chat_completions(int fd, const HttpRequest& req, ServerContext& sctx
         areq.sampling.think_end_token_id = sctx.tok->think_end_token_id();
     }
 
+    const bool want_logprobs        = areq.sampling.logprobs;
+    const bool want_prompt_logprobs = areq.sampling.prompt_logprobs;
+
     bool stream = false;
     if (const auto* js = root.get("stream"); js && js->is_bool()) stream = js->bval;
     bool include_usage = false;
@@ -672,106 +907,166 @@ void handle_chat_completions(int fd, const HttpRequest& req, ServerContext& sctx
                                "-" + std::to_string(rid_num);
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
     const std::string& model_name = sctx.opt.served_model_name;
-    const uint64_t tc_seed = g_tool_seed.fetch_add(100, std::memory_order_relaxed);
+    const uint64_t tc_seed = g_tool_seed.fetch_add(static_cast<uint64_t>(req_n) * 100ULL, std::memory_order_relaxed);
 
     std::fprintf(stderr,
-        "[sybila_server] req=%s /v1/chat/completions stream=%d prompt=%d max_new=%d temp=%.3f top_p=%.3f top_k=%d min_p=%.4f\n",
-        req_id.c_str(), stream ? 1 : 0, prompt_tokens, areq.max_new_tokens,
+        "[sybila_server] req=%s /v1/chat/completions stream=%d n=%d prio=%d grammar=%d logprobs=%d prompt=%d max_new=%d temp=%.3f top_p=%.3f top_k=%d min_p=%.4f\n",
+        req_id.c_str(), stream ? 1 : 0, req_n, req_priority,
+        areq.grammar ? 1 : 0, want_logprobs ? 1 : 0,
+        prompt_tokens, areq.max_new_tokens,
         areq.sampling.temperature, areq.sampling.top_p, areq.sampling.top_k, areq.sampling.min_p);
 
     if (!stream) {
-        auto parser = sctx.codec->create_stream_parser(
-            *sctx.tok, ropts, rendered.starts_in_thinking, tc_seed, stop_strings);
-        std::string reasoning, content;
-        auto q = std::make_shared<SseTokenQueue>();
-        if (!stop_strings.empty()) {
-            areq.on_token = [q](int, int32_t tid) -> bool { return q->push(tid); };
+        std::vector<std::unique_ptr<sybila::proto::IStreamOutputParser>> parsers;
+        parsers.reserve(static_cast<size_t>(req_n));
+        for (int b = 0; b < req_n; ++b) {
+            parsers.push_back(sctx.codec->create_stream_parser(
+                *sctx.tok, ropts, rendered.starts_in_thinking,
+                tc_seed + static_cast<uint64_t>(b) * 100ULL, stop_strings));
         }
+        std::vector<std::string> reasonings(static_cast<size_t>(req_n));
+        std::vector<std::string> contents(static_cast<size_t>(req_n));
 
         sybila::GenerateResult res;
         if (!stop_strings.empty()) {
+            auto q = std::make_shared<SseEventQueue>();
+            areq.on_token = [q](int b, int32_t tid) -> bool { return q->push(b, tid, nullptr); };
             auto fut = std::async(std::launch::async, [&sctx, req_copy = std::move(areq), q]() mutable {
                 auto r = sctx.engine.submit_and_wait(std::move(req_copy));
                 q->mark_done();
                 return r;
             });
-            std::vector<int32_t> batch_ids;
-            while (q->pop_batch(batch_ids)) {
-                for (int32_t tid : batch_ids) {
-                    auto d = parser->push_token(tid, *sctx.tok);
-                    reasoning += d.reasoning_delta;
-                    content   += d.content_delta;
-                    if (parser->stopped_by_user_stop()) {
-                        q->cancel();
-                        break;
+            std::vector<SseTokenEvent> batch_evs;
+            std::vector<uint8_t> stopped_b(static_cast<size_t>(req_n), 0);
+            int stopped_cnt = 0;
+            while (q->pop_batch(batch_evs)) {
+                for (const auto& ev : batch_evs) {
+                    const int b = (ev.branch_idx >= 0 && ev.branch_idx < req_n) ? ev.branch_idx : 0;
+                    if (stopped_b[static_cast<size_t>(b)]) continue;
+                    auto d = parsers[static_cast<size_t>(b)]->push_token(ev.token_id, *sctx.tok);
+                    reasonings[static_cast<size_t>(b)] += d.reasoning_delta;
+                    contents[static_cast<size_t>(b)]   += d.content_delta;
+                    if (parsers[static_cast<size_t>(b)]->stopped_by_user_stop()) {
+                        stopped_b[static_cast<size_t>(b)] = 1;
+                        ++stopped_cnt;
+                        q->cancel_branch(b);
+                        if (stopped_cnt >= req_n) {
+                            q->cancel();
+                            break;
+                        }
                     }
                 }
             }
             res = fut.get();
-            auto fdlt = parser->finish();
-            reasoning += fdlt.reasoning_delta;
-            content   += fdlt.content_delta;
+            for (int b = 0; b < req_n; ++b) {
+                auto fdlt = parsers[static_cast<size_t>(b)]->finish();
+                reasonings[static_cast<size_t>(b)] += fdlt.reasoning_delta;
+                contents[static_cast<size_t>(b)]   += fdlt.content_delta;
+            }
         } else {
             res = sctx.engine.submit_and_wait(std::move(areq));
-            const auto& toks = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
-            for (int32_t tid : toks) {
-                auto d = parser->push_token(tid, *sctx.tok);
-                reasoning += d.reasoning_delta;
-                content   += d.content_delta;
+            const int nb = std::min(req_n, static_cast<int>(res.output_tokens.size()));
+            for (int b = 0; b < nb; ++b) {
+                const auto& toks = res.output_tokens[static_cast<size_t>(b)];
+                auto& p = parsers[static_cast<size_t>(b)];
+                for (int32_t tid : toks) {
+                    auto d = p->push_token(tid, *sctx.tok);
+                    reasonings[static_cast<size_t>(b)] += d.reasoning_delta;
+                    contents[static_cast<size_t>(b)]   += d.content_delta;
+                }
+                auto fdlt = p->finish();
+                reasonings[static_cast<size_t>(b)] += fdlt.reasoning_delta;
+                contents[static_cast<size_t>(b)]   += fdlt.content_delta;
             }
-            auto fdlt = parser->finish();
-            reasoning += fdlt.reasoning_delta;
-            content   += fdlt.content_delta;
         }
 
-        const auto& toks = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
-        const auto eng_fr = res.finish_reasons.empty() ? sybila::FinishReason::kRunning : res.finish_reasons[0];
-        const auto& tcalls = parser->parsed_calls();
-        const std::string fin = determine_finish_reason(
-            eng_fr, toks, sctx.tok.get(), !tcalls.empty(), parser->stopped_by_user_stop());
-        const int comp_tokens = static_cast<int>(toks.size());
+        const int num_choices = std::max(1, std::min(req_n, static_cast<int>(res.output_tokens.size())));
+        int total_comp_tokens = 0;
+        std::string choices_json = "[";
+        for (int b = 0; b < num_choices; ++b) {
+            if (b > 0) choices_json.push_back(',');
+            const auto& toks = (b < static_cast<int>(res.output_tokens.size()))
+                ? res.output_tokens[static_cast<size_t>(b)]
+                : std::vector<int32_t>{};
+            const auto eng_fr = (b < static_cast<int>(res.finish_reasons.size()))
+                ? res.finish_reasons[static_cast<size_t>(b)]
+                : sybila::FinishReason::kRunning;
+            const auto& p      = parsers[static_cast<size_t>(b)];
+            const auto& tcalls = p->parsed_calls();
+            const std::string fin = determine_finish_reason(
+                eng_fr, toks, sctx.tok.get(), !tcalls.empty(), p->stopped_by_user_stop());
+            total_comp_tokens += static_cast<int>(toks.size());
 
-        std::string msg = "{\"role\":\"assistant\",\"content\":";
-        if (content.empty() && !tcalls.empty()) {
-            msg += "null";
-        } else {
-            msg += json_quote(content);
-        }
-        if (parser->saw_reasoning() || !reasoning.empty()) {
-            msg += ",\"reasoning_content\":" + json_quote(reasoning);
-        }
-        if (!tcalls.empty()) {
-            msg += ",\"tool_calls\":[";
-            for (size_t i = 0; i < tcalls.size(); ++i) {
-                if (i > 0) msg += ",";
-                const auto& tc = tcalls[i];
-                msg += "{\"id\":" + json_quote(tc.id) +
-                       ",\"type\":\"function\",\"function\":{\"name\":" + json_quote(tc.name) +
-                       ",\"arguments\":" + json_quote(tc.arguments) + "}}";
+            std::string msg = "{\"role\":\"assistant\",\"content\":";
+            if (contents[static_cast<size_t>(b)].empty() && !tcalls.empty()) {
+                msg += "null";
+            } else {
+                msg += json_quote(contents[static_cast<size_t>(b)]);
             }
-            msg += "]";
-        }
-        msg += "}";
+            if (p->saw_reasoning() || !reasonings[static_cast<size_t>(b)].empty()) {
+                msg += ",\"reasoning_content\":" + json_quote(reasonings[static_cast<size_t>(b)]);
+            }
+            if (!tcalls.empty()) {
+                msg += ",\"tool_calls\":[";
+                for (size_t i = 0; i < tcalls.size(); ++i) {
+                    if (i > 0) msg.push_back(',');
+                    const auto& tc = tcalls[i];
+                    msg += "{\"id\":" + json_quote(tc.id) +
+                           ",\"type\":\"function\",\"function\":{\"name\":" + json_quote(tc.name) +
+                           ",\"arguments\":" + json_quote(tc.arguments) + "}}";
+                }
+                msg.push_back(']');
+            }
+            msg.push_back('}');
 
+            std::string lp_field = "null";
+            if (want_logprobs) {
+                const auto& lps = (b < static_cast<int>(res.output_logprobs.size()))
+                    ? res.output_logprobs[static_cast<size_t>(b)]
+                    : std::vector<sybila::TokenLogprobInfo>{};
+                lp_field = format_chat_logprobs_json(lps, *sctx.tok);
+            }
+
+            choices_json += "{\"index\":" + std::to_string(b) +
+                            ",\"message\":" + msg +
+                            ",\"logprobs\":" + lp_field +
+                            ",\"finish_reason\":" + json_quote(fin) + "}";
+        }
+        choices_json.push_back(']');
+
+        const int cached_tokens = std::max(0, res.prefix_cache_hit_tokens + res.cpu_arc_hit_tokens);
         std::string resp = "{\"id\":" + json_quote(req_id) +
             ",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
             ",\"model\":" + json_quote(model_name) +
-            ",\"choices\":[{\"index\":0,\"message\":" + msg + ",\"finish_reason\":" + json_quote(fin) + "}]"
-            ",\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-            ",\"completion_tokens\":" + std::to_string(comp_tokens) +
-            ",\"total_tokens\":" + std::to_string(prompt_tokens + comp_tokens) + "}}";
+            ",\"choices\":" + choices_json +
+            ",\"usage\":" + build_usage_json(prompt_tokens, total_comp_tokens, cached_tokens);
+        if (want_prompt_logprobs && !res.prompt_token_logprobs.empty()) {
+            resp += ",\"prompt_logprobs\":" + format_chat_logprobs_json(res.prompt_token_logprobs, *sctx.tok);
+        }
+        resp.push_back('}');
         send_json_response(fd, 200, resp);
         return;
     }
 
-    // Streaming SSE via non-blocking SseTokenQueue (GPU scheduler NEVER touches socket fd!)
+    // Streaming SSE via non-blocking SseEventQueue (GPU scheduler NEVER touches socket fd!)
     if (!send_sse_headers(fd)) return;
-    if (!send_all(fd, build_chat_sse_chunk(req_id, created, model_name, "{\"role\":\"assistant\"}", nullptr))) {
-        return;
+    for (int b = 0; b < req_n; ++b) {
+        if (!send_all(fd, build_chat_sse_chunk(req_id, created, model_name, "{\"role\":\"assistant\"}",
+                                               nullptr, false, 0, 0, 0, b))) {
+            return;
+        }
     }
 
-    auto q = std::make_shared<SseTokenQueue>();
-    areq.on_token = [q](int, int32_t tid) -> bool { return q->push(tid); };
+    auto q = std::make_shared<SseEventQueue>();
+    if (want_logprobs) {
+        areq.on_token_ex = [q](int b, int32_t tid, const sybila::TokenLogprobInfo* lp) -> bool {
+            return q->push(b, tid, lp);
+        };
+    } else {
+        areq.on_token = [q](int b, int32_t tid) -> bool {
+            return q->push(b, tid, nullptr);
+        };
+    }
 
     auto fut = std::async(std::launch::async, [&sctx, req_copy = std::move(areq), q]() mutable {
         auto r = sctx.engine.submit_and_wait(std::move(req_copy));
@@ -779,67 +1074,110 @@ void handle_chat_completions(int fd, const HttpRequest& req, ServerContext& sctx
         return r;
     });
 
-    auto parser = sctx.codec->create_stream_parser(
-        *sctx.tok, ropts, rendered.starts_in_thinking, tc_seed, stop_strings);
-    std::vector<int32_t> batch_ids;
+    std::vector<std::unique_ptr<sybila::proto::IStreamOutputParser>> parsers;
+    parsers.reserve(static_cast<size_t>(req_n));
+    for (int b = 0; b < req_n; ++b) {
+        parsers.push_back(sctx.codec->create_stream_parser(
+            *sctx.tok, ropts, rendered.starts_in_thinking,
+            tc_seed + static_cast<uint64_t>(b) * 100ULL, stop_strings));
+    }
+
+    std::vector<SseTokenEvent> batch_evs;
+    std::vector<uint8_t> stopped_b(static_cast<size_t>(req_n), 0);
+    int stopped_cnt = 0;
     bool client_ok = true;
 
-    auto emit_delta = [&](const sybila::proto::StreamParseDelta& d) -> bool {
+    auto emit_delta = [&](int b, const sybila::proto::StreamParseDelta& d, std::string_view lp_json) -> bool {
+        bool lp_emitted = false;
+        auto take_lp = [&]() -> std::string_view {
+            if (!lp_emitted && !lp_json.empty()) {
+                lp_emitted = true;
+                return lp_json;
+            }
+            return {};
+        };
         if (!d.reasoning_delta.empty()) {
             std::string dj = "{\"reasoning_content\":" + json_quote(d.reasoning_delta) + "}";
-            if (!send_all(fd, build_chat_sse_chunk(req_id, created, model_name, dj, nullptr))) return false;
+            if (!send_all(fd, build_chat_sse_chunk(req_id, created, model_name, dj, nullptr,
+                                                   false, 0, 0, 0, b, take_lp()))) return false;
         }
         if (!d.content_delta.empty()) {
             std::string dj = "{\"content\":" + json_quote(d.content_delta) + "}";
-            if (!send_all(fd, build_chat_sse_chunk(req_id, created, model_name, dj, nullptr))) return false;
+            if (!send_all(fd, build_chat_sse_chunk(req_id, created, model_name, dj, nullptr,
+                                                   false, 0, 0, 0, b, take_lp()))) return false;
         }
         for (const auto& td : d.tool_deltas) {
-            if (!send_all(fd, build_chat_sse_chunk(req_id, created, model_name, build_tool_delta_json(td), nullptr))) {
+            if (!send_all(fd, build_chat_sse_chunk(req_id, created, model_name, build_tool_delta_json(td), nullptr,
+                                                   false, 0, 0, 0, b, take_lp()))) {
                 return false;
             }
+        }
+        if (!lp_emitted && !lp_json.empty()) {
+            if (!send_all(fd, build_chat_sse_chunk(req_id, created, model_name, "{}", nullptr,
+                                                   false, 0, 0, 0, b, lp_json))) return false;
         }
         return true;
     };
 
-    while (q->pop_batch(batch_ids)) {
-        for (int32_t tid : batch_ids) {
+    while (q->pop_batch(batch_evs)) {
+        for (const auto& ev : batch_evs) {
             if (!client_ok) break;
-            auto d = parser->push_token(tid, *sctx.tok);
-            if (!emit_delta(d)) {
+            const int b = (ev.branch_idx >= 0 && ev.branch_idx < req_n) ? ev.branch_idx : 0;
+            if (stopped_b[static_cast<size_t>(b)]) continue;
+            auto d = parsers[static_cast<size_t>(b)]->push_token(ev.token_id, *sctx.tok);
+            std::string lp_json;
+            if (want_logprobs && ev.has_lp && !sctx.tok->is_eos_token(ev.token_id)) {
+                lp_json = "{\"content\":[" + format_single_token_logprob_json(ev.lp, *sctx.tok) + "]}";
+            }
+            if (!emit_delta(b, d, lp_json)) {
                 client_ok = false;
                 q->cancel();
                 break;
             }
-            if (parser->stopped_by_user_stop()) {
-                q->cancel();
-                break;
+            if (parsers[static_cast<size_t>(b)]->stopped_by_user_stop()) {
+                stopped_b[static_cast<size_t>(b)] = 1;
+                ++stopped_cnt;
+                q->cancel_branch(b);
+                if (stopped_cnt >= req_n) {
+                    q->cancel();
+                    break;
+                }
             }
         }
-        if (!client_ok || parser->stopped_by_user_stop()) break;
+        if (!client_ok || stopped_cnt >= req_n) break;
     }
 
     auto res = fut.get();
+    const int num_choices = std::max(1, std::min(req_n, static_cast<int>(res.output_tokens.size())));
     if (client_ok) {
-        auto fin_delta = parser->finish();
-        client_ok = emit_delta(fin_delta);
-    }
-    if (client_ok) {
-        const auto& toks = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
-        const auto eng_fr = res.finish_reasons.empty() ? sybila::FinishReason::kRunning : res.finish_reasons[0];
-        const std::string fin = determine_finish_reason(
-            eng_fr, toks, sctx.tok.get(), parser->has_tool_calls(), parser->stopped_by_user_stop());
-        const int comp_tokens = static_cast<int>(toks.size());
-        (void)send_all(fd, build_chat_sse_chunk(req_id, created, model_name, "{}", fin.c_str(), false));
-        if (include_usage) {
+        int total_comp_tokens = 0;
+        for (int b = 0; b < num_choices && client_ok; ++b) {
+            auto fin_delta = parsers[static_cast<size_t>(b)]->finish();
+            client_ok = emit_delta(b, fin_delta, {});
+            if (!client_ok) break;
+            const auto& toks = (b < static_cast<int>(res.output_tokens.size()))
+                ? res.output_tokens[static_cast<size_t>(b)]
+                : std::vector<int32_t>{};
+            const auto eng_fr = (b < static_cast<int>(res.finish_reasons.size()))
+                ? res.finish_reasons[static_cast<size_t>(b)]
+                : sybila::FinishReason::kRunning;
+            const std::string fin = determine_finish_reason(
+                eng_fr, toks, sctx.tok.get(),
+                parsers[static_cast<size_t>(b)]->has_tool_calls(),
+                parsers[static_cast<size_t>(b)]->stopped_by_user_stop());
+            total_comp_tokens += static_cast<int>(toks.size());
+            client_ok = send_all(fd, build_chat_sse_chunk(req_id, created, model_name, "{}", fin.c_str(),
+                                                          false, 0, 0, 0, b));
+        }
+        if (client_ok && include_usage) {
+            const int cached_tokens = std::max(0, res.prefix_cache_hit_tokens + res.cpu_arc_hit_tokens);
             std::string u = "data: {\"id\":" + json_quote(req_id) +
                 ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
                 ",\"model\":" + json_quote(model_name) + ",\"choices\":[]" +
-                ",\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-                ",\"completion_tokens\":" + std::to_string(comp_tokens) +
-                ",\"total_tokens\":" + std::to_string(prompt_tokens + comp_tokens) + "}}\n\n";
+                ",\"usage\":" + build_usage_json(prompt_tokens, total_comp_tokens, cached_tokens) + "}\n\n";
             (void)send_all(fd, u);
         }
-        (void)send_all(fd, "data: [DONE]\n\n");
+        if (client_ok) (void)send_all(fd, "data: [DONE]\n\n");
     }
 }
 
@@ -852,8 +1190,29 @@ void handle_completions(int fd, const HttpRequest& req, ServerContext& sctx) {
         return;
     }
 
+    int req_n = 1;
+    std::string sp_err;
+    if (!parse_request_n(root, req_n, sp_err)) {
+        send_error_json(fd, 400, sp_err);
+        return;
+    }
+    int req_priority = 0;
+    if (!parse_request_priority(root, req_priority, sp_err)) {
+        send_error_json(fd, 400, sp_err);
+        return;
+    }
+
     sybila::AsyncRequest areq;
     areq.stop_on_eos = true;
+    areq.priority    = req_priority;
+    areq.n           = req_n;
+
+    sybila::proto::ChatRenderOptions dummy_ropts;
+    if (!attach_optional_grammar(root, sctx, dummy_ropts, areq, sp_err)) {
+        send_error_json(fd, 400, sp_err);
+        return;
+    }
+
     const JsonValue* jp = root.get("prompt");
     if (!jp || jp->is_null()) {
         send_error_json(fd, 400, "Missing 'prompt'");
@@ -889,12 +1248,12 @@ void handle_completions(int fd, const HttpRequest& req, ServerContext& sctx) {
     areq.max_new_tokens = std::min(max_new, max_seq - prompt_tokens);
 
     areq.sampling = sctx.default_sampling;
-    std::string sp_err;
     if (!parse_sampling_params(root, areq.sampling, sp_err, sctx.manifest.vocab_size)) {
         send_error_json(fd, 400, sp_err);
         return;
     }
     if (areq.sampling.ignore_eos) areq.stop_on_eos = false;
+    const bool want_logprobs = areq.sampling.logprobs;
 
     std::vector<std::string> stop_strings;
     if (!parse_stop_strings(root, stop_strings, sp_err)) {
@@ -916,65 +1275,116 @@ void handle_completions(int fd, const HttpRequest& req, ServerContext& sctx) {
     const std::string& model_name = sctx.opt.served_model_name;
 
     std::fprintf(stderr,
-        "[sybila_server] req=%s /v1/completions stream=%d prompt=%d max_new=%d temp=%.3f top_p=%.3f top_k=%d min_p=%.4f\n",
-        req_id.c_str(), stream ? 1 : 0, prompt_tokens, areq.max_new_tokens,
+        "[sybila_server] req=%s /v1/completions stream=%d n=%d prio=%d grammar=%d logprobs=%d prompt=%d max_new=%d temp=%.3f top_p=%.3f top_k=%d min_p=%.4f\n",
+        req_id.c_str(), stream ? 1 : 0, req_n, req_priority,
+        areq.grammar ? 1 : 0, want_logprobs ? 1 : 0,
+        prompt_tokens, areq.max_new_tokens,
         areq.sampling.temperature, areq.sampling.top_p, areq.sampling.top_k, areq.sampling.min_p);
 
     if (!stream) {
-        sybila::proto::Utf8StreamDecoder u8;
-        sybila::proto::StopMatcher sm(stop_strings);
-        std::string txt;
+        std::vector<sybila::proto::Utf8StreamDecoder> u8s(static_cast<size_t>(req_n));
+        std::vector<sybila::proto::StopMatcher> sms;
+        sms.reserve(static_cast<size_t>(req_n));
+        for (int b = 0; b < req_n; ++b) sms.emplace_back(stop_strings);
+        std::vector<std::string> txts(static_cast<size_t>(req_n));
         sybila::GenerateResult res;
 
         if (!stop_strings.empty()) {
-            auto q = std::make_shared<SseTokenQueue>();
-            areq.on_token = [q](int, int32_t tid) -> bool { return q->push(tid); };
+            auto q = std::make_shared<SseEventQueue>();
+            areq.on_token = [q](int b, int32_t tid) -> bool { return q->push(b, tid, nullptr); };
             auto fut = std::async(std::launch::async, [&sctx, req_copy = std::move(areq), q]() mutable {
                 auto r = sctx.engine.submit_and_wait(std::move(req_copy));
                 q->mark_done();
                 return r;
             });
-            std::vector<int32_t> batch_ids;
-            while (q->pop_batch(batch_ids)) {
-                for (int32_t tid : batch_ids) {
-                    if (sctx.tok->is_eos_token(tid)) continue;
-                    std::string p = u8.push(sctx.tok->decode_token_bytes(tid, true));
-                    if (!p.empty()) txt += sm.push(p);
-                    if (sm.stopped()) { q->cancel(); break; }
+            std::vector<SseTokenEvent> batch_evs;
+            std::vector<uint8_t> stopped_b(static_cast<size_t>(req_n), 0);
+            int stopped_cnt = 0;
+            while (q->pop_batch(batch_evs)) {
+                for (const auto& ev : batch_evs) {
+                    const int b = (ev.branch_idx >= 0 && ev.branch_idx < req_n) ? ev.branch_idx : 0;
+                    if (stopped_b[static_cast<size_t>(b)]) continue;
+                    if (sctx.tok->is_eos_token(ev.token_id)) continue;
+                    std::string p = u8s[static_cast<size_t>(b)].push(sctx.tok->decode_token_bytes(ev.token_id, true));
+                    if (!p.empty()) txts[static_cast<size_t>(b)] += sms[static_cast<size_t>(b)].push(p);
+                    if (sms[static_cast<size_t>(b)].stopped()) {
+                        stopped_b[static_cast<size_t>(b)] = 1;
+                        ++stopped_cnt;
+                        q->cancel_branch(b);
+                        if (stopped_cnt >= req_n) {
+                            q->cancel();
+                            break;
+                        }
+                    }
                 }
             }
             res = fut.get();
-            if (!sm.stopped()) {
-                std::string tail = u8.flush();
-                if (!tail.empty()) txt += sm.push(tail);
-                txt += sm.flush();
+            for (int b = 0; b < req_n; ++b) {
+                if (!sms[static_cast<size_t>(b)].stopped()) {
+                    std::string tail = u8s[static_cast<size_t>(b)].flush();
+                    if (!tail.empty()) txts[static_cast<size_t>(b)] += sms[static_cast<size_t>(b)].push(tail);
+                    txts[static_cast<size_t>(b)] += sms[static_cast<size_t>(b)].flush();
+                }
             }
         } else {
             res = sctx.engine.submit_and_wait(std::move(areq));
-            const auto& toks = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
-            txt = sctx.tok->decode(toks, /*skip_special_tokens=*/true);
+            const int nb = std::min(req_n, static_cast<int>(res.output_tokens.size()));
+            for (int b = 0; b < nb; ++b) {
+                txts[static_cast<size_t>(b)] = sctx.tok->decode(res.output_tokens[static_cast<size_t>(b)], true);
+            }
         }
 
-        const auto& toks = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
-        const auto eng_fr = res.finish_reasons.empty() ? sybila::FinishReason::kRunning : res.finish_reasons[0];
-        const std::string fin = determine_finish_reason(eng_fr, toks, sctx.tok.get(), false, sm.stopped());
-        const int comp_tokens = static_cast<int>(toks.size());
+        const int num_choices = std::max(1, std::min(req_n, static_cast<int>(res.output_tokens.size())));
+        int total_comp_tokens = 0;
+        std::string choices_json = "[";
+        for (int b = 0; b < num_choices; ++b) {
+            if (b > 0) choices_json.push_back(',');
+            const auto& toks = (b < static_cast<int>(res.output_tokens.size()))
+                ? res.output_tokens[static_cast<size_t>(b)]
+                : std::vector<int32_t>{};
+            const auto eng_fr = (b < static_cast<int>(res.finish_reasons.size()))
+                ? res.finish_reasons[static_cast<size_t>(b)]
+                : sybila::FinishReason::kRunning;
+            const std::string fin = determine_finish_reason(
+                eng_fr, toks, sctx.tok.get(), false, sms[static_cast<size_t>(b)].stopped());
+            total_comp_tokens += static_cast<int>(toks.size());
 
+            std::string lp_field = "null";
+            if (want_logprobs) {
+                const auto& lps = (b < static_cast<int>(res.output_logprobs.size()))
+                    ? res.output_logprobs[static_cast<size_t>(b)]
+                    : std::vector<sybila::TokenLogprobInfo>{};
+                lp_field = format_legacy_completions_logprobs_json(lps, *sctx.tok);
+            }
+
+            choices_json += "{\"text\":" + json_quote(txts[static_cast<size_t>(b)]) +
+                            ",\"index\":" + std::to_string(b) +
+                            ",\"logprobs\":" + lp_field +
+                            ",\"finish_reason\":" + json_quote(fin) + "}";
+        }
+        choices_json.push_back(']');
+
+        const int cached_tokens = std::max(0, res.prefix_cache_hit_tokens + res.cpu_arc_hit_tokens);
         std::string resp = "{\"id\":" + json_quote(req_id) +
             ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
             ",\"model\":" + json_quote(model_name) +
-            ",\"choices\":[{\"text\":" + json_quote(txt) +
-            ",\"index\":0,\"logprobs\":null,\"finish_reason\":" + json_quote(fin) + "}]"
-            ",\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-            ",\"completion_tokens\":" + std::to_string(comp_tokens) +
-            ",\"total_tokens\":" + std::to_string(prompt_tokens + comp_tokens) + "}}";
+            ",\"choices\":" + choices_json +
+            ",\"usage\":" + build_usage_json(prompt_tokens, total_comp_tokens, cached_tokens) + "}";
         send_json_response(fd, 200, resp);
         return;
     }
 
     if (!send_sse_headers(fd)) return;
-    auto q = std::make_shared<SseTokenQueue>();
-    areq.on_token = [q](int, int32_t tid) -> bool { return q->push(tid); };
+    auto q = std::make_shared<SseEventQueue>();
+    if (want_logprobs) {
+        areq.on_token_ex = [q](int b, int32_t tid, const sybila::TokenLogprobInfo* lp) -> bool {
+            return q->push(b, tid, lp);
+        };
+    } else {
+        areq.on_token = [q](int b, int32_t tid) -> bool {
+            return q->push(b, tid, nullptr);
+        };
+    }
 
     auto fut = std::async(std::launch::async, [&sctx, req_copy = std::move(areq), q]() mutable {
         auto r = sctx.engine.submit_and_wait(std::move(req_copy));
@@ -982,47 +1392,542 @@ void handle_completions(int fd, const HttpRequest& req, ServerContext& sctx) {
         return r;
     });
 
-    sybila::proto::Utf8StreamDecoder u8;
-    sybila::proto::StopMatcher sm(stop_strings);
-    std::vector<int32_t> batch_ids;
+    std::vector<sybila::proto::Utf8StreamDecoder> u8s(static_cast<size_t>(req_n));
+    std::vector<sybila::proto::StopMatcher> sms;
+    sms.reserve(static_cast<size_t>(req_n));
+    for (int b = 0; b < req_n; ++b) sms.emplace_back(stop_strings);
+    std::vector<SseTokenEvent> batch_evs;
+    std::vector<uint8_t> stopped_b(static_cast<size_t>(req_n), 0);
+    int stopped_cnt = 0;
     bool client_ok = true;
-    while (q->pop_batch(batch_ids)) {
-        for (int32_t tid : batch_ids) {
-            if (sctx.tok->is_eos_token(tid)) continue;
-            std::string piece = u8.push(sctx.tok->decode_token_bytes(tid, true));
-            if (!piece.empty() && !stop_strings.empty()) piece = sm.push(piece);
-            if (!piece.empty() && !send_all(fd, build_text_sse_chunk(req_id, created, model_name, piece, nullptr))) {
+
+    while (q->pop_batch(batch_evs)) {
+        for (const auto& ev : batch_evs) {
+            if (!client_ok) break;
+            const int b = (ev.branch_idx >= 0 && ev.branch_idx < req_n) ? ev.branch_idx : 0;
+            if (stopped_b[static_cast<size_t>(b)]) continue;
+            if (sctx.tok->is_eos_token(ev.token_id)) continue;
+            std::string piece = u8s[static_cast<size_t>(b)].push(sctx.tok->decode_token_bytes(ev.token_id, true));
+            if (!piece.empty() && !stop_strings.empty()) piece = sms[static_cast<size_t>(b)].push(piece);
+            std::string lp_json;
+            if (want_logprobs && ev.has_lp) {
+                lp_json = format_legacy_completions_logprobs_json({ev.lp}, *sctx.tok);
+            }
+            if ((!piece.empty() || !lp_json.empty()) &&
+                !send_all(fd, build_text_sse_chunk(req_id, created, model_name, piece, nullptr,
+                                                   false, 0, 0, 0, b, lp_json))) {
                 client_ok = false;
                 q->cancel();
                 break;
             }
-            if (sm.stopped()) {
+            if (sms[static_cast<size_t>(b)].stopped()) {
+                stopped_b[static_cast<size_t>(b)] = 1;
+                ++stopped_cnt;
+                q->cancel_branch(b);
+                if (stopped_cnt >= req_n) {
+                    q->cancel();
+                    break;
+                }
+            }
+        }
+        if (!client_ok || stopped_cnt >= req_n) break;
+    }
+
+    auto res = fut.get();
+    const int num_choices = std::max(1, std::min(req_n, static_cast<int>(res.output_tokens.size())));
+    if (client_ok) {
+        const int cached_tokens = std::max(0, res.prefix_cache_hit_tokens + res.cpu_arc_hit_tokens);
+        int total_comp_tokens = 0;
+        for (int b = 0; b < num_choices && client_ok; ++b) {
+            std::string tail;
+            if (!sms[static_cast<size_t>(b)].stopped()) {
+                std::string u = u8s[static_cast<size_t>(b)].flush();
+                if (!stop_strings.empty()) {
+                    if (!u.empty()) tail += sms[static_cast<size_t>(b)].push(u);
+                    tail += sms[static_cast<size_t>(b)].flush();
+                } else {
+                    tail = std::move(u);
+                }
+            }
+            const auto& toks = (b < static_cast<int>(res.output_tokens.size()))
+                ? res.output_tokens[static_cast<size_t>(b)]
+                : std::vector<int32_t>{};
+            const auto eng_fr = (b < static_cast<int>(res.finish_reasons.size()))
+                ? res.finish_reasons[static_cast<size_t>(b)]
+                : sybila::FinishReason::kRunning;
+            const std::string fin = determine_finish_reason(
+                eng_fr, toks, sctx.tok.get(), false, sms[static_cast<size_t>(b)].stopped());
+            total_comp_tokens += static_cast<int>(toks.size());
+            const bool emit_u_here = include_usage && (b + 1 == num_choices);
+            client_ok = send_all(fd, build_text_sse_chunk(req_id, created, model_name, tail, fin.c_str(),
+                                                          emit_u_here, prompt_tokens, total_comp_tokens,
+                                                          cached_tokens, b));
+        }
+        if (client_ok) (void)send_all(fd, "data: [DONE]\n\n");
+    }
+}
+
+void handle_anthropic_messages(int fd, const HttpRequest& req, ServerContext& sctx) {
+    JsonValue root;
+    std::string jerr;
+    const std::string_view bv = req.body_view();
+    if (!sybila::json::parse(bv.data(), bv.size(), root, &jerr) || !root.is_object()) {
+        send_anthropic_error_json(fd, 400, "invalid_request_error", "Invalid JSON body: " + jerr);
+        return;
+    }
+
+    const int max_seq = sctx.engine.config().max_seq_len;
+    sybila::anthropic::TranslatedAnthropicRequest tr;
+    std::string terr;
+    if (!sybila::anthropic::translate_messages_request(root, tr, terr, max_seq)) {
+        send_anthropic_error_json(fd, 400, "invalid_request_error", terr);
+        return;
+    }
+
+    sybila::proto::ChatRenderOptions ropts;
+    tr.fill_chat_render_options(sctx.manifest.family, ropts);
+
+    int req_priority = 0;
+    if (!parse_request_priority(root, req_priority, terr)) {
+        send_anthropic_error_json(fd, 400, "invalid_request_error", terr);
+        return;
+    }
+
+    sybila::AsyncRequest areq;
+    areq.stop_on_eos = true;
+    areq.priority    = req_priority;
+    areq.n           = 1;
+
+    if (!attach_optional_grammar(root, sctx, ropts, areq, terr)) {
+        send_anthropic_error_json(fd, 400, "invalid_request_error", terr);
+        return;
+    }
+
+    auto rendered = sctx.codec->render_conversation(tr.messages, *sctx.tok, ropts);
+    if (!rendered.ok) {
+        send_anthropic_error_json(fd, 400, "invalid_request_error",
+                                  "Failed rendering conversation: " + rendered.error);
+        return;
+    }
+
+    int32_t anchor_len = rendered.sys_anchor_len;
+    int32_t cc_unexp_len = 0;
+    size_t  cc_img_cnt   = 0;
+    if (tr.has_cache_control && tr.cache_breakpoint_msg_idx >= 0) {
+        auto pfx_msgs = tr.build_cache_prefix_messages();
+        if (pfx_msgs.is_array() && !pfx_msgs.aval.empty()) {
+            sybila::proto::ChatRenderOptions pfx_opts = ropts;
+            pfx_opts.add_generation_prompt  = false;
+            pfx_opts.continue_final_message = false;
+            auto pfx_ren = sctx.codec->render_conversation(pfx_msgs, *sctx.tok, pfx_opts);
+            if (pfx_ren.ok && !pfx_ren.unexpanded_tokens.empty()) {
+                cc_unexp_len = static_cast<int32_t>(pfx_ren.unexpanded_tokens.size());
+                cc_img_cnt   = pfx_ren.image_urls.size();
+            }
+        }
+    }
+
+    if (!rendered.image_urls.empty()) {
+        if (rendered.image_urls.size() > 64) {
+            send_anthropic_error_json(fd, 400, "invalid_request_error",
+                                      "Too many images in a single request (max 64)");
+            return;
+        }
+        std::string mm_err;
+        if (!sctx.vision.prepare_multimodal_prompt(
+                rendered.unexpanded_tokens, rendered.image_urls,
+                areq.prompt, areq.mm, &mm_err, /*allow_local_files=*/false)) {
+            sync_vision_cache_metrics(sctx);
+            send_anthropic_error_json(fd, 400, "invalid_request_error", mm_err);
+            return;
+        }
+        sync_vision_cache_metrics(sctx);
+        if (cc_unexp_len > 0) {
+            int64_t expanded_cc = cc_unexp_len;
+            const size_t nspans = std::min(cc_img_cnt, areq.mm.image_spans.size());
+            for (size_t i = 0; i < nspans; ++i) {
+                expanded_cc += std::max<int64_t>(0, static_cast<int64_t>(areq.mm.image_spans[i].token_len) - 1);
+            }
+            anchor_len = std::max<int32_t>(
+                anchor_len,
+                static_cast<int32_t>(std::min<int64_t>(expanded_cc, static_cast<int64_t>(areq.prompt.size()))));
+        }
+    } else {
+        areq.prompt = std::move(rendered.unexpanded_tokens);
+        if (cc_unexp_len > 0) {
+            anchor_len = std::max<int32_t>(
+                anchor_len,
+                std::min<int32_t>(cc_unexp_len, static_cast<int32_t>(areq.prompt.size())));
+        }
+    }
+
+    const int prompt_tokens = static_cast<int>(areq.prompt.size());
+    if (prompt_tokens <= 0 || prompt_tokens >= max_seq) {
+        send_anthropic_error_json(fd, 400, "invalid_request_error",
+                                  "Prompt length (" + std::to_string(prompt_tokens) +
+                                  ") exceeds max_seq_len (" + std::to_string(max_seq) + ")");
+        return;
+    }
+
+    areq.sys_anchor_len = std::clamp<int>(anchor_len, 0, prompt_tokens);
+    areq.max_new_tokens = std::min<int>(tr.max_tokens, max_seq - prompt_tokens);
+    areq.sampling       = sctx.default_sampling;
+    tr.apply_sampling_overrides(areq.sampling);
+    if (rendered.effective_thinking_budget > 0) {
+        areq.sampling.thinking_budget    = rendered.effective_thinking_budget;
+        areq.sampling.think_end_token_id = sctx.tok->think_end_token_id();
+    }
+
+    const uint64_t rid_num    = g_req_counter.fetch_add(1, std::memory_order_relaxed);
+    const std::string msg_id  = sybila::anthropic::make_message_id(rid_num);
+    const std::string& model_name = sctx.opt.served_model_name;
+    const uint64_t tc_seed    = g_tool_seed.fetch_add(100, std::memory_order_relaxed);
+
+    std::fprintf(stderr,
+        "[sybila_server] req=%s /v1/messages stream=%d prio=%d grammar=%d anchor=%d prompt=%d max_new=%d temp=%.3f\n",
+        msg_id.c_str(), tr.stream ? 1 : 0, req_priority, areq.grammar ? 1 : 0,
+        areq.sys_anchor_len, prompt_tokens, areq.max_new_tokens, areq.sampling.temperature);
+
+    if (!tr.stream) {
+        auto parser = sctx.codec->create_stream_parser(
+            *sctx.tok, ropts, rendered.starts_in_thinking, tc_seed, tr.stop_sequences);
+        std::string reasoning, content;
+        sybila::GenerateResult res;
+
+        if (!tr.stop_sequences.empty()) {
+            auto q = std::make_shared<SseEventQueue>();
+            areq.on_token = [q](int, int32_t tid) -> bool { return q->push(0, tid, nullptr); };
+            auto fut = std::async(std::launch::async, [&sctx, req_copy = std::move(areq), q]() mutable {
+                auto r = sctx.engine.submit_and_wait(std::move(req_copy));
+                q->mark_done();
+                return r;
+            });
+            std::vector<SseTokenEvent> batch_evs;
+            while (q->pop_batch(batch_evs)) {
+                for (const auto& ev : batch_evs) {
+                    auto d = parser->push_token(ev.token_id, *sctx.tok);
+                    reasoning += d.reasoning_delta;
+                    content   += d.content_delta;
+                    if (parser->stopped_by_user_stop()) {
+                        q->cancel();
+                        break;
+                    }
+                }
+            }
+            res = fut.get();
+            auto fdlt = parser->finish();
+            reasoning += fdlt.reasoning_delta;
+            content   += fdlt.content_delta;
+        } else {
+            res = sctx.engine.submit_and_wait(std::move(areq));
+            const auto& toks = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
+            for (int32_t tid : toks) {
+                auto d = parser->push_token(tid, *sctx.tok);
+                reasoning += d.reasoning_delta;
+                content   += d.content_delta;
+            }
+            auto fdlt = parser->finish();
+            reasoning += fdlt.reasoning_delta;
+            content   += fdlt.content_delta;
+        }
+
+        const auto& toks   = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
+        const auto eng_fr  = res.finish_reasons.empty() ? sybila::FinishReason::kRunning : res.finish_reasons[0];
+        const auto& tcalls = parser->parsed_calls();
+        const int comp_tokens   = static_cast<int>(toks.size());
+        const int cached_tokens = std::max(0, res.prefix_cache_hit_tokens + res.cpu_arc_hit_tokens);
+
+        sybila::anthropic::MessagesResponseInput resp_in;
+        resp_in.id                = msg_id;
+        resp_in.model             = model_name;
+        resp_in.reasoning_content = std::move(reasoning);
+        resp_in.content           = std::move(content);
+        resp_in.tool_calls        = tcalls;
+        resp_in.stop_reason       = sybila::anthropic::map_stop_reason(
+            eng_fr, !tcalls.empty(), parser->stopped_by_user_stop());
+        if (parser->stopped_by_user_stop() && tr.stop_sequences.size() == 1) {
+            resp_in.stop_sequence = tr.stop_sequences[0];
+        }
+        resp_in.usage.input_tokens                = prompt_tokens;
+        resp_in.usage.output_tokens               = comp_tokens;
+        resp_in.usage.cache_read_input_tokens     = cached_tokens;
+        resp_in.usage.cache_creation_input_tokens =
+            tr.has_cache_control ? std::max(0, areq.sys_anchor_len - cached_tokens) : 0;
+
+        send_json_response(fd, 200, sybila::anthropic::build_messages_response_json(resp_in));
+        return;
+    }
+
+    // Anthropic SSE streaming
+    if (!send_sse_headers(fd)) return;
+    sybila::anthropic::AnthropicSseEncoder sse(msg_id, model_name, prompt_tokens, 0, 0);
+    if (!send_all(fd, sse.emit_message_start())) return;
+
+    auto q = std::make_shared<SseEventQueue>();
+    areq.on_token = [q](int, int32_t tid) -> bool { return q->push(0, tid, nullptr); };
+
+    auto fut = std::async(std::launch::async, [&sctx, req_copy = std::move(areq), q]() mutable {
+        auto r = sctx.engine.submit_and_wait(std::move(req_copy));
+        q->mark_done();
+        return r;
+    });
+
+    auto parser = sctx.codec->create_stream_parser(
+        *sctx.tok, ropts, rendered.starts_in_thinking, tc_seed, tr.stop_sequences);
+    std::vector<SseTokenEvent> batch_evs;
+    bool client_ok = true;
+
+    while (q->pop_batch(batch_evs)) {
+        for (const auto& ev : batch_evs) {
+            if (!client_ok) break;
+            auto d = parser->push_token(ev.token_id, *sctx.tok);
+            std::string frame = sse.push_delta(d);
+            if (!frame.empty() && !send_all(fd, frame)) {
+                client_ok = false;
+                q->cancel();
+                break;
+            }
+            if (parser->stopped_by_user_stop()) {
                 q->cancel();
                 break;
             }
         }
-        if (!client_ok || sm.stopped()) break;
+        if (!client_ok || parser->stopped_by_user_stop()) break;
     }
 
     auto res = fut.get();
     if (client_ok) {
-        std::string tail;
-        if (!sm.stopped()) {
-            std::string u = u8.flush();
-            if (!stop_strings.empty()) {
-                if (!u.empty()) tail += sm.push(u);
-                tail += sm.flush();
-            } else {
-                tail = std::move(u);
+        auto fin_delta = parser->finish();
+        std::string tail = sse.push_delta(fin_delta);
+        if (!tail.empty()) client_ok = send_all(fd, tail);
+    }
+    if (client_ok) {
+        const auto& toks  = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
+        const auto eng_fr = res.finish_reasons.empty() ? sybila::FinishReason::kRunning : res.finish_reasons[0];
+        const char* sr = sybila::anthropic::map_stop_reason(
+            eng_fr, parser->has_tool_calls(), parser->stopped_by_user_stop());
+        std::string_view matched_ss;
+        if (parser->stopped_by_user_stop() && tr.stop_sequences.size() == 1) {
+            matched_ss = tr.stop_sequences[0];
+        }
+        (void)send_all(fd, sse.finish(sr, static_cast<int>(toks.size()), matched_ss));
+    }
+}
+
+void handle_openai_responses(int fd, const HttpRequest& req, ServerContext& sctx) {
+    JsonValue root;
+    std::string jerr;
+    const std::string_view bv = req.body_view();
+    if (!sybila::json::parse(bv.data(), bv.size(), root, &jerr) || !root.is_object()) {
+        send_error_json(fd, 400, "Invalid JSON body: " + jerr);
+        return;
+    }
+
+    const int max_seq = sctx.engine.config().max_seq_len;
+    sybila::responses::TranslatedResponsesRequest tr;
+    std::string terr;
+    if (!sybila::responses::translate_responses_request(root, tr, terr, max_seq)) {
+        send_error_json(fd, 400, terr);
+        return;
+    }
+
+    sybila::proto::ChatRenderOptions ropts;
+    tr.fill_chat_render_options(sctx.manifest.family, ropts);
+
+    int req_priority = 0;
+    if (!parse_request_priority(root, req_priority, terr)) {
+        send_error_json(fd, 400, terr);
+        return;
+    }
+
+    sybila::AsyncRequest areq;
+    areq.stop_on_eos = true;
+    areq.priority    = req_priority;
+    areq.n           = 1;
+
+    if (!attach_optional_grammar(root, sctx, ropts, areq, terr)) {
+        send_error_json(fd, 400, terr);
+        return;
+    }
+
+    auto rendered = sctx.codec->render_conversation(tr.messages, *sctx.tok, ropts);
+    if (!rendered.ok) {
+        send_error_json(fd, 400, "Failed rendering conversation: " + rendered.error);
+        return;
+    }
+    areq.sys_anchor_len = rendered.sys_anchor_len;
+
+    if (!rendered.image_urls.empty()) {
+        if (rendered.image_urls.size() > 64) {
+            send_error_json(fd, 400, "Too many images in a single request (max 64)");
+            return;
+        }
+        std::string mm_err;
+        if (!sctx.vision.prepare_multimodal_prompt(
+                rendered.unexpanded_tokens, rendered.image_urls,
+                areq.prompt, areq.mm, &mm_err, /*allow_local_files=*/false)) {
+            sync_vision_cache_metrics(sctx);
+            send_error_json(fd, 400, mm_err);
+            return;
+        }
+        sync_vision_cache_metrics(sctx);
+    } else {
+        areq.prompt = std::move(rendered.unexpanded_tokens);
+    }
+
+    const int prompt_tokens = static_cast<int>(areq.prompt.size());
+    if (prompt_tokens <= 0 || prompt_tokens >= max_seq) {
+        send_error_json(fd, 400, "Prompt length (" + std::to_string(prompt_tokens) +
+                        ") exceeds max_seq_len (" + std::to_string(max_seq) + ")");
+        return;
+    }
+
+    areq.max_new_tokens = std::min<int>(tr.max_output_tokens, max_seq - prompt_tokens);
+    areq.sampling       = sctx.default_sampling;
+    tr.apply_sampling_overrides(areq.sampling);
+    if (rendered.effective_thinking_budget > 0) {
+        areq.sampling.thinking_budget    = rendered.effective_thinking_budget;
+        areq.sampling.think_end_token_id = sctx.tok->think_end_token_id();
+    }
+
+    const uint64_t rid_num     = g_req_counter.fetch_add(1, std::memory_order_relaxed);
+    const std::string resp_id  = sybila::responses::make_response_id(rid_num);
+    const int64_t created_at   = static_cast<int64_t>(std::time(nullptr));
+    const std::string& model_name = sctx.opt.served_model_name;
+    const uint64_t tc_seed     = g_tool_seed.fetch_add(100, std::memory_order_relaxed);
+
+    std::fprintf(stderr,
+        "[sybila_server] req=%s /v1/responses stream=%d prio=%d grammar=%d prompt=%d max_new=%d temp=%.3f\n",
+        resp_id.c_str(), tr.stream ? 1 : 0, req_priority, areq.grammar ? 1 : 0,
+        prompt_tokens, areq.max_new_tokens, areq.sampling.temperature);
+
+    if (!tr.stream) {
+        auto parser = sctx.codec->create_stream_parser(
+            *sctx.tok, ropts, rendered.starts_in_thinking, tc_seed, tr.stop_strings);
+        std::string reasoning, content;
+        sybila::GenerateResult res;
+
+        if (!tr.stop_strings.empty()) {
+            auto q = std::make_shared<SseEventQueue>();
+            areq.on_token = [q](int, int32_t tid) -> bool { return q->push(0, tid, nullptr); };
+            auto fut = std::async(std::launch::async, [&sctx, req_copy = std::move(areq), q]() mutable {
+                auto r = sctx.engine.submit_and_wait(std::move(req_copy));
+                q->mark_done();
+                return r;
+            });
+            std::vector<SseTokenEvent> batch_evs;
+            while (q->pop_batch(batch_evs)) {
+                for (const auto& ev : batch_evs) {
+                    auto d = parser->push_token(ev.token_id, *sctx.tok);
+                    reasoning += d.reasoning_delta;
+                    content   += d.content_delta;
+                    if (parser->stopped_by_user_stop()) {
+                        q->cancel();
+                        break;
+                    }
+                }
+            }
+            res = fut.get();
+            auto fdlt = parser->finish();
+            reasoning += fdlt.reasoning_delta;
+            content   += fdlt.content_delta;
+        } else {
+            res = sctx.engine.submit_and_wait(std::move(areq));
+            const auto& toks = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
+            for (int32_t tid : toks) {
+                auto d = parser->push_token(tid, *sctx.tok);
+                reasoning += d.reasoning_delta;
+                content   += d.content_delta;
+            }
+            auto fdlt = parser->finish();
+            reasoning += fdlt.reasoning_delta;
+            content   += fdlt.content_delta;
+        }
+
+        const auto& toks   = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
+        const auto eng_fr  = res.finish_reasons.empty() ? sybila::FinishReason::kRunning : res.finish_reasons[0];
+        const auto& tcalls = parser->parsed_calls();
+        const int comp_tokens   = static_cast<int>(toks.size());
+        const int cached_tokens = std::max(0, res.prefix_cache_hit_tokens + res.cpu_arc_hit_tokens);
+        const int reasoning_toks = reasoning.empty()
+            ? 0
+            : static_cast<int>(sctx.tok->encode(reasoning, false, false, false).size());
+
+        sybila::responses::ResponsesBuildInput bin;
+        bin.id                = resp_id;
+        bin.created_at        = created_at;
+        bin.model             = model_name;
+        bin.status            = sybila::responses::map_response_status(
+            eng_fr, !tcalls.empty(), parser->stopped_by_user_stop());
+        bin.reasoning_content = std::move(reasoning);
+        bin.content           = std::move(content);
+        bin.tool_calls        = tcalls;
+        bin.usage             = sybila::responses::ResponsesUsage{
+            prompt_tokens, cached_tokens, comp_tokens, reasoning_toks
+        };
+        send_json_response(fd, 200, sybila::responses::build_responses_json(bin));
+        return;
+    }
+
+    // OpenAI Responses SSE streaming
+    if (!send_sse_headers(fd)) return;
+    sybila::responses::ResponsesSseEncoder sse(resp_id, model_name, created_at);
+    if (!send_all(fd, sse.emit_created())) return;
+
+    auto q = std::make_shared<SseEventQueue>();
+    areq.on_token = [q](int, int32_t tid) -> bool { return q->push(0, tid, nullptr); };
+
+    auto fut = std::async(std::launch::async, [&sctx, req_copy = std::move(areq), q]() mutable {
+        auto r = sctx.engine.submit_and_wait(std::move(req_copy));
+        q->mark_done();
+        return r;
+    });
+
+    auto parser = sctx.codec->create_stream_parser(
+        *sctx.tok, ropts, rendered.starts_in_thinking, tc_seed, tr.stop_strings);
+    std::vector<SseTokenEvent> batch_evs;
+    std::string reasoning_accum;
+    bool client_ok = true;
+
+    while (q->pop_batch(batch_evs)) {
+        for (const auto& ev : batch_evs) {
+            if (!client_ok) break;
+            auto d = parser->push_token(ev.token_id, *sctx.tok);
+            reasoning_accum += d.reasoning_delta;
+            std::string frame = sse.push_delta(d);
+            if (!frame.empty() && !send_all(fd, frame)) {
+                client_ok = false;
+                q->cancel();
+                break;
+            }
+            if (parser->stopped_by_user_stop()) {
+                q->cancel();
+                break;
             }
         }
-        const auto& toks = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
-        const auto eng_fr = res.finish_reasons.empty() ? sybila::FinishReason::kRunning : res.finish_reasons[0];
-        const std::string fin = determine_finish_reason(eng_fr, toks, sctx.tok.get(), false, sm.stopped());
-        const int comp_tokens = static_cast<int>(toks.size());
-        (void)send_all(fd, build_text_sse_chunk(req_id, created, model_name, tail, fin.c_str(),
-                                                include_usage, prompt_tokens, comp_tokens));
-        (void)send_all(fd, "data: [DONE]\n\n");
+        if (!client_ok || parser->stopped_by_user_stop()) break;
+    }
+
+    auto res = fut.get();
+    if (client_ok) {
+        auto fin_delta = parser->finish();
+        reasoning_accum += fin_delta.reasoning_delta;
+        std::string tail = sse.push_delta(fin_delta);
+        if (!tail.empty()) client_ok = send_all(fd, tail);
+    }
+    if (client_ok) {
+        const auto& toks   = res.output_tokens.empty() ? std::vector<int32_t>{} : res.output_tokens[0];
+        const auto eng_fr  = res.finish_reasons.empty() ? sybila::FinishReason::kRunning : res.finish_reasons[0];
+        const int comp_tokens    = static_cast<int>(toks.size());
+        const int cached_tokens  = std::max(0, res.prefix_cache_hit_tokens + res.cpu_arc_hit_tokens);
+        const int reasoning_toks = reasoning_accum.empty()
+            ? 0
+            : static_cast<int>(sctx.tok->encode(reasoning_accum, false, false, false).size());
+        const char* status = sybila::responses::map_response_status(
+            eng_fr, parser->has_tool_calls(), parser->stopped_by_user_stop());
+        (void)send_all(fd, sse.finish(
+            sybila::responses::ResponsesUsage{prompt_tokens, cached_tokens, comp_tokens, reasoning_toks},
+            status));
     }
 }
 
@@ -1059,17 +1964,28 @@ void handle_connection(int fd, ServerContext& sctx) {
         return;
     }
 
+    const bool peer_local = is_local_or_uds_peer(fd, allow_scm_rights);
+    const bool is_authed  = check_server_auth(req.headers, sctx.opt.api_key);
+
     if (req.method == "GET" && req.path == "/health") {
-        const auto& c = sctx.engine.config();
-        const auto m  = sctx.engine.metrics();
-        std::string b = "{\"status\":\"ok\",\"family\":" +
-            json_quote(sybila::model_family_name(sctx.manifest.family)) +
+        const auto& c       = sctx.engine.config();
+        const auto m        = sctx.engine.metrics();
+        const int sleep_lvl = sctx.engine.sleep_level();
+        const bool sleeping = (sleep_lvl > 0);
+        std::string b = "{\"status\":" + json_quote(sleeping ? "sleeping" : "ok") +
+            ",\"sleeping\":" + (sleeping ? "true" : "false") +
+            ",\"sleep_level\":" + std::to_string(sleep_lvl) +
+            ",\"family\":" + json_quote(sybila::model_family_name(sctx.manifest.family)) +
             ",\"tokenizer\":" + json_quote(sybila::tokenizer_kind_name(sctx.manifest.tokenizer_kind)) +
             ",\"model\":" + json_quote(sctx.opt.served_model_name) +
             ",\"preset\":" + json_quote(sctx.opt.preset_name) +
             ",\"pp\":" + std::to_string(sctx.opt.pp_size) +
             ",\"tp\":" + std::to_string(c.tp_size) +
+            ",\"ep\":" + std::to_string(c.ep_size) +
             ",\"spec_k\":" + std::to_string(c.spec_k) +
+            ",\"sliding_k\":" + (c.enable_sliding_k ? "true" : "false") +
+            ",\"ngram_spec\":" + (c.enable_ngram_spec ? "true" : "false") +
+            ",\"grammar\":" + (sctx.vocab_index.is_built() ? "true" : "false") +
             ",\"max_seq_len\":" + std::to_string(c.max_seq_len) +
             ",\"vision\":" + (sctx.vision.is_loaded() ? "true" : "false") +
             ",\"default_temperature\":" + fmt_json_float(sctx.default_sampling.temperature) +
@@ -1086,9 +2002,32 @@ void handle_connection(int fd, ServerContext& sctx) {
         return;
     }
 
+    // Prometheus / OpenMetrics scrape endpoint (loopback/AF_UNIX OR authenticated Bearer/x-api-key)
+    if (req.method == "GET" && req.path == "/metrics") {
+        if (!peer_local && !is_authed) {
+            send_error_json(fd, 401, "Invalid or missing API key", "authentication_error");
+            ::close(fd);
+            return;
+        }
+        sync_vision_cache_metrics(sctx);
+        const auto snap = sctx.engine.metrics();
+        const std::string prom = sctx.engine.metrics_registry().render_prometheus(
+            sctx.opt.served_model_name,
+            sybila::model_family_name(sctx.manifest.family),
+            snap,
+            sctx.engine.sleep_level());
+        send_text_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", prom);
+        ::close(fd);
+        return;
+    }
+
     // AUTH CHECK STRICTLY BEFORE READING REQUEST BODY OR MAPPING SCM_RIGHTS MEMFD!
-    if (!check_bearer_auth(req.headers, sctx.opt.api_key)) {
-        send_error_json(fd, 401, "Invalid or missing Bearer API key", "authentication_error");
+    if (!is_authed) {
+        if (req.path == "/v1/messages") {
+            send_anthropic_error_json(fd, 401, "authentication_error", "Invalid or missing API key");
+        } else {
+            send_error_json(fd, 401, "Invalid or missing API key", "authentication_error");
+        }
         ::close(fd);
         return;
     }
@@ -1099,15 +2038,76 @@ void handle_connection(int fd, ServerContext& sctx) {
             ",\"object\":\"model\",\"created\":" + std::to_string(sctx.boot_ts) +
             ",\"owned_by\":\"sybila_core\"}]}";
         send_json_response(fd, 200, b);
-    } else if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions")) {
+    } else if (req.method == "POST" && req.path == "/admin/sleep") {
+        if (!peer_local) {
+            send_error_json(fd, 403, "Admin endpoints are restricted to localhost loopback or AF_UNIX", "permission_error");
+            ::close(fd);
+            return;
+        }
+        int level = 1;
+        if (const auto lvl_opt = parse_query_string_param(req.target, "level"); lvl_opt.has_value() && !lvl_opt->empty()) {
+            if (*lvl_opt == "1") level = 1;
+            else if (*lvl_opt == "2") level = 2;
+            else {
+                send_error_json(fd, 400, "Invalid ?level=<1|2> query parameter");
+                ::close(fd);
+                return;
+            }
+        }
+        if (!sctx.engine.sleep(level)) {
+            send_error_json(fd, 500, "Engine sleep failed", "server_error");
+        } else {
+            send_json_response(fd, 200,
+                "{\"status\":\"sleeping\",\"sleep_level\":" + std::to_string(sctx.engine.sleep_level()) + "}");
+        }
+    } else if (req.method == "POST" && req.path == "/admin/wake_up") {
+        if (!peer_local) {
+            send_error_json(fd, 403, "Admin endpoints are restricted to localhost loopback or AF_UNIX", "permission_error");
+            ::close(fd);
+            return;
+        }
+        if (!sctx.engine.wake_up()) {
+            send_error_json(fd, 500, "Engine wake_up failed", "server_error");
+        } else {
+            send_json_response(fd, 200, "{\"status\":\"awake\",\"sleep_level\":0}");
+        }
+    } else if (req.method == "POST" && (req.path == "/tokenize" || req.path == "/detokenize")) {
         if (!read_http_body(fd, req, allow_scm_rights, raw_hdr_buf, body_start, rx_body_fd,
                             is_chunked, clen, err_status, err_msg)) {
             send_error_json(fd, err_status, err_msg);
             ::close(fd);
             return;
         }
-        if (req.path == "/v1/chat/completions") handle_chat_completions(fd, req, sctx);
-        else handle_completions(fd, req, sctx);
+        if (req.path == "/tokenize") handle_tokenize(fd, req, sctx);
+        else handle_detokenize(fd, req, sctx);
+    } else if (req.method == "POST" &&
+               (req.path == "/v1/chat/completions" || req.path == "/v1/completions" ||
+                req.path == "/v1/messages" || req.path == "/v1/responses")) {
+        if (sctx.engine.is_sleeping()) {
+            if (req.path == "/v1/messages") {
+                send_anthropic_error_json(fd, 503, "overloaded_error",
+                                          "Worker is sleeping; call /admin/wake_up");
+            } else {
+                send_error_json(fd, 503, "Worker is sleeping; call /admin/wake_up",
+                                "service_unavailable_error");
+            }
+            ::close(fd);
+            return;
+        }
+        if (!read_http_body(fd, req, allow_scm_rights, raw_hdr_buf, body_start, rx_body_fd,
+                            is_chunked, clen, err_status, err_msg)) {
+            if (req.path == "/v1/messages") {
+                send_anthropic_error_json(fd, err_status, "invalid_request_error", err_msg);
+            } else {
+                send_error_json(fd, err_status, err_msg);
+            }
+            ::close(fd);
+            return;
+        }
+        if (req.path == "/v1/chat/completions")      handle_chat_completions(fd, req, sctx);
+        else if (req.path == "/v1/completions")      handle_completions(fd, req, sctx);
+        else if (req.path == "/v1/messages")         handle_anthropic_messages(fd, req, sctx);
+        else                                         handle_openai_responses(fd, req, sctx);
     } else {
         send_error_json(fd, 404, "Endpoint not found");
     }
@@ -1253,6 +2253,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[sybila_server] ERROR: Unsupported model family for chat codec\n");
         return 1;
     }
+    if (sctx.opt.enable_grammar) {
+        const auto gt0 = std::chrono::steady_clock::now();
+        if (sctx.vocab_index.build(*sctx.tok, sctx.manifest.vocab_size)) {
+            const double gms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - gt0).count();
+            std::fprintf(stderr,
+                "[sybila_server] Built grammar VocabIndex (vocab=%d, trie_nodes=%zu, %.1f ms)\n",
+                sctx.vocab_index.vocab_size(), sctx.vocab_index.trie_node_count(), gms);
+        } else {
+            std::fprintf(stderr, "[sybila_server] WARNING: VocabIndex build failed; constrained decoding disabled\n");
+        }
+    }
 
     // 3. Configure EngineConfig with sequential/explicit GPU selection (PP x TP <= 8)
     sybila::EngineConfig cfg;
@@ -1260,35 +2272,40 @@ int main(int argc, char** argv) {
     cfg.opt_dir        = sctx.opt.opt_dir;
     cfg.kernel_backend = sctx.opt.kernel_backend;
     cfg.tp_size        = sctx.opt.tp_size;
-    cfg.pp_size   = sctx.opt.pp_size;
+    cfg.pp_size        = sctx.opt.pp_size;
+    cfg.ep_size        = sctx.opt.ep_size;
     const int total_ranks = cfg.total_ranks();
     if (!select_safe_default_devices(total_ranks, dev_cnt, sctx.opt.devices, cfg.device_ids, &err)) {
         std::fprintf(stderr, "[sybila_server] ERROR: %s\n", err.c_str());
         return 1;
     }
-    cfg.max_batch_size        = sctx.opt.max_batch_size;
-    cfg.max_seq_len           = sctx.opt.max_seq_len;
-    cfg.kv_pool_tokens        = sctx.opt.kv_pool_tokens;
-    cfg.prefill_chunk_size    = sctx.opt.prefill_chunk_size;
-    cfg.max_batched_tokens    = std::max(sctx.opt.prefill_chunk_size, cfg.max_batch_size * (sybila::kMaxSpecK + 1));
-    cfg.prefix_cache_slots    = sctx.opt.prefix_cache_slots;
-    cfg.cpu_offload_bytes     = sctx.opt.cpu_offload_bytes;
-    cfg.spec_k                = sctx.opt.spec_k;
-    cfg.load_spec             = sctx.opt.load_spec;
-    cfg.load_ple              = sctx.opt.load_ple;
-    cfg.ple_on_host           = sctx.opt.ple_on_host;
-    cfg.load_engram           = sctx.opt.load_engram;
-    cfg.load_vision           = false; // external VisionFrontend initialized BEFORE engine.init()!
-    cfg.kv_quant              = sctx.opt.kv_quant;
-    cfg.idx_fp8               = sctx.opt.idx_fp8;
-    cfg.use_mxfp8_decode      = sctx.opt.use_mxfp8_decode;
-    cfg.enable_short_bypass   = sctx.opt.enable_short_bypass;
-    cfg.enable_hipgraph       = sctx.opt.enable_hipgraph;
-    cfg.enable_dual_stream    = sctx.opt.enable_dual_stream;
-    cfg.enable_track_a_cumask = sctx.opt.enable_track_a_cumask;
-    cfg.track_a_main_cus      = sctx.opt.track_a_main_cus;
-    cfg.enable_hsaco          = sctx.opt.enable_hsaco;
-    cfg.burst_steps           = sctx.opt.burst_steps;
+    cfg.max_batch_size         = sctx.opt.max_batch_size;
+    cfg.max_seq_len            = sctx.opt.max_seq_len;
+    cfg.kv_pool_tokens         = sctx.opt.kv_pool_tokens;
+    cfg.prefill_chunk_size     = sctx.opt.prefill_chunk_size;
+    cfg.max_batched_tokens     = std::max(sctx.opt.prefill_chunk_size, cfg.max_batch_size * (sybila::kMaxSpecK + 1));
+    cfg.prefix_cache_slots     = sctx.opt.prefix_cache_slots;
+    cfg.cpu_offload_bytes      = sctx.opt.cpu_offload_bytes;
+    cfg.spec_k                 = sctx.opt.spec_k;
+    cfg.load_spec              = sctx.opt.load_spec;
+    cfg.load_ple               = sctx.opt.load_ple;
+    cfg.ple_on_host            = sctx.opt.ple_on_host;
+    cfg.load_engram            = sctx.opt.load_engram;
+    cfg.load_vision            = false; // external VisionFrontend initialized BEFORE engine.init()!
+    cfg.kv_quant               = sctx.opt.kv_quant;
+    cfg.idx_fp8                = sctx.opt.idx_fp8;
+    cfg.use_mxfp8_decode       = sctx.opt.use_mxfp8_decode;
+    cfg.enable_short_bypass    = sctx.opt.enable_short_bypass;
+    cfg.enable_hipgraph        = sctx.opt.enable_hipgraph;
+    cfg.enable_dual_stream     = sctx.opt.enable_dual_stream;
+    cfg.enable_track_a_cumask  = sctx.opt.enable_track_a_cumask;
+    cfg.track_a_main_cus       = sctx.opt.track_a_main_cus;
+    cfg.enable_hsaco           = sctx.opt.enable_hsaco;
+    cfg.enable_sliding_k       = sctx.opt.enable_sliding_k;
+    cfg.enable_ngram_spec      = sctx.opt.enable_ngram_spec;
+    cfg.ngram_spec_k           = sctx.opt.ngram_spec_k;
+    cfg.adaptive_prefill_chunk = sctx.opt.adaptive_prefill_chunk;
+    cfg.burst_steps            = sctx.opt.burst_steps;
 
     // 4. PRE-ALLOCATE Vision weights + VisionScratch BEFORE engine.init() (Audit Fix Q10!)
     if (sctx.opt.load_vision && sctx.manifest.has_vision) {
@@ -1298,12 +2315,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 5. Initialize SybilaEngine & start continuous batching scheduler
+    // 5. Initialize SybilaEngine, attach tokenizer & start continuous batching scheduler
     if (!sctx.engine.init(cfg)) {
         std::fprintf(stderr, "[sybila_server] ERROR: SybilaEngine::init failed!\n");
         sctx.vision.shutdown();
         return 1;
     }
+    sctx.engine.set_tokenizer(sctx.tok.get());
     sctx.engine.start_scheduler();
 
     // 6. Bind & serve OpenAI HTTP/SSE (AF_UNIX 0600 with 0 TCP ports, or TCP AF_INET)
@@ -1410,14 +2428,16 @@ int main(int argc, char** argv) {
 
     HttpWorkerPool pool(sctx.opt.http_workers, sctx);
     std::fprintf(stderr,
-        "[sybila_server] Listening on %s (preset=%s, family=%s, model=%s, PP=%d, TP=%d, spec_k=%d, vision=%s, auth=%s, default_sampling[%s]: temp=%.3f top_p=%.3f top_k=%d min_p=%.4f)\n",
+        "[sybila_server] Listening on %s (preset=%s, family=%s, model=%s, PP=%d, TP=%d, EP=%d, spec_k=%d, sliding_k=%d, ngram=%d, grammar=%s, vision=%s, auth=%s, default_sampling[%s]: temp=%.3f top_p=%.3f top_k=%d min_p=%.4f)\n",
         listen_endpoint.c_str(),
         sctx.opt.preset_name.empty() ? "custom" : sctx.opt.preset_name.c_str(),
         sybila::model_family_name(sctx.manifest.family),
         sctx.opt.served_model_name.c_str(),
-        sctx.opt.pp_size, cfg.tp_size, sctx.engine.config().spec_k,
+        sctx.opt.pp_size, cfg.tp_size, cfg.ep_size, sctx.engine.config().spec_k,
+        cfg.enable_sliding_k ? 1 : 0, cfg.enable_ngram_spec ? 1 : 0,
+        sctx.vocab_index.is_built() ? "on" : "off",
         sctx.vision.is_loaded() ? "on" : "off",
-        sctx.opt.api_key.empty() ? "open" : "bearer",
+        sctx.opt.api_key.empty() ? "open" : "bearer+x-api-key",
         sctx.default_sampling_from_gen_cfg ? "generation_config.json" : "family",
         sctx.default_sampling.temperature, sctx.default_sampling.top_p,
         sctx.default_sampling.top_k, sctx.default_sampling.min_p);

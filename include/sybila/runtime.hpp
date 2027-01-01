@@ -230,6 +230,20 @@ struct CommonScratchArena {
     int32_t*                sampling_emitted_ids  = nullptr; // Rank 0 finegrained UVA: [max_dec_toks]
     int32_t*                sampling_num_accepted = nullptr; // Rank 0 finegrained UVA: [max_reqs]
     int32_t*                sampling_draft_preds  = nullptr; // Rank 0 finegrained UVA: [max_reqs]
+
+    // Constrained Decoding Bitmask, Logit Bias & Logprobs Staging (last_stage_root / Rank 0)
+    // Allocated in GpuContext::alloc_root_staging_buffers(), freed cleanly in shutdown() & sleep()!
+    void*     root_staging_base      = nullptr; // contiguous device block owning the 8 pointers below
+    int       bitmask_words          = 0;       // (vocab_size + 31) / 32
+    uint32_t* vocab_bitmask_dev      = nullptr; // [max_reqs * bitmask_words], init all-0xFFFFFFFFu
+    uint32_t* vocab_bitmask_host     = nullptr; // host-pinned mirror [max_reqs * bitmask_words]
+    int32_t*  logit_bias_ids_dev     = nullptr; // [max_reqs * 256]
+    float*    logit_bias_vals_dev    = nullptr; // [max_reqs * 256]
+    int32_t*  logit_bias_counts_dev  = nullptr; // [max_reqs]
+    int32_t*  logprob_chosen_ids_dev = nullptr; // [max_dec_toks]
+    float*    chosen_logprobs_dev    = nullptr; // [max_dec_toks]
+    int32_t*  top_logprob_ids_dev    = nullptr; // [max_dec_toks * 20]
+    float*    top_logprob_vals_dev   = nullptr; // [max_dec_toks * 20]
 };
 
 // ============================================================================
@@ -237,6 +251,9 @@ struct CommonScratchArena {
 // ============================================================================
 
 struct GpuContext {
+    static constexpr int max_logit_bias_per_req = 256;
+    static constexpr int max_top_logprobs       = 20;
+
     EngineConfig  cfg;
     ModelManifest manifest;
     int           tp_size     = 2; // intra-stage tensor parallel degree
@@ -296,6 +313,11 @@ struct GpuContext {
               int pp_act_dim = 0);
 
     void shutdown();
+
+    // Allocate / free last_stage_root (Rank 0) bitmask, logit_bias, and logprobs staging buffers.
+    // Idempotent: called automatically in init()/shutdown() and by SybilaEngine::sleep()/wake_up().
+    bool alloc_root_staging_buffers();
+    void free_root_staging_buffers();
 
     void parallel_for_ranks(const std::function<void(int rank)>& fn);
     void parallel_for_stage(int stage, const std::function<void(int rank)>& fn);

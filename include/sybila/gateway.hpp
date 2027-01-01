@@ -65,6 +65,87 @@ inline bool check_bearer_auth(
     return secure_equals(std::string_view(it->second.data() + b, e - b), expected_api_key);
 }
 
+// Accepts EITHER `Authorization: Bearer <key>` OR Anthropic `x-api-key: <key>` (both constant-time!)
+inline bool check_gateway_auth(
+    const std::unordered_map<std::string, std::string>& headers,
+    std::string_view expected_api_key) noexcept
+{
+    if (expected_api_key.empty()) return true;
+    const bool bearer_ok = check_bearer_auth(headers, expected_api_key);
+    bool xkey_ok = false;
+    if (auto it = headers.find("x-api-key"); it != headers.end()) {
+        std::string_view val = it->second;
+        size_t b = 0;
+        size_t e = val.size();
+        while (b < e && std::isspace(static_cast<unsigned char>(val[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(val[e - 1]))) --e;
+        xkey_ok = secure_equals(val.substr(b, e - b), expected_api_key);
+    }
+    return bearer_ok || xkey_ok;
+}
+
+// Strict inference route allowlist (never arbitrary /v1/* proxy!)
+inline bool is_allowed_inference_route(std::string_view method, std::string_view path) noexcept {
+    if (method != "POST") return false;
+    return path == "/v1/chat/completions" ||
+           path == "/v1/completions" ||
+           path == "/v1/messages" ||
+           path == "/v1/responses" ||
+           path == "/tokenize" ||
+           path == "/detokenize";
+}
+
+// Safe query parameter parser for `/admin/sleep?worker=foo&level=1` (rejects CTL bytes)
+inline std::optional<std::string> parse_query_param(std::string_view target, std::string_view key) {
+    if (key.empty()) return std::nullopt;
+    const size_t q = target.find('?');
+    if (q == std::string_view::npos) return std::nullopt;
+    std::string_view qs = target.substr(q + 1);
+
+    auto hex_nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+
+    size_t pos = 0;
+    while (pos <= qs.size()) {
+        const size_t amp = qs.find('&', pos);
+        const std::string_view pair = (amp == std::string_view::npos)
+            ? qs.substr(pos)
+            : qs.substr(pos, amp - pos);
+        if (!pair.empty()) {
+            const size_t eq = pair.find('=');
+            const std::string_view k = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
+            if (k == key) {
+                if (eq == std::string_view::npos) return std::string{};
+                const std::string_view raw_v = pair.substr(eq + 1);
+                std::string decoded;
+                decoded.reserve(raw_v.size());
+                for (size_t i = 0; i < raw_v.size(); ++i) {
+                    unsigned char c = static_cast<unsigned char>(raw_v[i]);
+                    if (c == '%' && i + 2 < raw_v.size()) {
+                        const int hi = hex_nibble(raw_v[i + 1]);
+                        const int lo = hex_nibble(raw_v[i + 2]);
+                        if (hi < 0 || lo < 0) return std::nullopt;
+                        c = static_cast<unsigned char>((hi << 4) | lo);
+                        i += 2;
+                    } else if (c == '%') {
+                        return std::nullopt;
+                    }
+                    if (c < 0x20u || c == 0x7Fu) return std::nullopt;
+                    decoded.push_back(static_cast<char>(c));
+                }
+                return decoded;
+            }
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+    return std::nullopt;
+}
+
 inline std::string json_quote(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 2);
@@ -137,6 +218,10 @@ struct WorkerSpec {
     std::string              log_file;       // defaults to /tmp/sybila_worker_<name>.log
     std::vector<std::string> extra_args;
 
+    // Optional auto-sleep / wake orchestration
+    int                      idle_sleep_sec = 0; // 0 = disabled; >0 = auto-sleep after N idle seconds
+    int                      sleep_level    = 1; // 1 = host RAM offload (fast wake), 2 = drop weights
+
     bool is_unix() const noexcept {
         return !unix_socket.empty();
     }
@@ -148,20 +233,22 @@ struct WorkerSpec {
 };
 
 struct GatewayConfig {
-    std::string             host               = "0.0.0.0";
-    int                     port               = 8080;
+    std::string             host                 = "0.0.0.0";
+    int                     port                 = 8080;
     std::string             api_key;
     std::string             api_key_file;
     std::string             default_model;
     std::string             config_path;
-    std::string             worker_binary;     // default sybila_server binary for spawned workers
-    std::string             socket_dir         = "/tmp/sybila"; // default dir for auto-assigned AF_UNIX sockets
-    size_t                  shm_threshold_bytes = 64ULL * 1024ULL; // >=64 KiB bodies use zero-copy memfd+SCM_RIGHTS over AF_UNIX (0=off)
-    int                     http_workers       = 64;
-    int                     health_interval_ms = 2000;
-    int                     connect_timeout_ms = 3000;
-    bool                    spawn_all          = false;
-    bool                    verbose            = false;
+    std::string             worker_binary;       // default sybila_server binary for spawned workers
+    std::string             socket_dir           = "/tmp/sybila"; // default dir for auto-assigned AF_UNIX sockets
+    size_t                  shm_threshold_bytes  = 64ULL * 1024ULL; // >=64 KiB bodies use zero-copy memfd+SCM_RIGHTS over AF_UNIX (0=off)
+    int                     http_workers         = 64;
+    int                     health_interval_ms   = 2000;
+    int                     connect_timeout_ms   = 3000;
+    bool                    prefix_aware_routing = true;
+    int                     prefix_imbalance_cap = 2;
+    bool                    spawn_all            = false;
+    bool                    verbose              = false;
     std::vector<WorkerSpec> workers;
 };
 
@@ -172,6 +259,9 @@ struct WorkerStatusView {
     std::string              host;
     int                      port            = 0;
     bool                     healthy         = false;
+    bool                     sleeping        = false;
+    int                      sleep_level     = 0;
+    int64_t                  last_used_ts    = 0;
     bool                     spawned         = false;
     int                      pid             = -1;
     int64_t                  created_ts      = 0;
@@ -413,6 +503,401 @@ inline std::optional<std::string> extract_json_model_field(std::string_view body
 }
 
 // ============================================================================
+// Zero-DOM Prefix Hash Extractor (< 5 us even on multi-MiB bodies!)
+// & Rendezvous Bounded-Load Consistent Routing (P0 #4)
+// ============================================================================
+
+inline uint64_t splitmix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+inline uint64_t rendezvous_score(std::string_view worker_name, uint64_t prefix_hash) noexcept {
+    uint64_t h = 14695981039346656037ULL ^ prefix_hash;
+    for (unsigned char c : worker_name) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return splitmix64(h ^ (prefix_hash * 0x9e3779b97f4a7c15ULL));
+}
+
+namespace detail {
+
+enum class BoundedSkipStatus : uint8_t { kOk, kBudgetExhausted, kInvalid };
+
+struct PrefixHasher {
+    static constexpr size_t kMaxHashBytes = 1024ULL;
+    uint64_t h            = 14695981039346656037ULL; // FNV-1a 64-bit
+    size_t   hashed_bytes = 0;
+
+    void feed(unsigned char c) noexcept {
+        if (hashed_bytes >= kMaxHashBytes) return;
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+        ++hashed_bytes;
+    }
+
+    void feed_sep() noexcept {
+        if (hashed_bytes == 0 || hashed_bytes >= kMaxHashBytes) return;
+        h ^= 0x1FULL;
+        h *= 1099511628211ULL;
+    }
+
+    bool full() const noexcept { return hashed_bytes >= kMaxHashBytes; }
+
+    uint64_t finalize() const noexcept {
+        if (hashed_bytes == 0) return 0ULL;
+        const uint64_t out = splitmix64(h ^ static_cast<uint64_t>(hashed_bytes));
+        return out == 0ULL ? 1ULL : out;
+    }
+};
+
+inline BoundedSkipStatus skip_json_string_bounded(
+    std::string_view s, size_t& pos, size_t& budget) noexcept
+{
+    if (pos >= s.size() || s[pos] != '"') return BoundedSkipStatus::kInvalid;
+    ++pos;
+    if (budget == 0) return BoundedSkipStatus::kBudgetExhausted;
+    --budget;
+    while (pos < s.size()) {
+        if (budget == 0) return BoundedSkipStatus::kBudgetExhausted;
+        const unsigned char c = static_cast<unsigned char>(s[pos++]);
+        --budget;
+        if (c == '"') return BoundedSkipStatus::kOk;
+        if (c < 0x20u) return BoundedSkipStatus::kInvalid;
+        if (c == '\\') {
+            if (pos >= s.size()) return BoundedSkipStatus::kInvalid;
+            if (budget == 0) return BoundedSkipStatus::kBudgetExhausted;
+            ++pos;
+            --budget;
+        }
+    }
+    return BoundedSkipStatus::kInvalid;
+}
+
+inline BoundedSkipStatus skip_json_value_bounded(
+    std::string_view s, size_t& pos, size_t& budget) noexcept
+{
+    skip_json_ws(s, pos);
+    if (pos >= s.size()) return BoundedSkipStatus::kInvalid;
+    const char c = s[pos];
+    if (c == '"') return skip_json_string_bounded(s, pos, budget);
+    if (c == '{' || c == '[') {
+        char stack[128];
+        int depth = 0;
+        while (pos < s.size()) {
+            if (budget == 0) return BoundedSkipStatus::kBudgetExhausted;
+            const char ch = s[pos];
+            if (ch == '"') {
+                const auto st = skip_json_string_bounded(s, pos, budget);
+                if (st != BoundedSkipStatus::kOk) return st;
+                continue;
+            }
+            if (ch == '{' || ch == '[') {
+                if (depth >= 128) return BoundedSkipStatus::kInvalid;
+                stack[depth++] = (ch == '{') ? '}' : ']';
+            } else if (ch == '}' || ch == ']') {
+                if (depth <= 0 || stack[depth - 1] != ch) return BoundedSkipStatus::kInvalid;
+                --depth;
+                ++pos;
+                --budget;
+                if (depth == 0) return BoundedSkipStatus::kOk;
+                continue;
+            }
+            ++pos;
+            --budget;
+        }
+        return BoundedSkipStatus::kInvalid;
+    }
+    const size_t start = pos;
+    while (pos < s.size()) {
+        if (budget == 0) return BoundedSkipStatus::kBudgetExhausted;
+        const char ch = s[pos];
+        if (ch == ',' || ch == '}' || ch == ']' ||
+            ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            return (pos > start) ? BoundedSkipStatus::kOk : BoundedSkipStatus::kInvalid;
+        }
+        ++pos;
+        --budget;
+    }
+    return (pos > start) ? BoundedSkipStatus::kOk : BoundedSkipStatus::kInvalid;
+}
+
+inline bool hash_json_string_prefix(
+    std::string_view s, size_t& pos, PrefixHasher& hs, size_t& budget) noexcept
+{
+    if (pos >= s.size() || s[pos] != '"') return false;
+    ++pos;
+    if (budget > 0) --budget;
+    auto is_hex = [](char c) noexcept -> bool {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    };
+    while (pos < s.size()) {
+        if (hs.full()) return true;
+        if (budget == 0) return hs.hashed_bytes > 0;
+        const unsigned char uc = static_cast<unsigned char>(s[pos++]);
+        --budget;
+        if (uc == '"') return true;
+        if (uc < 0x20u) return false;
+        if (uc == '\\') {
+            if (pos >= s.size()) return false;
+            const char e = s[pos++];
+            if (budget > 0) --budget;
+            switch (e) {
+                case '"':  hs.feed('"');  break;
+                case '\\': hs.feed('\\'); break;
+                case '/':  hs.feed('/');  break;
+                case 'b':  hs.feed('\b'); break;
+                case 'f':  hs.feed('\f'); break;
+                case 'n':  hs.feed('\n'); break;
+                case 'r':  hs.feed('\r'); break;
+                case 't':  hs.feed('\t'); break;
+                case 'u': {
+                    if (pos + 4 > s.size()) return false;
+                    for (int k = 0; k < 4; ++k) {
+                        if (!is_hex(s[pos + static_cast<size_t>(k)])) return false;
+                    }
+                    hs.feed('\\');
+                    hs.feed('u');
+                    for (int k = 0; k < 4; ++k) {
+                        hs.feed(static_cast<unsigned char>(s[pos++]));
+                        if (budget > 0) --budget;
+                    }
+                    break;
+                }
+                default: return false;
+            }
+        } else {
+            hs.feed(uc);
+        }
+        if (hs.full()) return true;
+    }
+    return false; // unterminated string
+}
+
+// Zero-alloc iterative JSON value prefix hasher (max depth 32, max 1024 hashed bytes, max 8 KiB raw scan)
+inline bool hash_json_value_prefix(
+    std::string_view s, size_t pos, bool first_array_elem_only, PrefixHasher& hs) noexcept
+{
+    size_t budget = 8192ULL;
+    skip_json_ws(s, pos);
+    if (pos >= s.size()) return false;
+
+    if (s[pos] == '"') {
+        return hash_json_string_prefix(s, pos, hs, budget);
+    }
+    if (s[pos] != '{' && s[pos] != '[') {
+        // Primitive (null/bool/number): valid JSON but yields 0 prefix text bytes
+        const auto st = skip_json_value_bounded(s, pos, budget);
+        return st == BoundedSkipStatus::kOk;
+    }
+
+    enum class FrameStep : uint8_t {
+        kObjKeyOrEnd,
+        kObjKey,
+        kObjVal,
+        kObjCommaOrEnd,
+        kArrValOrEnd,
+        kArrVal,
+        kArrCommaOrEnd
+    };
+    struct Frame {
+        FrameStep step;
+        bool      first_only;
+    };
+
+    Frame stack[32];
+    int depth = 0;
+    const bool root_is_obj = (s[pos] == '{');
+    ++pos;
+    stack[depth++] = Frame{
+        root_is_obj ? FrameStep::kObjKeyOrEnd : FrameStep::kArrValOrEnd,
+        (!root_is_obj && first_array_elem_only)
+    };
+
+    while (depth > 0) {
+        if (hs.full()) return true;
+        if (budget == 0) return hs.hashed_bytes > 0;
+        skip_json_ws(s, pos);
+        if (pos >= s.size()) return false;
+
+        Frame& f = stack[depth - 1];
+        switch (f.step) {
+            case FrameStep::kObjKeyOrEnd:
+                if (s[pos] == '}') { ++pos; --depth; break; }
+                [[fallthrough]];
+            case FrameStep::kObjKey: {
+                if (s[pos] != '"') return false;
+                const auto ks = skip_json_string_bounded(s, pos, budget);
+                if (ks == BoundedSkipStatus::kInvalid) return false;
+                if (ks == BoundedSkipStatus::kBudgetExhausted) return hs.hashed_bytes > 0;
+                skip_json_ws(s, pos);
+                if (pos >= s.size() || s[pos] != ':') return false;
+                ++pos;
+                if (budget > 0) --budget;
+                f.step = FrameStep::kObjVal;
+                break;
+            }
+            case FrameStep::kArrValOrEnd:
+                if (s[pos] == ']') { ++pos; --depth; break; }
+                [[fallthrough]];
+            case FrameStep::kArrVal:
+            case FrameStep::kObjVal: {
+                const bool in_obj = (f.step == FrameStep::kObjVal);
+                f.step = in_obj ? FrameStep::kObjCommaOrEnd : FrameStep::kArrCommaOrEnd;
+                const char ch = s[pos];
+                if (ch == '"') {
+                    hs.feed_sep();
+                    if (!hash_json_string_prefix(s, pos, hs, budget)) return false;
+                    if (hs.full()) return true;
+                } else if (ch == '{' || ch == '[') {
+                    if (depth >= 32) return false;
+                    ++pos;
+                    if (budget > 0) --budget;
+                    stack[depth++] = Frame{
+                        (ch == '{') ? FrameStep::kObjKeyOrEnd : FrameStep::kArrValOrEnd,
+                        false
+                    };
+                } else {
+                    const auto ps = skip_json_value_bounded(s, pos, budget);
+                    if (ps == BoundedSkipStatus::kInvalid) return false;
+                    if (ps == BoundedSkipStatus::kBudgetExhausted) return hs.hashed_bytes > 0;
+                }
+                break;
+            }
+            case FrameStep::kObjCommaOrEnd:
+                if (s[pos] == ',') {
+                    ++pos;
+                    if (budget > 0) --budget;
+                    f.step = FrameStep::kObjKey;
+                } else if (s[pos] == '}') {
+                    ++pos;
+                    if (budget > 0) --budget;
+                    --depth;
+                } else {
+                    return false;
+                }
+                break;
+            case FrameStep::kArrCommaOrEnd:
+                if (s[pos] == ',') {
+                    if (f.first_only && hs.hashed_bytes > 0) return true;
+                    ++pos;
+                    if (budget > 0) --budget;
+                    f.step = FrameStep::kArrVal;
+                } else if (s[pos] == ']') {
+                    ++pos;
+                    if (budget > 0) --budget;
+                    --depth;
+                } else {
+                    return false;
+                }
+                break;
+        }
+    }
+    return true;
+}
+
+} // namespace detail
+
+// Zero-DOM fast top-level prefix hash extractor (< 5 us even on multi-MiB bodies).
+// Locates top-level "system", "instructions", "messages", "input", or "prompt" and hashes
+// up to 1024 bytes of stable prefix text (FNV-1a + SplitMix64). Returns 0 on missing/malformed.
+inline uint64_t extract_json_prefix_hash(std::string_view body) noexcept {
+    size_t pos = 0;
+    skip_json_ws(body, pos);
+    if (pos >= body.size() || body[pos] != '{') return 0ULL;
+    ++pos;
+
+    size_t scan_budget = 16384ULL; // hard scan cap guarantees < 5 us on multi-MiB bodies
+    uint64_t secondary_hash = 0ULL;
+    size_t key_count = 0;
+
+    auto match_key_lit = [&](size_t kpos, const char* lit, size_t lit_len) noexcept -> bool {
+        return kpos + lit_len <= body.size() &&
+               std::memcmp(body.data() + kpos, lit, lit_len) == 0;
+    };
+
+    while (pos < body.size()) {
+        skip_json_ws(body, pos);
+        if (pos >= body.size()) return 0ULL;
+        if (body[pos] == '}') return secondary_hash;
+        if (body[pos] != '"') return 0ULL;
+        if (++key_count > 256ULL) return secondary_hash;
+
+        enum class KeyKind : uint8_t { kOther, kPrimary, kSecondary };
+        KeyKind kind = KeyKind::kOther;
+        if (match_key_lit(pos, "\"system\"", 8)) {
+            kind = KeyKind::kPrimary;
+            pos += 8;
+        } else if (match_key_lit(pos, "\"instructions\"", 14)) {
+            kind = KeyKind::kPrimary;
+            pos += 14;
+        } else if (match_key_lit(pos, "\"messages\"", 10)) {
+            kind = KeyKind::kSecondary;
+            pos += 10;
+        } else if (match_key_lit(pos, "\"input\"", 7)) {
+            kind = KeyKind::kSecondary;
+            pos += 7;
+        } else if (match_key_lit(pos, "\"prompt\"", 8)) {
+            kind = KeyKind::kSecondary;
+            pos += 8;
+        } else {
+            const auto ks = detail::skip_json_string_bounded(body, pos, scan_budget);
+            if (ks == detail::BoundedSkipStatus::kInvalid) return 0ULL;
+            if (ks == detail::BoundedSkipStatus::kBudgetExhausted) return secondary_hash;
+        }
+
+        skip_json_ws(body, pos);
+        if (pos >= body.size() || body[pos] != ':') return 0ULL;
+        ++pos;
+        skip_json_ws(body, pos);
+        if (pos >= body.size()) return 0ULL;
+
+        if (kind == KeyKind::kPrimary) {
+            detail::PrefixHasher hs;
+            if (!detail::hash_json_value_prefix(body, pos, /*first_array_elem_only=*/false, hs)) {
+                return 0ULL;
+            }
+            const uint64_t ph = hs.finalize();
+            if (ph != 0ULL) return ph; // system/instructions found — highest priority anchor!
+            const auto vs = detail::skip_json_value_bounded(body, pos, scan_budget);
+            if (vs == detail::BoundedSkipStatus::kInvalid) return 0ULL;
+            if (vs == detail::BoundedSkipStatus::kBudgetExhausted) return secondary_hash;
+        } else if (kind == KeyKind::kSecondary) {
+            if (secondary_hash == 0ULL) {
+                detail::PrefixHasher hs;
+                if (!detail::hash_json_value_prefix(body, pos, /*first_array_elem_only=*/true, hs)) {
+                    return 0ULL;
+                }
+                secondary_hash = hs.finalize();
+            }
+            // Cap lookahead once we already have a stable prefix hash (< 1 us on multi-MiB messages!)
+            if (secondary_hash != 0ULL && scan_budget > 4096ULL) scan_budget = 4096ULL;
+            const auto vs = detail::skip_json_value_bounded(body, pos, scan_budget);
+            if (vs == detail::BoundedSkipStatus::kInvalid) return 0ULL;
+            if (vs == detail::BoundedSkipStatus::kBudgetExhausted) return secondary_hash;
+        } else {
+            const auto vs = detail::skip_json_value_bounded(body, pos, scan_budget);
+            if (vs == detail::BoundedSkipStatus::kInvalid) return 0ULL;
+            if (vs == detail::BoundedSkipStatus::kBudgetExhausted) return secondary_hash;
+        }
+
+        skip_json_ws(body, pos);
+        if (pos < body.size() && body[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        if (pos < body.size() && body[pos] == '}') {
+            return secondary_hash;
+        }
+        return 0ULL;
+    }
+    return 0ULL;
+}
+
+// ============================================================================
 // Worker Matching, Replica Load Balancing & /v1/models Aggregation
 // ============================================================================
 
@@ -431,60 +916,123 @@ inline bool worker_serves_model(const WorkerStatusView& w, std::string_view mode
     return false;
 }
 
-// Returns worker index in `workers`, or -1 if no healthy match.
-// Sets `out_unhealthy_match = true` if a matching worker exists but is currently down/booting (503 vs 404!).
+// Returns worker index in `workers`, or -1 if no healthy/sleeping match.
+// - Prefers awake healthy workers; falls back to sleeping workers (setting `*out_needs_wake = true`) for auto-wake!
+// - Across multiple awake replicas with `prefix_hash != 0`: picks highest Rendezvous Hash replica
+//   IF `load <= min_load + prefix_imbalance_cap` (setting `*out_prefix_sticky_hit = true`),
+//   otherwise falls back to least-busy replica with round-robin tie-break!
+// - Sets `*out_unhealthy_match = true` if a matching worker exists but is currently down/booting (503 vs 404!).
 inline int select_worker_for_model(
     const std::vector<WorkerStatusView>& workers,
     std::string_view model_id,
     std::string_view default_model,
     uint64_t rr_cursor,
-    bool* out_unhealthy_match = nullptr)
+    bool* out_unhealthy_match = nullptr,
+    uint64_t prefix_hash = 0,
+    int prefix_imbalance_cap = 2,
+    bool* out_prefix_sticky_hit = nullptr,
+    bool* out_needs_wake = nullptr)
 {
-    if (out_unhealthy_match) *out_unhealthy_match = false;
+    if (out_unhealthy_match)   *out_unhealthy_match   = false;
+    if (out_prefix_sticky_hit) *out_prefix_sticky_hit = false;
+    if (out_needs_wake)        *out_needs_wake        = false;
+    const int cap = std::max(0, prefix_imbalance_cap);
     std::string_view target = model_id.empty() ? default_model : model_id;
 
-    // If client omitted model and no default_model is set, auto-route when exactly 1 healthy worker exists
+    // If client omitted model and no default_model is set, auto-route when exactly 1 awake (or 1 sleeping) worker exists
     if (target.empty()) {
-        int single = -1;
+        int single_awake = -1;
+        int awake_cnt = 0;
+        int single_sleep = -1;
+        int sleep_cnt = 0;
         for (int i = 0; i < static_cast<int>(workers.size()); ++i) {
-            if (workers[static_cast<size_t>(i)].healthy) {
-                if (single >= 0) return -1; // ambiguous
-                single = i;
+            const auto& w = workers[static_cast<size_t>(i)];
+            if (w.healthy && !w.sleeping) {
+                single_awake = i;
+                ++awake_cnt;
+            } else if (w.sleeping) {
+                single_sleep = i;
+                ++sleep_cnt;
             }
         }
-        return single;
+        if (awake_cnt == 1) return single_awake;
+        if (awake_cnt == 0 && sleep_cnt == 1) {
+            if (out_needs_wake) *out_needs_wake = true;
+            return single_sleep;
+        }
+        return -1;
     }
 
+    auto pick_rendezvous = [&](const std::vector<int>& cands) -> int {
+        int best_idx = cands[0];
+        uint64_t best_score = rendezvous_score(workers[static_cast<size_t>(best_idx)].name, prefix_hash);
+        for (size_t k = 1; k < cands.size(); ++k) {
+            const int idx = cands[k];
+            const uint64_t sc = rendezvous_score(workers[static_cast<size_t>(idx)].name, prefix_hash);
+            if (sc > best_score || (sc == best_score && workers[static_cast<size_t>(idx)].name < workers[static_cast<size_t>(best_idx)].name)) {
+                best_score = sc;
+                best_idx = idx;
+            }
+        }
+        return best_idx;
+    };
+
     auto pick_pass = [&](bool case_insensitive) -> int {
-        std::vector<int> healthy_cands;
+        std::vector<int> awake_cands;
+        std::vector<int> sleep_cands;
         bool saw_unhealthy = false;
         for (int i = 0; i < static_cast<int>(workers.size()); ++i) {
             const auto& w = workers[static_cast<size_t>(i)];
             if (!worker_serves_model(w, target, case_insensitive)) continue;
-            if (w.healthy) healthy_cands.push_back(i);
-            else saw_unhealthy = true;
+            if (w.healthy && !w.sleeping) awake_cands.push_back(i);
+            else if (w.sleeping)          sleep_cands.push_back(i);
+            else                          saw_unhealthy = true;
         }
-        if (healthy_cands.empty()) {
-            if (saw_unhealthy && out_unhealthy_match) *out_unhealthy_match = true;
-            return -1;
-        }
-        if (healthy_cands.size() == 1) return healthy_cands[0];
 
-        // Least-busy load balancing across replicas (active_requests + inflight_proxy), round-robin tie-break!
-        int best_load = std::numeric_limits<int>::max();
-        std::vector<int> tied;
-        for (int idx : healthy_cands) {
-            const auto& w = workers[static_cast<size_t>(idx)];
-            const int load = std::max(0, w.active_requests) + std::max(0, w.inflight_proxy);
-            if (load < best_load) {
-                best_load = load;
-                tied.clear();
-                tied.push_back(idx);
-            } else if (load == best_load) {
-                tied.push_back(idx);
+        if (!awake_cands.empty()) {
+            if (awake_cands.size() == 1) return awake_cands[0];
+
+            // Compute min load + least-busy tie list across awake replicas
+            int min_load = std::numeric_limits<int>::max();
+            std::vector<int> tied;
+            for (int idx : awake_cands) {
+                const auto& w = workers[static_cast<size_t>(idx)];
+                const int load = std::max(0, w.active_requests) + std::max(0, w.inflight_proxy);
+                if (load < min_load) {
+                    min_load = load;
+                    tied.clear();
+                    tied.push_back(idx);
+                } else if (load == min_load) {
+                    tied.push_back(idx);
+                }
             }
+
+            // Prefix-aware bounded-load Rendezvous consistent hashing
+            if (prefix_hash != 0ULL) {
+                const int pref_idx = pick_rendezvous(awake_cands);
+                const auto& pw = workers[static_cast<size_t>(pref_idx)];
+                const int pref_load = std::max(0, pw.active_requests) + std::max(0, pw.inflight_proxy);
+                if (pref_load <= min_load + cap) {
+                    if (out_prefix_sticky_hit) *out_prefix_sticky_hit = true;
+                    return pref_idx;
+                }
+            }
+            return tied[static_cast<size_t>(rr_cursor % tied.size())];
         }
-        return tied[static_cast<size_t>(rr_cursor % tied.size())];
+
+        // No awake worker serves this model — select a sleeping worker for transparent Auto-Wake!
+        if (!sleep_cands.empty()) {
+            if (out_needs_wake) *out_needs_wake = true;
+            if (sleep_cands.size() == 1) return sleep_cands[0];
+            if (prefix_hash != 0ULL) {
+                if (out_prefix_sticky_hit) *out_prefix_sticky_hit = true;
+                return pick_rendezvous(sleep_cands);
+            }
+            return sleep_cands[static_cast<size_t>(rr_cursor % sleep_cands.size())];
+        }
+
+        if (saw_unhealthy && out_unhealthy_match) *out_unhealthy_match = true;
+        return -1;
     };
 
     int idx = pick_pass(/*case_insensitive=*/false);
@@ -505,7 +1053,7 @@ inline std::vector<AggregatedModelEntry> aggregate_healthy_models(
     std::vector<AggregatedModelEntry> out;
     std::unordered_map<std::string, size_t> seen;
     for (const auto& w : workers) {
-        if (!w.healthy) continue;
+        if (!w.healthy && !w.sleeping) continue;
         const auto& src = !w.live_models.empty() ? w.live_models : w.static_models;
         for (const auto& id : src) {
             if (id.empty()) continue;
@@ -517,6 +1065,252 @@ inline std::vector<AggregatedModelEntry> aggregate_healthy_models(
             out.push_back(std::move(e));
         }
     }
+    return out;
+}
+
+// ============================================================================
+// Aggregated Prometheus /metrics Merger & Label Injector (P0 #2b)
+// ============================================================================
+
+inline std::string prom_escape_label(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c == '\\')      out += "\\\\";
+        else if (c == '"')  out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') continue;
+        else if (c < 0x20u || c == 0x7Fu) out.push_back(' ');
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+struct WorkerMetricsSample {
+    std::string worker_name;
+    std::string body;
+};
+
+struct GatewayMetricsSnapshot {
+    uint64_t requests_total           = 0;
+    uint64_t prefix_sticky_hits_total = 0;
+    uint64_t wake_events_total        = 0;
+};
+
+namespace detail {
+
+inline bool is_prom_metric_char(unsigned char c, bool first) noexcept {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':') return true;
+    if (!first && c >= '0' && c <= '9') return true;
+    return false;
+}
+
+inline bool prom_labels_contain_key(std::string_view labels, std::string_view target_key) noexcept {
+    size_t i = 0;
+    while (i < labels.size()) {
+        while (i < labels.size() && (labels[i] == ' ' || labels[i] == '\t' || labels[i] == ',')) ++i;
+        const size_t ks = i;
+        while (i < labels.size() && labels[i] != '=' && labels[i] != ',' && labels[i] != ' ' && labels[i] != '\t') ++i;
+        const std::string_view k = labels.substr(ks, i - ks);
+        while (i < labels.size() && (labels[i] == ' ' || labels[i] == '\t')) ++i;
+        if (i >= labels.size() || labels[i] != '=') return false;
+        ++i;
+        if (k == target_key) return true;
+        while (i < labels.size() && (labels[i] == ' ' || labels[i] == '\t')) ++i;
+        if (i >= labels.size() || labels[i] != '"') return false;
+        ++i;
+        while (i < labels.size()) {
+            if (labels[i] == '\\' && i + 1 < labels.size()) { i += 2; continue; }
+            if (labels[i] == '"') { ++i; break; }
+            ++i;
+        }
+    }
+    return false;
+}
+
+inline size_t find_prom_labels_close_brace(std::string_view line, size_t open_brace) noexcept {
+    bool in_quote = false;
+    for (size_t i = open_brace + 1; i < line.size(); ++i) {
+        const char c = line[i];
+        if (in_quote) {
+            if (c == '\\' && i + 1 < line.size()) { ++i; continue; }
+            if (c == '"') in_quote = false;
+        } else {
+            if (c == '"') in_quote = true;
+            else if (c == '}') return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+} // namespace detail
+
+// Merges worker Prometheus exposition bodies:
+// - Injects `worker="<name>"` onto every sample line (preserving existing labels & histogram `le` order)
+// - Deduplicates `# HELP` and `# TYPE` lines and groups samples by metric family
+// - Appends sybila_gateway_* counters and per-worker up/sleeping/inflight gauges
+inline std::string merge_worker_prometheus_metrics(
+    const std::vector<WorkerMetricsSample>& worker_samples,
+    const std::vector<WorkerStatusView>& workers,
+    const GatewayMetricsSnapshot& gw)
+{
+    struct FamilyBucket {
+        std::string              name;
+        std::string              help_line;
+        std::string              type_line;
+        std::vector<std::string> samples;
+    };
+
+    std::vector<FamilyBucket> families;
+    std::unordered_map<std::string, size_t> fam_idx;
+
+    auto get_or_create_family = [&](const std::string& fam) -> FamilyBucket& {
+        auto it = fam_idx.find(fam);
+        if (it != fam_idx.end()) return families[it->second];
+        const size_t idx = families.size();
+        fam_idx[fam] = idx;
+        families.push_back(FamilyBucket{fam, {}, {}, {}});
+        return families.back();
+    };
+
+    auto resolve_family_for_metric = [&](const std::string& mname) -> std::string {
+        if (fam_idx.find(mname) != fam_idx.end()) return mname;
+        static constexpr std::string_view kSuffixes[] = {"_bucket", "_sum", "_count", "_created"};
+        for (std::string_view sfx : kSuffixes) {
+            if (mname.size() > sfx.size() &&
+                mname.compare(mname.size() - sfx.size(), sfx.size(), sfx) == 0) {
+                std::string base = mname.substr(0, mname.size() - sfx.size());
+                if (fam_idx.find(base) != fam_idx.end()) return base;
+            }
+        }
+        return mname;
+    };
+
+    for (const auto& ws : worker_samples) {
+        const std::string w_label = "worker=\"" + prom_escape_label(ws.worker_name) + "\"";
+        std::string_view body = ws.body;
+        size_t pos = 0;
+        while (pos < body.size()) {
+            size_t nl = body.find('\n', pos);
+            std::string_view line = (nl == std::string_view::npos)
+                ? body.substr(pos)
+                : body.substr(pos, nl - pos);
+            pos = (nl == std::string_view::npos) ? body.size() : (nl + 1);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (line.empty()) continue;
+
+            if (line.front() == '#') {
+                // Parse `# HELP <name> ...` and `# TYPE <name> ...`
+                if (line.rfind("# HELP ", 0) == 0 || line.rfind("# TYPE ", 0) == 0) {
+                    const bool is_help = (line[2] == 'H');
+                    size_t ns = 7;
+                    while (ns < line.size() && (line[ns] == ' ' || line[ns] == '\t')) ++ns;
+                    size_t ne = ns;
+                    while (ne < line.size() && line[ne] != ' ' && line[ne] != '\t') ++ne;
+                    if (ne > ns) {
+                        std::string fname(line.substr(ns, ne - ns));
+                        FamilyBucket& fb = get_or_create_family(fname);
+                        if (is_help && fb.help_line.empty()) fb.help_line = std::string(line);
+                        if (!is_help && fb.type_line.empty()) fb.type_line = std::string(line);
+                    }
+                }
+                continue;
+            }
+
+            // Sample line: `<metric_name>[{labels}] <value>[ <ts>]`
+            size_t m_end = 0;
+            while (m_end < line.size() &&
+                   detail::is_prom_metric_char(static_cast<unsigned char>(line[m_end]), m_end == 0)) {
+                ++m_end;
+            }
+            if (m_end == 0 || m_end >= line.size()) continue;
+            const std::string mname(line.substr(0, m_end));
+
+            std::string rewritten;
+            if (line[m_end] == '{') {
+                const size_t close = detail::find_prom_labels_close_brace(line, m_end);
+                if (close == std::string_view::npos) continue; // malformed label block
+                const std::string_view inner = line.substr(m_end + 1, close - m_end - 1);
+                const std::string_view tail  = line.substr(close + 1);
+                if (tail.empty() || (tail[0] != ' ' && tail[0] != '\t')) continue;
+
+                if (detail::prom_labels_contain_key(inner, "worker")) {
+                    rewritten = std::string(line);
+                } else {
+                    rewritten.reserve(line.size() + w_label.size() + 2);
+                    rewritten.append(mname);
+                    rewritten.push_back('{');
+                    rewritten.append(w_label);
+                    // Trim leading whitespace inside existing labels
+                    size_t ib = 0;
+                    while (ib < inner.size() && (inner[ib] == ' ' || inner[ib] == '\t')) ++ib;
+                    if (ib < inner.size()) {
+                        rewritten.push_back(',');
+                        rewritten.append(inner.substr(ib));
+                    }
+                    rewritten.push_back('}');
+                    rewritten.append(tail);
+                }
+            } else if (line[m_end] == ' ' || line[m_end] == '\t') {
+                rewritten.reserve(line.size() + w_label.size() + 2);
+                rewritten.append(mname);
+                rewritten.push_back('{');
+                rewritten.append(w_label);
+                rewritten.push_back('}');
+                rewritten.append(line.substr(m_end));
+            } else {
+                continue;
+            }
+
+            const std::string fam = resolve_family_for_metric(mname);
+            get_or_create_family(fam).samples.push_back(std::move(rewritten));
+        }
+    }
+
+    std::string out;
+    out.reserve(4096);
+    for (const auto& fb : families) {
+        if (fb.samples.empty()) continue;
+        if (!fb.help_line.empty()) { out += fb.help_line; out.push_back('\n'); }
+        if (!fb.type_line.empty()) { out += fb.type_line; out.push_back('\n'); }
+        for (const auto& s : fb.samples) {
+            out += s;
+            out.push_back('\n');
+        }
+    }
+
+    // Gateway-level counters & per-worker gauges
+    out += "# HELP sybila_gateway_requests_total Total inference requests routed by sybila_gateway.\n"
+           "# TYPE sybila_gateway_requests_total counter\n"
+           "sybila_gateway_requests_total " + std::to_string(gw.requests_total) + "\n"
+           "# HELP sybila_gateway_prefix_sticky_hits_total Total requests routed via prefix-aware consistent hashing.\n"
+           "# TYPE sybila_gateway_prefix_sticky_hits_total counter\n"
+           "sybila_gateway_prefix_sticky_hits_total " + std::to_string(gw.prefix_sticky_hits_total) + "\n"
+           "# HELP sybila_gateway_wake_events_total Total worker wake-up events triggered by sybila_gateway.\n"
+           "# TYPE sybila_gateway_wake_events_total counter\n"
+           "sybila_gateway_wake_events_total " + std::to_string(gw.wake_events_total) + "\n";
+
+    out += "# HELP sybila_gateway_worker_up Whether a configured backend worker is healthy and reachable (1=up, 0=down).\n"
+           "# TYPE sybila_gateway_worker_up gauge\n";
+    for (const auto& w : workers) {
+        out += "sybila_gateway_worker_up{worker=\"" + prom_escape_label(w.name) + "\"} " +
+               (w.healthy ? "1\n" : "0\n");
+    }
+
+    out += "# HELP sybila_gateway_worker_sleeping Whether a backend worker is currently sleeping (1=sleeping, 0=awake).\n"
+           "# TYPE sybila_gateway_worker_sleeping gauge\n";
+    for (const auto& w : workers) {
+        out += "sybila_gateway_worker_sleeping{worker=\"" + prom_escape_label(w.name) + "\"} " +
+               (w.sleeping ? "1\n" : "0\n");
+    }
+
+    out += "# HELP sybila_gateway_worker_inflight Current in-flight proxy requests to each backend worker.\n"
+           "# TYPE sybila_gateway_worker_inflight gauge\n";
+    for (const auto& w : workers) {
+        out += "sybila_gateway_worker_inflight{worker=\"" + prom_escape_label(w.name) + "\"} " +
+               std::to_string(std::max(0, w.inflight_proxy)) + "\n";
+    }
+
     return out;
 }
 
@@ -742,6 +1536,8 @@ inline bool load_gateway_config_json(
     if (const auto* j = root.get("http_workers"); j && j->is_number()) cfg.http_workers = std::clamp(j->as_int(64), 2, 256);
     if (const auto* j = root.get("health_interval_ms"); j && j->is_number()) cfg.health_interval_ms = std::clamp(j->as_int(2000), 250, 60000);
     if (const auto* j = root.get("connect_timeout_ms"); j && j->is_number()) cfg.connect_timeout_ms = std::clamp(j->as_int(3000), 200, 60000);
+    if (const auto* j = root.get("prefix_aware_routing"); j && j->is_bool()) cfg.prefix_aware_routing = j->bval;
+    if (const auto* j = root.get("prefix_imbalance_cap"); j && j->is_number()) cfg.prefix_imbalance_cap = std::clamp(j->as_int(2), 0, 1024);
     if (const auto* j = root.get("spawn"); j && j->is_bool()) cfg.spawn_all = j->bval;
     if (const auto* j = root.get("verbose"); j && j->is_bool()) cfg.verbose = j->bval;
 
@@ -779,6 +1575,12 @@ inline bool load_gateway_config_json(
         if (const auto* j = item.get("model"); j && j->is_string()) w.model_dir = j->sval;
         if (const auto* j = item.get("served_model_name"); j && j->is_string()) w.served_model_name = j->sval;
         if (const auto* j = item.get("log_file"); j && j->is_string()) w.log_file = j->sval;
+        if (const auto* j = item.get("idle_sleep_sec"); j && j->is_number()) {
+            w.idle_sleep_sec = std::clamp(j->as_int(0), 0, 86400 * 30);
+        }
+        if (const auto* j = item.get("sleep_level"); j && j->is_number()) {
+            w.sleep_level = std::clamp(j->as_int(1), 1, 2);
+        }
 
         if (const auto* jg = item.get("gpus")) {
             if (jg->is_string()) {
@@ -943,6 +1745,12 @@ inline bool parse_gateway_args(
         else if (a == "--http-workers") { auto* v = need("--http-workers"); if (!v) return false; cfg.http_workers = std::clamp(std::atoi(v), 2, 256); }
         else if (a == "--health-interval-ms") { auto* v = need("--health-interval-ms"); if (!v) return false; cfg.health_interval_ms = std::clamp(std::atoi(v), 250, 60000); }
         else if (a == "--connect-timeout-ms") { auto* v = need("--connect-timeout-ms"); if (!v) return false; cfg.connect_timeout_ms = std::clamp(std::atoi(v), 200, 60000); }
+        else if (a == "--prefix-routing") { cfg.prefix_aware_routing = true; }
+        else if (a == "--no-prefix-routing") { cfg.prefix_aware_routing = false; }
+        else if (a == "--prefix-imbalance-cap") {
+            auto* v = need("--prefix-imbalance-cap"); if (!v) return false;
+            cfg.prefix_imbalance_cap = std::clamp(std::atoi(v), 0, 1024);
+        }
         else if (a == "--spawn") { cfg.spawn_all = true; }
         else if (a == "--no-spawn") { cfg.spawn_all = false; }
         else if (a == "--verbose") { cfg.verbose = true; }

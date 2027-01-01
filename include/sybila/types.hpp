@@ -7,10 +7,17 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sybila {
+
+namespace grammar {
+class CompiledGrammar;
+class VocabIndex;
+} // namespace grammar
 
 // ============================================================================
 // Core Unified Constants & Model Taxonomy (Zero HIP Dependency!)
@@ -264,6 +271,17 @@ inline Digest256 compute_prefix_mm_tag(
 // Unified Request, Sampling, Multimodal & Result Types
 // ============================================================================
 
+struct TopLogprobEntry {
+    int32_t token_id = -1;
+    float   logprob  = 0.0f;
+};
+
+struct TokenLogprobInfo {
+    int32_t                      token_id = -1;
+    float                        logprob  = 0.0f;
+    std::vector<TopLogprobEntry> top_logprobs;
+};
+
 struct SamplingParams {
     float                temperature        = 0.0f;  // <= 0 -> greedy; > 0 -> softmax(logits / T)
     float                top_p              = 1.0f;  // (0, 1], 1.0 = disabled
@@ -278,6 +296,10 @@ struct SamplingParams {
     int32_t              thinking_budget    = 0;     // 0 = disabled
     int32_t              think_end_token_id = -1;
     std::vector<int32_t> stop_token_ids;
+    std::vector<std::pair<int32_t, float>> logit_bias; // sparse token_id -> additive logit bias (max 256)
+    bool                 logprobs           = false;
+    int32_t              top_logprobs       = 0;     // 0..20
+    bool                 prompt_logprobs    = false;
 
     bool has_penalties() const noexcept {
         return (repetition_penalty != 1.0f) ||
@@ -287,8 +309,11 @@ struct SamplingParams {
     bool is_stochastic() const noexcept {
         return (temperature >= 1.0e-6f) && (temperature == temperature);
     }
+    bool needs_full_logits() const noexcept {
+        return is_stochastic() || has_penalties() || !logit_bias.empty() || logprobs || prompt_logprobs;
+    }
     bool is_pure_greedy() const noexcept {
-        return !is_stochastic() && !has_penalties();
+        return !needs_full_logits();
     }
 };
 
@@ -305,6 +330,8 @@ struct MultimodalInput {
 
 // Streaming callback: return true to continue generating, false to abort early.
 using TokenCallback = std::function<bool(int req_idx, int32_t token_id)>;
+// Extended streaming callback carrying optional logprob info (when sampling.logprobs == true).
+using TokenLogprobCallback = std::function<bool(int req_idx, int32_t token_id, const TokenLogprobInfo* lp)>;
 
 struct StageProfile {
     double total_ms     = 0.0;
@@ -324,14 +351,21 @@ struct AsyncRequest {
     int                  max_new_tokens = 256;
     bool                 stop_on_eos    = true;
     int                  sys_anchor_len = 0; // optional system-prompt prefix length to protect in PrefixCache
+    int                  priority       = 0; // higher value = higher scheduling priority (SLA fast-lane)
+    int                  n              = 1; // parallel Best-of-N branches (1..8) sharing 1 prefill
     SamplingParams       sampling;
     TokenCallback        on_token;
+    TokenLogprobCallback on_token_ex;        // optional logprobs-aware callback (overrides on_token if set)
     MultimodalInput      mm;
+    std::shared_ptr<const grammar::CompiledGrammar> grammar; // optional constrained decoding grammar
+    const grammar::VocabIndex* vocab_index = nullptr;        // non-owning server VocabIndex (when grammar != nullptr)
 };
 
 struct GenerateResult {
-    std::vector<std::vector<int32_t>> output_tokens; // [batch][generated_len]
-    std::vector<FinishReason>         finish_reasons;
+    std::vector<std::vector<int32_t>>          output_tokens;         // [branch][generated_len]
+    std::vector<FinishReason>                  finish_reasons;
+    std::vector<std::vector<TokenLogprobInfo>> output_logprobs;       // [branch][generated_len] when sampling.logprobs
+    std::vector<TokenLogprobInfo>              prompt_token_logprobs; // populated when sampling.prompt_logprobs
     double       ttft_ms                 = 0.0;
     double       decode_ms               = 0.0;
     double       decode_tok_s            = 0.0;
@@ -342,6 +376,9 @@ struct GenerateResult {
     int          total_tokens            = 0;
     int          prefix_cache_hit_tokens = 0;
     int          cpu_arc_hit_tokens      = 0;
+    int          jump_forward_tokens     = 0;
+    int          ngram_accepted_tokens   = 0;
+    int          kv_preemptions          = 0;
     StageProfile profile;
 };
 
@@ -352,21 +389,25 @@ struct LayerDumpConfig {
 };
 
 struct EngineMetrics {
-    uint64_t total_requests        = 0;
-    uint64_t active_requests       = 0;
-    uint64_t waiting_requests      = 0;
-    uint64_t total_prompt_tokens   = 0;
-    uint64_t total_gen_tokens      = 0;
-    uint64_t kv_blocks_used        = 0;
-    uint64_t kv_blocks_total       = 0;
-    uint64_t cpu_arc_blocks_used   = 0;
-    uint64_t cpu_arc_blocks_total  = 0;
-    uint64_t prefix_cache_gpu_hits = 0;
-    uint64_t prefix_cache_cpu_hits = 0;
-    double   last_step_ms          = 0.0;
-    double   avg_step_ms           = 0.0;
-    double   boot_seconds          = 0.0;
-    bool     ready                 = false;
+    uint64_t total_requests          = 0;
+    uint64_t active_requests         = 0;
+    uint64_t waiting_requests        = 0;
+    uint64_t total_prompt_tokens     = 0;
+    uint64_t total_gen_tokens        = 0;
+    uint64_t kv_blocks_used          = 0;
+    uint64_t kv_blocks_total         = 0;
+    uint64_t cpu_arc_blocks_used     = 0;
+    uint64_t cpu_arc_blocks_total    = 0;
+    uint64_t prefix_cache_gpu_hits   = 0;
+    uint64_t prefix_cache_cpu_hits   = 0;
+    uint64_t kv_preemptions_total    = 0;
+    uint64_t spec_draft_tokens_total = 0;
+    uint64_t spec_accepted_tokens_total = 0;
+    double   last_step_ms            = 0.0;
+    double   avg_step_ms             = 0.0;
+    double   boot_seconds            = 0.0;
+    int      sleep_level             = 0; // 0 = awake, 1 = L1 host RAM, 2 = L2 freed
+    bool     ready                   = false;
 };
 
 } // namespace sybila

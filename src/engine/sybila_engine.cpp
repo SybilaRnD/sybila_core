@@ -1,4 +1,5 @@
 #include "sybila/engine.hpp"
+#include "sybila/grammar.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -137,6 +138,25 @@ bool SybilaEngine::init(const EngineConfig& cfg_in) {
     pcfg.has_recurrent   = caps.supports_recurrent_state;
     prefix_cache_.init(pcfg);
 
+    saved_max_reqs_           = max_reqs;
+    saved_max_blocks_         = max_blocks;
+    saved_max_blocks_per_req_ = max_blocks_per_req;
+    saved_eff_pc_slots_       = eff_pc_slots;
+    saved_pc_cfg_             = pcfg;
+    slot_bias_dirty_.assign(static_cast<size_t>(max_reqs), 0u);
+    slot_bitmask_dirty_.assign(static_cast<size_t>(max_reqs), 0u);
+
+    if (ctx_.cfg.enable_sliding_k) {
+        const int sk_max = (ctx_.cfg.spec_k > 0) ? ctx_.cfg.spec_k : caps.default_spec_k;
+        sliding_k_.init(SlidingKConfig::for_family(ctx_.manifest.family, sk_max, max_reqs));
+    }
+    if (ctx_.cfg.enable_ngram_spec && ctx_.cfg.ngram_spec_k > 0) {
+        NgramSpecConfig ng_cfg{};
+        ng_cfg.max_slots   = max_reqs;
+        ng_cfg.max_draft_k = std::clamp(ctx_.cfg.ngram_spec_k, 1, kMaxSpecK);
+        ngram_drafter_.init(ng_cfg);
+    }
+
     if (ctx_.cfg.cpu_offload_bytes > 0 && bytes_per_blk > 0) {
         if (!shm_arc_.init(ctx_.cfg.cpu_offload_bytes, bytes_per_blk,
                            /*bounce_mb=*/32, /*num_bounce_bufs=*/4,
@@ -145,6 +165,9 @@ bool SybilaEngine::init(const EngineConfig& cfg_in) {
         }
     }
 
+    sleep_level_.store(0, std::memory_order_release);
+    sleep_draining_.store(false, std::memory_order_release);
+    scheduler_was_running_ = false;
     scheduler_    = create_scheduler(*this);
     initialized_  = true;
     boot_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -154,10 +177,13 @@ bool SybilaEngine::init(const EngineConfig& cfg_in) {
     const double pool_gib =
         static_cast<double>(static_cast<size_t>(max_blocks) * bytes_per_blk) / (1024.0 * 1024.0 * 1024.0);
     std::fprintf(stderr,
-        "[sybila] SybilaEngine ready in %.2fs: family=%s PP=%d x TP=%d spec_k=%d burst=%d "
+        "[sybila] SybilaEngine ready in %.2fs: family=%s PP=%d x TP=%d EP=%d spec_k=%d sliding_k=%d ngram_k=%d burst=%d "
         "KV=%d blks (%.2fM toks, %.2f GiB/GPU) pc_slots=%d hipgraph=%d\n",
         boot_seconds_, model_family_name(ctx_.manifest.family), ctx_.pp_size, ctx_.tp_size,
-        ctx_.cfg.spec_k, ctx_.cfg.burst_steps, max_blocks, pool_mtoks, pool_gib,
+        ctx_.cfg.is_ep_active() ? ctx_.cfg.ep_size : 1,
+        ctx_.cfg.spec_k, ctx_.cfg.enable_sliding_k ? 1 : 0,
+        ctx_.cfg.enable_ngram_spec ? ctx_.cfg.ngram_spec_k : 0,
+        ctx_.cfg.burst_steps, max_blocks, pool_mtoks, pool_gib,
         eff_pc_slots, ctx_.cfg.enable_hipgraph ? 1 : 0);
     return true;
 }
@@ -176,8 +202,112 @@ void SybilaEngine::shutdown() {
         }
         initialized_ = false;
     }
+    sleep_level_.store(0, std::memory_order_release);
+    sleep_draining_.store(false, std::memory_order_release);
+    scheduler_was_running_ = false;
     ctx_.shutdown();
     arch_.reset();
+}
+
+bool SybilaEngine::sleep(int level) {
+    std::lock_guard<std::mutex> lk(sleep_mu_);
+    if (!initialized_ || !arch_) return false;
+    if (level != 1 && level != 2) return false;
+
+    const int cur_level = sleep_level_.load(std::memory_order_acquire);
+    if (cur_level == level) return true;
+    if (cur_level == 2 && level == 1) return false;
+
+    if (cur_level == 1 && level == 2) {
+        if (!arch_->sleep_weights(ctx_, 2)) return false;
+        sleep_level_.store(2, std::memory_order_release);
+        return true;
+    }
+
+    // Reject new requests while active requests finish draining cleanly.
+    sleep_draining_.store(true, std::memory_order_release);
+    scheduler_was_running_ = is_scheduler_running();
+    drain_and_stop_scheduler();
+
+    ctx_.parallel_for_ranks([&](int rank) {
+        const int dev = ctx_.cfg.device_ids[static_cast<size_t>(rank)];
+        (void)hipSetDevice(dev);
+        if (ctx_.main_streams[rank])     (void)hipStreamSynchronize(ctx_.main_streams[rank]);
+        if (ctx_.aux_streams[rank])      (void)hipStreamSynchronize(ctx_.aux_streams[rank]);
+        if (ctx_.main_dec_streams[rank]) (void)hipStreamSynchronize(ctx_.main_dec_streams[rank]);
+    });
+
+    graphs_.clear(ctx_);
+    prefix_cache_.clear(&kv_pool_);
+    kv_pool_.release_all_active_blocks();
+    arch_->free_state_pools(ctx_);
+    ctx_.free_root_staging_buffers();
+
+    if (!arch_->sleep_weights(ctx_, level)) {
+        // Attempt clean recovery if weight sleep failed (e.g. host OOM on L1)
+        (void)ctx_.alloc_root_staging_buffers();
+        if (arch_->alloc_state_pools(ctx_, saved_max_reqs_, saved_max_blocks_,
+                                     saved_max_blocks_per_req_, saved_eff_pc_slots_)) {
+            kv_pool_.init(saved_max_reqs_, saved_max_blocks_, saved_max_blocks_per_req_,
+                          saved_pc_cfg_.kv_block_size);
+            prefix_cache_.init(saved_pc_cfg_);
+        }
+        sleep_draining_.store(false, std::memory_order_release);
+        if (scheduler_was_running_) start_scheduler();
+        return false;
+    }
+
+    sleep_level_.store(level, std::memory_order_release);
+    sleep_draining_.store(false, std::memory_order_release);
+    return true;
+}
+
+bool SybilaEngine::wake_up() {
+    std::lock_guard<std::mutex> lk(sleep_mu_);
+    if (!initialized_ || !arch_) return false;
+
+    const int cur_level = sleep_level_.load(std::memory_order_acquire);
+    if (cur_level == 0) return true;
+
+    SafetensorsIndex ckpt;
+    SafetensorsIndex* ckpt_ptr = nullptr;
+    if (cur_level == 2) {
+        std::string serr;
+        if (!ckpt.open(ctx_.cfg.model_dir, &serr)) {
+            std::fprintf(stderr, "[sybila] ERROR: wake_up SafetensorsIndex::open('%s') failed: %s\n",
+                         ctx_.cfg.model_dir.c_str(), serr.c_str());
+            return false;
+        }
+        ckpt_ptr = &ckpt;
+    }
+
+    if (!arch_->wake_weights(ctx_, ckpt_ptr)) {
+        std::fprintf(stderr, "[sybila] ERROR: wake_up IModelArch::wake_weights failed\n");
+        return false;
+    }
+    if (!ctx_.alloc_root_staging_buffers()) {
+        std::fprintf(stderr, "[sybila] ERROR: wake_up alloc_root_staging_buffers failed\n");
+        return false;
+    }
+    if (!arch_->alloc_state_pools(ctx_, saved_max_reqs_, saved_max_blocks_,
+                                  saved_max_blocks_per_req_, saved_eff_pc_slots_)) {
+        std::fprintf(stderr, "[sybila] ERROR: wake_up alloc_state_pools failed\n");
+        return false;
+    }
+
+    kv_pool_.init(saved_max_reqs_, saved_max_blocks_, saved_max_blocks_per_req_,
+                  saved_pc_cfg_.kv_block_size);
+    prefix_cache_.init(saved_pc_cfg_);
+    sliding_k_.reset_all();
+    ngram_drafter_.reset_all();
+    slot_bias_dirty_.assign(static_cast<size_t>(saved_max_reqs_), 0u);
+    slot_bitmask_dirty_.assign(static_cast<size_t>(saved_max_reqs_), 0u);
+
+    sleep_level_.store(0, std::memory_order_release);
+    if (scheduler_was_running_) {
+        start_scheduler();
+    }
+    return true;
 }
 
 void SybilaEngine::set_spec_k(int k) {
@@ -185,6 +315,9 @@ void SybilaEngine::set_spec_k(int k) {
     int eff = std::clamp(k, 0, kMaxSpecK);
     if (!arch_ || !arch_->is_spec_loaded()) eff = 0;
     ctx_.cfg.spec_k = eff;
+    if (ctx_.cfg.enable_sliding_k && eff > 0) {
+        sliding_k_.init(SlidingKConfig::for_family(ctx_.manifest.family, eff, saved_max_reqs_));
+    }
 }
 
 void SybilaEngine::set_burst_steps(int burst) {
@@ -266,6 +399,159 @@ void SybilaEngine::reset_slot_penalties(int req_slot) {
     uint16_t* dst = ctx_.arena[root].gen_token_counts +
                     static_cast<size_t>(req_slot) * static_cast<size_t>(vocab);
     (void)hipMemsetAsync(dst, 0, static_cast<size_t>(vocab) * sizeof(uint16_t), ctx_.main_streams[root]);
+}
+
+void SybilaEngine::commit_tokens_to_penalties(int req_slot, const std::vector<int32_t>& tokens) {
+    if (tokens.empty()) return;
+    const int root  = ctx_.last_stage_root();
+    auto& ar        = ctx_.arena[root];
+    const int vocab = ctx_.manifest.vocab_size;
+    if (!ar.gen_token_counts || !ar.logprob_chosen_ids_dev || !ar.sampling_num_accepted || !ar.step_req_slots) {
+        return;
+    }
+    const int devr = ctx_.cfg.device_ids[static_cast<size_t>(root)];
+    (void)hipSetDevice(devr);
+    const hipStream_t st = ctx_.main_streams[root];
+    const int chunk_cap  = std::max(1, ar.max_dec_toks);
+
+    const int32_t rslot_i32 = req_slot;
+    (void)hipMemcpyAsync(ar.step_req_slots, &rslot_i32, sizeof(int32_t), hipMemcpyHostToDevice, st);
+
+    for (size_t off = 0; off < tokens.size(); off += static_cast<size_t>(chunk_cap)) {
+        const int32_t n = static_cast<int32_t>(
+            std::min<size_t>(tokens.size() - off, static_cast<size_t>(chunk_cap)));
+        (void)hipMemcpyAsync(ar.logprob_chosen_ids_dev, tokens.data() + off,
+                             static_cast<size_t>(n) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void)hipMemcpyAsync(ar.sampling_num_accepted, &n, sizeof(int32_t), hipMemcpyHostToDevice, st);
+        sybila_penalty_commit_sampled(
+            ar.logprob_chosen_ids_dev,
+            ar.sampling_num_accepted,
+            ar.step_req_slots,
+            ar.gen_token_counts,
+            /*num_reqs=*/1,
+            /*max_spec_stride=*/n,
+            vocab,
+            st);
+        (void)hipStreamSynchronize(st);
+    }
+}
+
+void SybilaEngine::reset_slot_bitmask(int req_slot, bool use_dec_stream) {
+    const int root = ctx_.last_stage_root();
+    auto& ar       = ctx_.arena[root];
+    if (req_slot < 0 || req_slot >= ar.max_reqs) return;
+    if (!ar.vocab_bitmask_dev || !ar.vocab_bitmask_host || ar.bitmask_words <= 0) return;
+
+    // Zero-overhead fast path: alloc_root_staging_buffers() pre-fills all rows with 0xFF,
+    // so skip memset + 32 KB H2D copy unless this slot was previously masked by grammar!
+    if (static_cast<size_t>(req_slot) < slot_bitmask_dirty_.size() &&
+        slot_bitmask_dirty_[static_cast<size_t>(req_slot)] == 0u) {
+        return;
+    }
+
+    const size_t offset = static_cast<size_t>(req_slot) * static_cast<size_t>(ar.bitmask_words);
+    const size_t nbytes = static_cast<size_t>(ar.bitmask_words) * sizeof(uint32_t);
+    std::memset(ar.vocab_bitmask_host + offset, 0xFF, nbytes);
+
+    (void)hipSetDevice(ctx_.cfg.device_ids[static_cast<size_t>(root)]);
+    const hipStream_t st =
+        (use_dec_stream && ctx_.cfg.enable_track_a_cumask && ctx_.track_a_streams_ready && ctx_.main_dec_streams[root])
+            ? ctx_.main_dec_streams[root]
+            : ctx_.main_streams[root];
+    (void)hipMemcpyAsync(ar.vocab_bitmask_dev + offset, ar.vocab_bitmask_host + offset,
+                         nbytes, hipMemcpyHostToDevice, st);
+    if (static_cast<size_t>(req_slot) < slot_bitmask_dirty_.size()) {
+        slot_bitmask_dirty_[static_cast<size_t>(req_slot)] = 0u;
+    }
+}
+
+void SybilaEngine::update_slot_bitmask(int req_slot,
+                                       const grammar::GrammarMatcher& matcher,
+                                       const grammar::VocabIndex& vocab_idx,
+                                       bool use_dec_stream) {
+    const int root = ctx_.last_stage_root();
+    auto& ar       = ctx_.arena[root];
+    if (req_slot < 0 || req_slot >= ar.max_reqs) return;
+    if (!ar.vocab_bitmask_dev || !ar.vocab_bitmask_host || ar.bitmask_words <= 0) return;
+
+    const size_t offset = static_cast<size_t>(req_slot) * static_cast<size_t>(ar.bitmask_words);
+    const size_t nbytes = static_cast<size_t>(ar.bitmask_words) * sizeof(uint32_t);
+    uint32_t* host_row  = ar.vocab_bitmask_host + offset;
+
+    // Zero all words first so any padded model vocab IDs >= vocab_idx.vocab_size() stay masked out!
+    std::memset(host_row, 0, nbytes);
+    const int fill_words = std::min(ar.bitmask_words, vocab_idx.num_words());
+    if (fill_words > 0) {
+        matcher.fill_token_bitmask(vocab_idx, host_row, fill_words);
+    }
+
+    (void)hipSetDevice(ctx_.cfg.device_ids[static_cast<size_t>(root)]);
+    const hipStream_t st =
+        (use_dec_stream && ctx_.cfg.enable_track_a_cumask && ctx_.track_a_streams_ready && ctx_.main_dec_streams[root])
+            ? ctx_.main_dec_streams[root]
+            : ctx_.main_streams[root];
+    (void)hipMemcpyAsync(ar.vocab_bitmask_dev + offset, host_row, nbytes,
+                         hipMemcpyHostToDevice, st);
+    if (static_cast<size_t>(req_slot) < slot_bitmask_dirty_.size()) {
+        slot_bitmask_dirty_[static_cast<size_t>(req_slot)] = 1u;
+    }
+}
+
+void SybilaEngine::upload_slot_logit_bias(int req_slot,
+                                          const std::vector<std::pair<int32_t, float>>& logit_bias) {
+    const int root = ctx_.last_stage_root();
+    auto& ar       = ctx_.arena[root];
+    if (req_slot < 0 || req_slot >= ar.max_reqs) return;
+    if (!ar.logit_bias_ids_dev || !ar.logit_bias_vals_dev || !ar.logit_bias_counts_dev) return;
+
+    const bool was_dirty = (static_cast<size_t>(req_slot) < slot_bias_dirty_.size())
+        ? (slot_bias_dirty_[static_cast<size_t>(req_slot)] != 0u)
+        : true;
+
+    // Zero-overhead fast path: skip hipSetDevice + H2D + hipStreamSynchronize when bias is unused!
+    if (logit_bias.empty() && !was_dirty) {
+        return;
+    }
+
+    int32_t ids[GpuContext::max_logit_bias_per_req];
+    float   vals[GpuContext::max_logit_bias_per_req];
+    int32_t cnt = 0;
+    const int vocab = ctx_.manifest.vocab_size;
+
+    for (const auto& kv : logit_bias) {
+        if (cnt >= GpuContext::max_logit_bias_per_req) break;
+        const int32_t tid = kv.first;
+        const float   bv  = kv.second;
+        if (tid >= 0 && tid < vocab && std::isfinite(bv)) {
+            ids[cnt]  = tid;
+            vals[cnt] = bv;
+            ++cnt;
+        }
+    }
+
+    (void)hipSetDevice(ctx_.cfg.device_ids[static_cast<size_t>(root)]);
+    const hipStream_t st = ctx_.main_streams[root];
+    if (cnt == 0) {
+        // Async zero without host stall when clearing a previously biased slot!
+        (void)hipMemsetAsync(ar.logit_bias_counts_dev + req_slot, 0, sizeof(int32_t), st);
+        if (static_cast<size_t>(req_slot) < slot_bias_dirty_.size()) {
+            slot_bias_dirty_[static_cast<size_t>(req_slot)] = 0u;
+        }
+        return;
+    }
+
+    const size_t base_off =
+        static_cast<size_t>(req_slot) * static_cast<size_t>(GpuContext::max_logit_bias_per_req);
+    (void)hipMemcpyAsync(ar.logit_bias_ids_dev + base_off, ids,
+                         static_cast<size_t>(cnt) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+    (void)hipMemcpyAsync(ar.logit_bias_vals_dev + base_off, vals,
+                         static_cast<size_t>(cnt) * sizeof(float), hipMemcpyHostToDevice, st);
+    (void)hipMemcpyAsync(ar.logit_bias_counts_dev + req_slot, &cnt, sizeof(int32_t),
+                         hipMemcpyHostToDevice, st);
+    (void)hipStreamSynchronize(st);
+    if (static_cast<size_t>(req_slot) < slot_bias_dirty_.size()) {
+        slot_bias_dirty_[static_cast<size_t>(req_slot)] = 1u;
+    }
 }
 
 void SybilaEngine::upload_slot_sampling_desc(int req_slot,
@@ -390,9 +676,10 @@ void SybilaEngine::run_decode_verify_step_rank(int rank,
                                                bool stochastic_mode,
                                                bool use_rope_delta,
                                                bool graph_capture,
-                                               StageProfile* prof) {
+                                               StageProfile* prof,
+                                               const DecodeStepExtras* extras) {
     run_decode_stage_rank(rank, ctx_.stage_of(rank), num_reqs, spec_k, max_step_ctx,
-                          stochastic_mode, use_rope_delta, graph_capture, prof);
+                          stochastic_mode, use_rope_delta, graph_capture, prof, extras);
 }
 
 void SybilaEngine::run_decode_stage_rank(int rank,
@@ -403,11 +690,14 @@ void SybilaEngine::run_decode_stage_rank(int rank,
                                          bool stochastic_mode,
                                          bool use_rope_delta,
                                          bool graph_capture,
-                                         StageProfile* prof) {
+                                         StageProfile* prof,
+                                         const DecodeStepExtras* extras) {
     auto& ar = ctx_.arena[rank];
-    const int  qlen       = spec_k + 1;
-    const int  num_tokens = num_reqs * qlen;
-    const bool is_last    = (stage == ctx_.pp_size - 1);
+    const DecodeStepExtras ex = (extras != nullptr) ? *extras : DecodeStepExtras{};
+    const int  eff_draft_k = ex.skip_spec_draft ? 0 : ((ex.draft_k >= 0) ? ex.draft_k : spec_k);
+    const int  qlen        = spec_k + 1;
+    const int  num_tokens  = num_reqs * qlen;
+    const bool is_last     = (stage == ctx_.pp_size - 1);
 
     // 1. Target Forward Pass for this pipeline stage (stage == 0..pp_size-1)
     TargetForwardArgs targs{};
@@ -416,7 +706,7 @@ void SybilaEngine::run_decode_stage_rank(int rank,
     targs.qlen_uniform            = qlen;
     targs.max_ctx_len             = max_step_ctx;
     targs.prefill_mode            = 0;
-    targs.capture_h_for_spec      = (is_last && spec_k > 0);
+    targs.capture_h_for_spec      = (is_last && !ex.skip_spec_draft && (spec_k > 0 || eff_draft_k > 0));
     targs.run_lm_head             = is_last;
     targs.lm_head_tok_offset      = 0;
     targs.lm_head_num_toks        = is_last ? num_tokens : 0;
@@ -438,7 +728,7 @@ void SybilaEngine::run_decode_stage_rank(int rank,
 
     if (is_last) {
         run_decode_verify_tail_rank(rank, num_reqs, spec_k, max_step_ctx,
-                                    stochastic_mode, use_rope_delta, graph_capture);
+                                    stochastic_mode, use_rope_delta, graph_capture, extras);
     }
 }
 
@@ -448,8 +738,11 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
                                                int max_step_ctx,
                                                bool stochastic_mode,
                                                bool use_rope_delta,
-                                               bool graph_capture) {
+                                               bool graph_capture,
+                                               const DecodeStepExtras* extras) {
     const ModelCapabilities& caps = arch_->capabilities();
+    const DecodeStepExtras ex = (extras != nullptr) ? *extras : DecodeStepExtras{};
+    const int eff_draft_k = ex.skip_spec_draft ? 0 : ((ex.draft_k >= 0) ? ex.draft_k : spec_k);
     auto& ar = ctx_.arena[rank];
     const int  root    = ctx_.last_stage_root();
     const bool is_root = (rank == root);
@@ -487,10 +780,25 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
             spec_k,
             stream);
     } else {
-        // Stochastic / Penalties Verify on last_stage_root via finegrained UVA logits + req_slot draft_probs!
+        // Stochastic / Penalties / Grammar / Logit-Bias / Logprobs Verify on last_stage_root!
         sybila_xgmi_barrier(&ctx_.xgmi_peers[rank], stream);
         if (is_root) {
             sybila_gather_logits_f32(&ctx_.logits_peers, ar.full_logits_f32, num_tokens, stream);
+            if (ex.apply_bitmask || ex.apply_bias) {
+                sybila_apply_vocab_bitmask_and_bias(
+                    ar.full_logits_f32,
+                    ex.apply_bitmask ? ar.vocab_bitmask_dev : nullptr,
+                    ex.apply_bitmask ? ar.bitmask_words : 0,
+                    ex.apply_bias ? ar.logit_bias_ids_dev : nullptr,
+                    ex.apply_bias ? ar.logit_bias_vals_dev : nullptr,
+                    ex.apply_bias ? ar.logit_bias_counts_dev : nullptr,
+                    GpuContext::max_logit_bias_per_req,
+                    ar.step_req_slots,
+                    num_reqs,
+                    qlen,
+                    vocab_size,
+                    stream);
+            }
             sybila_apply_penalties_and_filter_probs(
                 ar.full_logits_f32,
                 ar.sampling_argmax,
@@ -521,6 +829,39 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
                 kMaxSpecK,
                 vocab_size,
                 stream);
+
+            // Compute exact FP32 log-softmax logprobs BEFORE MTP overwrites local_logits_f32!
+            // Re-gather from untouched local_logits_f32 + re-apply bitmask/bias so stochastic
+            // softmax probabilities in full_logits_f32 never corrupt log-softmax computation.
+            if (ex.compute_logprobs && ar.chosen_logprobs_dev != nullptr) {
+                sybila_gather_logits_f32(&ctx_.logits_peers, ar.full_logits_f32, num_tokens, stream);
+                if (ex.apply_bitmask || ex.apply_bias) {
+                    sybila_apply_vocab_bitmask_and_bias(
+                        ar.full_logits_f32,
+                        ex.apply_bitmask ? ar.vocab_bitmask_dev : nullptr,
+                        ex.apply_bitmask ? ar.bitmask_words : 0,
+                        ex.apply_bias ? ar.logit_bias_ids_dev : nullptr,
+                        ex.apply_bias ? ar.logit_bias_vals_dev : nullptr,
+                        ex.apply_bias ? ar.logit_bias_counts_dev : nullptr,
+                        GpuContext::max_logit_bias_per_req,
+                        ar.step_req_slots,
+                        num_reqs,
+                        qlen,
+                        vocab_size,
+                        stream);
+                }
+                const int top_k_lp = std::clamp(ex.top_logprobs_k, 0, GpuContext::max_top_logprobs);
+                sybila_compute_token_logprobs(
+                    ar.full_logits_f32,
+                    ar.sampling_emitted_ids,
+                    ar.chosen_logprobs_dev,
+                    (top_k_lp > 0) ? ar.top_logprob_ids_dev : nullptr,
+                    (top_k_lp > 0) ? ar.top_logprob_vals_dev : nullptr,
+                    num_tokens,
+                    vocab_size,
+                    top_k_lp,
+                    stream);
+            }
         }
         sybila_xgmi_barrier(&ctx_.xgmi_peers[rank], stream);
         sybila_mtp_commit_from_decisions(
@@ -545,9 +886,10 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
             stream);
     }
 
-    // 3. Speculative MTP Extend + Draft Steps (select_nacc_rows = true for BOTH greedy & stochastic!)
-    if (spec_k > 0 && caps.spec_mode == SpecMode::kMtp && arch_->is_spec_loaded()) {
-        // 3a. Extend MTP on K+1 tokens, computing LM-head ONLY on the B accepted rows!
+    // 3. Speculative MTP Extend + Draft Steps (supports steady-state AND Sliding-K transitions!)
+    if (eff_draft_k > 0 && !ex.skip_spec_draft &&
+        caps.spec_mode == SpecMode::kMtp && arch_->is_spec_loaded()) {
+        // 3a. Extend MTP on K_verify+1 tokens, computing LM-head ONLY on the B accepted rows!
         MtpForwardArgs ext{};
         ext.num_reqs           = num_reqs;
         ext.num_tokens         = num_tokens;
@@ -558,12 +900,12 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
         ext.tok_req_slot_dev   = ar.step_tok_req_slot;
         ext.max_ctx_len        = max_step_ctx;
         ext.h_out_dev          = ar.mtp_h_a;
-        ext.preds_out_dev      = ar.mtp_step_preds; // B rows because select_nacc_rows == true!
+        ext.preds_out_dev      = ar.mtp_step_preds; // B rows
         ext.use_mm_embeds      = false;
         ext.use_mrope          = false;
         ext.use_rope_delta     = use_rope_delta;
         ext.output_full_logits = stochastic_mode;
-        ext.select_nacc_rows   = true;
+        ext.select_nacc_rows   = (spec_k > 0);
         ext.select_mtp_k       = spec_k;
         ext.is_prefill         = false;
         ext.graph_capture_mode = graph_capture;
@@ -575,6 +917,13 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
             sybila_xgmi_barrier(&ctx_.xgmi_peers[rank], stream);
             if (is_root) {
                 sybila_gather_logits_f32(&ctx_.logits_peers, ar.full_logits_f32, num_reqs, stream);
+                if (ex.apply_bias) {
+                    sybila_apply_vocab_bitmask_and_bias(
+                        ar.full_logits_f32, nullptr, 0,
+                        ar.logit_bias_ids_dev, ar.logit_bias_vals_dev, ar.logit_bias_counts_dev,
+                        GpuContext::max_logit_bias_per_req,
+                        ar.step_req_slots, num_reqs, 1, vocab_size, stream);
+                }
                 sybila_apply_penalties_and_filter_probs(
                     ar.full_logits_f32,
                     ar.sampling_argmax,
@@ -601,27 +950,62 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
             d1_preds = ctx_.arena[root].sampling_draft_preds;
         }
 
-        sybila_mtp_select_extend_seed_from_step_preds(
-            d1_preds,
-            ar.mtp_h_a,
-            ar.num_accepted,
-            ar.step_req_slots,
-            arch_->req_seq_lens_dev(rank),
-            arch_->block_table_dev(rank),
-            bt_stride,
-            kv_bs,
-            state_dim,
-            ar.draft_tokens,
-            ar.mtp_cur_ids,
-            ar.mtp_cur_pos,
-            ar.mtp_cur_kv_slots,
-            ar.mtp_cur_h,
-            num_reqs,
-            spec_k,
-            stream);
+        if (spec_k == 0) {
+            // Sliding-K transition from K=0 -> eff_draft_k > 0 (recovery probe / warm-up)
+            (void)hipMemcpyAsync(ar.mtp_cur_h, ar.mtp_h_a,
+                                 static_cast<size_t>(num_reqs) * static_cast<size_t>(state_dim) * sizeof(uint16_t),
+                                 hipMemcpyDeviceToDevice, stream);
+            (void)hipMemcpyAsync(ar.mtp_cur_pos, ar.step_positions,
+                                 static_cast<size_t>(num_reqs) * sizeof(int64_t),
+                                 hipMemcpyDeviceToDevice, stream);
+            sybila_mtp_advance_draft_step(
+                d1_preds,
+                ar.step_req_slots,
+                arch_->block_table_dev(rank),
+                bt_stride,
+                kv_bs,
+                ar.draft_tokens,
+                ar.mtp_cur_ids,
+                ar.mtp_cur_pos,
+                ar.mtp_cur_kv_slots,
+                /*draft_step_idx=*/0,
+                num_reqs,
+                eff_draft_k,
+                stream);
+        } else {
+            sybila_mtp_select_extend_seed_from_step_preds(
+                d1_preds,
+                ar.mtp_h_a,
+                ar.num_accepted,
+                ar.step_req_slots,
+                arch_->req_seq_lens_dev(rank),
+                arch_->block_table_dev(rank),
+                bt_stride,
+                kv_bs,
+                state_dim,
+                ar.draft_tokens,
+                ar.mtp_cur_ids,
+                ar.mtp_cur_pos,
+                ar.mtp_cur_kv_slots,
+                ar.mtp_cur_h,
+                num_reqs,
+                spec_k,
+                stream);
+            if (eff_draft_k != spec_k) {
+                (void)hipMemcpy2DAsync(
+                    ar.draft_tokens,
+                    static_cast<size_t>(eff_draft_k) * sizeof(int32_t),
+                    d1_preds,
+                    sizeof(int32_t),
+                    sizeof(int32_t),
+                    static_cast<size_t>(num_reqs),
+                    hipMemcpyDeviceToDevice,
+                    stream);
+            }
+        }
 
-        // 3b. Draft steps k = 1 .. spec_k - 1
-        for (int dk = 1; dk < spec_k; ++dk) {
+        // 3b. Draft steps k = 1 .. eff_draft_k - 1
+        for (int dk = 1; dk < eff_draft_k; ++dk) {
             MtpForwardArgs dargs{};
             dargs.num_reqs           = num_reqs;
             dargs.num_tokens         = num_reqs;
@@ -648,6 +1032,13 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
                 sybila_xgmi_barrier(&ctx_.xgmi_peers[rank], stream);
                 if (is_root) {
                     sybila_gather_logits_f32(&ctx_.logits_peers, ar.full_logits_f32, num_reqs, stream);
+                    if (ex.apply_bias) {
+                        sybila_apply_vocab_bitmask_and_bias(
+                            ar.full_logits_f32, nullptr, 0,
+                            ar.logit_bias_ids_dev, ar.logit_bias_vals_dev, ar.logit_bias_counts_dev,
+                            GpuContext::max_logit_bias_per_req,
+                            ar.step_req_slots, num_reqs, 1, vocab_size, stream);
+                    }
                     sybila_apply_penalties_and_filter_probs(
                         ar.full_logits_f32,
                         ar.sampling_argmax,
@@ -656,7 +1047,7 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
                         ar.sampling_descs,
                         ar.step_req_slots,
                         ar.draft_tokens,
-                        spec_k,
+                        eff_draft_k,
                         0,
                         dk,
                         num_reqs, 1, vocab_size, stream);
@@ -689,17 +1080,18 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
                 ar.mtp_cur_kv_slots,
                 dk,
                 num_reqs,
-                spec_k,
+                eff_draft_k,
                 stream);
         }
         // Keep mtp_cur_h pointer restored to deterministic address inside HIPGraph!
-        if (((spec_k - 1) & 1) != 0) {
+        if (((eff_draft_k - 1) & 1) != 0) {
             (void)hipMemcpyAsync(ar.mtp_h_b, ar.mtp_cur_h,
                                  static_cast<size_t>(num_reqs) * static_cast<size_t>(state_dim) * sizeof(uint16_t),
                                  hipMemcpyDeviceToDevice, stream);
             std::swap(ar.mtp_cur_h, ar.mtp_h_b);
         }
-    } else if (spec_k > 0 && caps.spec_mode == SpecMode::kDspark && arch_->is_spec_loaded()) {
+    } else if (eff_draft_k > 0 && !ex.skip_spec_draft &&
+               caps.spec_mode == SpecMode::kDspark && arch_->is_spec_loaded()) {
         // DSpark 3-layer parallel draft + Rank-256 Markov head (100% HIPGraph-safe!)
         MtpForwardArgs dargs{};
         dargs.num_reqs           = num_reqs;
@@ -711,7 +1103,7 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
         dargs.max_ctx_len        = max_step_ctx;
         dargs.preds_out_dev      = ar.draft_tokens;
         dargs.output_full_logits = stochastic_mode;
-        dargs.select_mtp_k       = spec_k;
+        dargs.select_mtp_k       = eff_draft_k;
         dargs.is_prefill         = false;
         dargs.graph_capture_mode = graph_capture;
         arch_->forward_mtp_rank(ctx_, rank, dargs);
@@ -731,7 +1123,7 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
         : 0;
     sybila_prepare_next_step_and_publish(
         ar.next_anchor_ids,
-        (spec_k > 0) ? ar.draft_tokens : nullptr,
+        (eff_draft_k == spec_k && spec_k > 0) ? ar.draft_tokens : nullptr,
         ar.emitted_ids,
         ar.num_accepted,
         ar.step_req_slots,
@@ -840,7 +1232,13 @@ GenerateResult SybilaEngine::generate_batch_impl(
     const MultimodalInput* mm)
 {
     GenerateResult res;
-    if (!initialized_ || prompts.empty()) return res;
+    if (!initialized_ || sleep_level_.load(std::memory_order_acquire) != 0 || prompts.empty()) {
+        if (sleep_level_.load(std::memory_order_acquire) != 0 && !prompts.empty()) {
+            res.output_tokens.resize(prompts.size());
+            res.finish_reasons.assign(prompts.size(), FinishReason::kError);
+        }
+        return res;
+    }
 
     const int B = std::min(static_cast<int>(prompts.size()), ctx_.cfg.max_batch_size);
     const int K = ctx_.cfg.spec_k;

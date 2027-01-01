@@ -256,7 +256,11 @@ public:
                            int max_blocks,
                            int max_blocks_per_req,
                            int prefix_cache_slots) override;
+    void free_state_pools(GpuContext& ctx) override;
     void free_resources(GpuContext& ctx) override;
+    bool sleep_weights(GpuContext& ctx, int level) override;
+    bool wake_weights(GpuContext& ctx, SafetensorsIndex* ckpt_for_l2 = nullptr) override;
+    bool weights_sleeping() const noexcept override { return sleep_level_ != 0; }
 
     int32_t* block_table_dev(int rank) const override;
     int32_t* committed_slot_dev(int rank) const override;
@@ -530,8 +534,9 @@ private:
         void*     sh_out         = nullptr; // [T, 5120] BF16
         float*    moe_out_f32    = nullptr; // [T, 5120] FP32
         void*     moe_inter_bf16 = nullptr; // [T * kTopKExperts, moe_inter_local] BF16
-        int32_t*  moe_topk_ids   = nullptr; // [T * kTopKExperts]
-        float*    moe_topk_w     = nullptr; // [T * kTopKExperts]
+        int32_t*  moe_topk_ids          = nullptr; // [T * kTopKExperts]
+        int32_t*  moe_ep_local_topk_ids = nullptr; // [T * kTopKExperts] (EP local_eid or -1)
+        float*    moe_topk_w            = nullptr; // [T * kTopKExperts]
         int32_t*  moe_exp_counts = nullptr; // [384]
         int32_t*  moe_exp_offs   = nullptr; // [385]
         int32_t*  moe_sorted     = nullptr; // [T * kTopKExperts]
@@ -561,7 +566,26 @@ private:
         int32_t*  oob_flag       = nullptr; // [1]
     };
 
-    ArchScratchView plan_scratch(void* base, int tp_size, int max_toks, int max_dec_toks) const;
+    struct TrackedWeightBuf {
+        void* (*get)(void* slot) = nullptr;
+        void  (*set)(void* slot, void* p) = nullptr;
+        void*  slot  = nullptr;
+        size_t bytes = 0;
+
+        template <typename T>
+        static TrackedWeightBuf make(T*& field, size_t nbytes) noexcept {
+            TrackedWeightBuf rec;
+            rec.get = [](void* s) -> void* { return static_cast<void*>(*static_cast<T**>(s)); };
+            rec.set = [](void* s, void* p) { *static_cast<T**>(s) = static_cast<T*>(p); };
+            rec.slot  = static_cast<void*>(&field);
+            rec.bytes = nbytes;
+            return rec;
+        }
+    };
+
+    void free_weights(GpuContext& ctx);
+    void collect_weight_slots(int rank);
+    ArchScratchView plan_scratch(void* base, int tp_size, int ep_size, int max_toks, int max_dec_toks) const;
     void run_mxfp8_linear(GpuContext& ctx, int rank,
                           const void* x_bf16, const Mxfp8Weight& w, void* out_bf16,
                           int M, hipStream_t stream) const;
@@ -594,6 +618,14 @@ private:
                              int T, int E, int topk, int n_slices, hipStream_t stream,
                              const float* router_bias_vl = nullptr,
                              const int32_t* vis_map = nullptr) const;
+    void run_mxfp4_moe_generic(GpuContext& ctx, int rank,
+                               const void* x_bf16,
+                               const void* router_w, const void* router_w_p16, const float* router_bias,
+                               const uint8_t* w13_fp4, const uint8_t* w13_scale,
+                               const uint8_t* w2_fp4,  const uint8_t* w2_scale,
+                               int T, int E, int topk, int moe_inter_l, bool ep_active, hipStream_t stream,
+                               const float* router_bias_vl = nullptr,
+                               const int32_t* vis_map = nullptr) const;
     void run_grouped_wo_a(GpuContext& ctx, int rank,
                           const void* attn_out_bf16,
                           const std::array<Mxfp8Weight, kOGroups>& wo_a_grps,
@@ -604,11 +636,15 @@ private:
     std::array<RankWeights, kMaxTp>        weights_{};
     std::array<RankStatePool, kMaxTp>      pools_{};
     std::array<ArchScratchView, kMaxTp>    scratch_{};
+    std::array<std::vector<TrackedWeightBuf>, kMaxTp> weight_slots_{};
+    std::array<std::vector<uint8_t>, kMaxTp>          host_weight_slab_{};
     EngramHost                             engram_host_{};
     SlidingKController                     sliding_k_{};
     int                                    tp_size_       = 1;
     int                                    pp_size_       = 1;
+    int                                    ep_size_       = 1;
     int                                    total_ranks_   = 1;
+    int                                    sleep_level_   = 0;
     int                                    max_pos_       = 131072;
     bool                                   weights_loaded_ = false;
     bool                                   dspark_loaded_ = false;

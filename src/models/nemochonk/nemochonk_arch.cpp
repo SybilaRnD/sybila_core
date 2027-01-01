@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -84,6 +85,22 @@ bool upload_gpu_bytes(void** dst, const void* src, size_t bytes, hipStream_t str
         return false;
     }
     (void)hipStreamSynchronize(stream);
+    return true;
+}
+
+template <typename TrackVec, typename T>
+bool upload_gpu_tracked(T*& dst, const void* src, size_t bytes, hipStream_t stream,
+                        const char* tag, TrackVec* tracker) {
+    void* raw = nullptr;
+    if (!upload_gpu_bytes(&raw, src, bytes, stream, tag)) {
+        dst = nullptr;
+        return false;
+    }
+    dst = static_cast<T*>(raw);
+    if (tracker && raw != nullptr && bytes > 0) {
+        using RecT = typename TrackVec::value_type;
+        tracker->push_back(RecT::make(dst, bytes));
+    }
     return true;
 }
 
@@ -180,6 +197,7 @@ bool read_bf16_slice(
 }
 
 // Quantize BF16 [rows, cols] -> OCP MXFP8 (honoring companion .qscale_weight when present!)
+template <typename TrackVec>
 bool quantize_bf16_slice_to_mxfp8_gpu(
     const SafetensorsIndex& ckpt,
     const std::string& weight_name,
@@ -188,7 +206,8 @@ bool quantize_bf16_slice_to_mxfp8_gpu(
     int64_t row_off, int64_t col_off,
     uint8_t** out_w_gpu,
     uint8_t** out_s_gpu,
-    hipStream_t stream)
+    hipStream_t stream,
+    TrackVec* tracker = nullptr)
 {
     if (!out_w_gpu || !out_s_gpu || rows <= 0 || cols <= 0 || (cols % 32) != 0 || (col_off % 32) != 0) {
         return true;
@@ -289,10 +308,11 @@ bool quantize_bf16_slice_to_mxfp8_gpu(
 
     const std::string tag_w = weight_name + ".mxfp8";
     const std::string tag_s = weight_name + ".mxfp8_scale";
-    return upload_gpu_bytes(reinterpret_cast<void**>(out_w_gpu), w_fp8.data(), w_fp8.size(), stream, tag_w.c_str()) &&
-           upload_gpu_bytes(reinterpret_cast<void**>(out_s_gpu), w_sc.data(), w_sc.size(), stream, tag_s.c_str());
+    return upload_gpu_tracked(*out_w_gpu, w_fp8.data(), w_fp8.size(), stream, tag_w.c_str(), tracker) &&
+           upload_gpu_tracked(*out_s_gpu, w_sc.data(), w_sc.size(), stream, tag_s.c_str(), tracker);
 }
 
+template <typename TrackVec>
 bool load_bf16_tensor_gpu(
     const SafetensorsIndex& ckpt,
     const std::string& name,
@@ -301,6 +321,7 @@ bool load_bf16_tensor_gpu(
     int64_t col_off, int64_t cols,
     void** gpu_dst,
     hipStream_t stream,
+    TrackVec* tracker,
     uint8_t** mxfp8_w_dst = nullptr,
     uint8_t** mxfp8_s_dst = nullptr)
 {
@@ -308,22 +329,24 @@ bool load_bf16_tensor_gpu(
     if (!read_bf16_slice(ckpt, name, exp_rows, exp_cols, row_off, rows, col_off, cols, buf.data())) {
         return false;
     }
-    if (!upload_gpu_bytes(gpu_dst, buf.data(), buf.size() * 2ULL, stream, name.c_str())) {
+    if (!upload_gpu_tracked(*gpu_dst, buf.data(), buf.size() * 2ULL, stream, name.c_str(), tracker)) {
         return false;
     }
     if (mxfp8_w_dst && mxfp8_s_dst) {
         return quantize_bf16_slice_to_mxfp8_gpu(
-            ckpt, name, buf.data(), rows, cols, row_off, col_off, mxfp8_w_dst, mxfp8_s_dst, stream);
+            ckpt, name, buf.data(), rows, cols, row_off, col_off, mxfp8_w_dst, mxfp8_s_dst, stream, tracker);
     }
     return true;
 }
 
+template <typename TrackVec>
 bool load_bf16_or_f32_1d_as_bf16_gpu(
     const SafetensorsIndex& ckpt,
     const std::string& name,
     int64_t exp_len,
     void** gpu_dst,
-    hipStream_t stream)
+    hipStream_t stream,
+    TrackVec* tracker)
 {
     const SafetensorEntry* te = ckpt.find(name);
     if (!te || te->shape.size() != 1 || te->shape[0] != exp_len) {
@@ -343,16 +366,18 @@ bool load_bf16_or_f32_1d_as_bf16_gpu(
         std::fprintf(stderr, "[sybila][nemochonk] Unsupported dtype for 1D tensor '%s'\n", name.c_str());
         return false;
     }
-    return upload_gpu_bytes(gpu_dst, out.data(), out.size() * 2ULL, stream, name.c_str());
+    return upload_gpu_tracked(*gpu_dst, out.data(), out.size() * 2ULL, stream, name.c_str(), tracker);
 }
 
+template <typename TrackVec>
 bool load_f32_1d_gpu(
     const SafetensorsIndex& ckpt,
     const std::string& name,
     int64_t exp_len,
     int64_t off, int64_t len,
     float** gpu_dst,
-    hipStream_t stream)
+    hipStream_t stream,
+    TrackVec* tracker)
 {
     const SafetensorEntry* te = ckpt.find(name);
     if (!te || te->shape.size() != 1 || te->shape[0] != exp_len) {
@@ -373,7 +398,7 @@ bool load_f32_1d_gpu(
     } else {
         return false;
     }
-    return upload_gpu_bytes(reinterpret_cast<void**>(gpu_dst), out.data(), out.size() * 4ULL, stream, name.c_str());
+    return upload_gpu_tracked(*gpu_dst, out.data(), out.size() * 4ULL, stream, name.c_str(), tracker);
 }
 
 inline int choose_dsa_splits(
@@ -549,7 +574,13 @@ size_t NemoChonkArch::estimate_non_kv_vram_bytes(const EngineConfig& cfg, const 
     const size_t gdp_conv_slot = static_cast<size_t>(gdp_conv_l) * 3ULL * 2ULL;
     const size_t gdp_ssm_slot  = static_cast<size_t>(gdp_heads_l) * 64ULL * 128ULL * 4ULL;
     const int pc_slots = std::max(cfg.prefix_cache_slots, 0);
-    const size_t overhead_b = 3584ULL << 20;
+    const int max_toks = std::max({cfg.max_batched_tokens, cfg.prefill_chunk_size,
+                                   max_reqs * (kMaxSpecK + 1), kRingMinRows});
+    const size_t ep_arena_delta = cfg.is_ep_active()
+        ? (static_cast<size_t>(max_toks) * static_cast<size_t>(m.nemochonk.num_experts_per_tok) *
+           static_cast<size_t>(m.nemochonk.moe_inter_size - m.nemochonk.moe_inter_size / tp) * 2ULL)
+        : 0ULL;
+    const size_t overhead_b = (3584ULL << 20) + ep_arena_delta;
 
     size_t max_stage_vram = 0;
     for (int s = 0; s < pp; ++s) {
@@ -592,7 +623,7 @@ void NemoChonkArch::carve_arch_arena(
     const int dense_i_l     = p.dense_inter_size / tp;
     const int shared_i_l    = p.shared_inter_size / tp;
     const int ffn_i_l       = std::max(dense_i_l, shared_i_l);
-    const int moe_i_l       = p.moe_inter_size / tp;
+    const int moe_i_l       = cfg.is_ep_active() ? p.moe_inter_size : (p.moe_inter_size / tp);
     const int mtp_k_l       = (2 * H) / tp;
     const int chunk_cap     = std::max(cfg.prefill_chunk_size, 64);
     const int max_tiles     = std::max((max_toks * p.num_experts_per_tok + 31) / 32 + p.num_experts,
@@ -634,6 +665,7 @@ void NemoChonkArch::carve_arch_arena(
     carve(out.shared_out,          static_cast<size_t>(max_toks) * H * 2ULL);
 
     carve(out.topk_ids,            static_cast<size_t>(max_toks) * p.num_experts_per_tok * 4ULL);
+    carve(out.ep_local_topk_ids,   static_cast<size_t>(max_toks) * p.num_experts_per_tok * 4ULL);
     carve(out.topk_weights,        static_cast<size_t>(max_toks) * p.num_experts_per_tok * 4ULL);
     carve(out.moe_latent_in,       static_cast<size_t>(max_toks) * p.moe_latent_dim * 2ULL);
     carve(out.moe_inter,           static_cast<size_t>(max_toks) * p.num_experts_per_tok * moe_i_l * 2ULL);
@@ -784,6 +816,20 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     const auto& cfg = ctx.cfg;
     const auto& m   = ctx.manifest;
     const auto& p   = m.nemochonk;
+
+    if (cfg.ep_size != 1 && cfg.ep_size != tp_size_) {
+        std::fprintf(stderr, "[sybila][nemochonk] ERROR: ep_size=%d must be 1 or equal to tp_size=%d\n",
+                     cfg.ep_size, tp_size_);
+        return false;
+    }
+    if (cfg.is_ep_active() && (p.num_experts % cfg.ep_size != 0)) {
+        std::fprintf(stderr, "[sybila][nemochonk] ERROR: ep_size=%d does not evenly divide num_experts=%d\n",
+                     cfg.ep_size, p.num_experts);
+        return false;
+    }
+    ep_size_ = cfg.is_ep_active() ? cfg.ep_size : 1;
+    const bool ep_active = (ep_size_ > 1);
+
     const int H     = m.hidden_size;
     const int V     = m.vocab_size;
     const int v_l   = cfg.vocab_local(m);
@@ -803,7 +849,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     const int dsa_qkv_rows  = (dsa_qh_l + 2 * p.dsa_n_kv_heads) * p.dsa_head_dim;
     const int dense_i_l     = p.dense_inter_size / tp_size_;
     const int shared_i_l    = p.shared_inter_size / tp_size_;
-    const int moe_i_l       = p.moe_inter_size / tp_size_;
+    const int moe_i_l       = ep_active ? p.moe_inter_size : (p.moe_inter_size / tp_size_);
     const int up_k_l        = p.moe_latent_dim / tp_size_;
     const int mtp_k_l       = (2 * H) / tp_size_;
 
@@ -823,12 +869,15 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
 
         hipStream_t st = ctx.main_streams[rank];
         RankWeights& rw = weights_[rank];
+        auto* trk = &weight_slots_[rank];
+        trk->clear();
+        std::vector<uint8_t>().swap(host_weight_slab_[rank]);
         MoeHostStaging moe_stg;
 
         auto load_wide_conn = [&](const std::string& pfx, WideResWeights& dst) -> bool {
-            return load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".reader.read_logit", 3, &dst.read_logit, st) &&
-                   load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".writer.write_logit", 3, &dst.write_logit, st) &&
-                   load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".writer.discount.retention_logit", 3, &dst.retention_logit, st);
+            return load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".reader.read_logit", 3, &dst.read_logit, st, trk) &&
+                   load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".writer.write_logit", 3, &dst.write_logit, st, trk) &&
+                   load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".writer.discount.retention_logit", 3, &dst.retention_logit, st, trk);
         };
 
         auto load_gdp = [&](const std::string& pfx, GdpWeights& dst) -> bool {
@@ -853,7 +902,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             if (!read_bf16_slice(ckpt, pfx + ".w_decay.weight", p.gdp_n_heads, H, h_off, d_l, 0, H, in_proj.data() + rc * H)) return false;
             rc += static_cast<size_t>(d_l);
             if (!read_bf16_slice(ckpt, pfx + ".w_beta.weight", gdp_beta_dim, H, h_off * p.gdp_num_hh, b_l, 0, H, in_proj.data() + rc * H)) return false;
-            if (!upload_gpu_bytes(&dst.in_proj_qkvz_ab, in_proj.data(), in_proj.size() * 2ULL, st, (pfx + ".in_proj").c_str())) return false;
+            if (!upload_gpu_tracked(dst.in_proj_qkvz_ab, in_proj.data(), in_proj.size() * 2ULL, st, (pfx + ".in_proj").c_str(), trk)) return false;
 
             std::vector<uint16_t> conv(static_cast<size_t>(gdp_conv_l) * p.gdp_conv_kernel, 0);
             if (!read_bf16_slice(ckpt, pfx + ".q_conv1d.weight", gdp_q_dim, p.gdp_conv_kernel, h_off * p.gdp_qk_head_dim, q_l, 0, p.gdp_conv_kernel, conv.data()) ||
@@ -861,7 +910,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                 !read_bf16_slice(ckpt, pfx + ".v_conv1d.weight", gdp_v_dim, p.gdp_conv_kernel, h_off * p.gdp_num_hh * p.gdp_v_head_dim, v_l_ch, 0, p.gdp_conv_kernel, conv.data() + static_cast<size_t>(q_l + k_l) * p.gdp_conv_kernel)) {
                 return false;
             }
-            if (!upload_gpu_bytes(&dst.conv1d_w, conv.data(), conv.size() * 2ULL, st, (pfx + ".conv1d").c_str())) return false;
+            if (!upload_gpu_tracked(dst.conv1d_w, conv.data(), conv.size() * 2ULL, st, (pfx + ".conv1d").c_str(), trk)) return false;
 
             const SafetensorEntry* ta = ckpt.find(pfx + ".decay.A_log");
             const SafetensorEntry* tb = ckpt.find(pfx + ".decay.dt_bias");
@@ -891,13 +940,13 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             for (int i = 0; i < gdp_heads_l; ++i) {
                 neg_exp_a[static_cast<size_t>(i)] = -std::exp(a_log[static_cast<size_t>(i)]);
             }
-            if (!upload_gpu_bytes(reinterpret_cast<void**>(&dst.A_log), a_log.data(), a_log.size() * 4ULL, st, "A_log") ||
-                !upload_gpu_bytes(reinterpret_cast<void**>(&dst.neg_exp_A), neg_exp_a.data(), neg_exp_a.size() * 4ULL, st, "neg_exp_A") ||
-                !upload_gpu_bytes(reinterpret_cast<void**>(&dst.dt_bias), dt_bias.data(), dt_bias.size() * 4ULL, st, "dt_bias")) {
+            if (!upload_gpu_tracked(dst.A_log, a_log.data(), a_log.size() * 4ULL, st, "A_log", trk) ||
+                !upload_gpu_tracked(dst.neg_exp_A, neg_exp_a.data(), neg_exp_a.size() * 4ULL, st, "neg_exp_A", trk) ||
+                !upload_gpu_tracked(dst.dt_bias, dt_bias.data(), dt_bias.size() * 4ULL, st, "dt_bias", trk)) {
                 return false;
             }
-            return load_bf16_tensor_gpu(ckpt, pfx + ".o_norm.weight", 1, gdp_out_dim, 0, 1, h_off * p.gdp_v_head_dim, z_l, &dst.o_norm_w, st) &&
-                   load_bf16_tensor_gpu(ckpt, pfx + ".wo.weight", H, gdp_out_dim, 0, H, h_off * p.gdp_v_head_dim, z_l, &dst.o_proj, st);
+            return load_bf16_tensor_gpu(ckpt, pfx + ".o_norm.weight", 1, gdp_out_dim, 0, 1, h_off * p.gdp_v_head_dim, z_l, &dst.o_norm_w, st, trk) &&
+                   load_bf16_tensor_gpu(ckpt, pfx + ".wo.weight", H, gdp_out_dim, 0, H, h_off * p.gdp_v_head_dim, z_l, &dst.o_proj, st, trk);
         };
 
         auto load_dsa = [&](const std::string& pfx, DsaWeights& dst) -> bool {
@@ -909,15 +958,15 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                 !read_bf16_slice(ckpt, pfx + ".wv.weight", p.dsa_head_dim, H, 0, p.dsa_head_dim, 0, H, qkv.data() + static_cast<size_t>(q_rows_l + p.dsa_head_dim) * H)) {
                 return false;
             }
-            if (!upload_gpu_bytes(&dst.qkv_proj, qkv.data(), qkv.size() * 2ULL, st, (pfx + ".qkv").c_str())) return false;
-            if (!load_bf16_tensor_gpu(ckpt, pfx + ".wo.weight", H, p.dsa_n_heads * p.dsa_head_dim, 0, H, q_row_off, q_rows_l, &dst.o_proj, st)) return false;
+            if (!upload_gpu_tracked(dst.qkv_proj, qkv.data(), qkv.size() * 2ULL, st, (pfx + ".qkv").c_str(), trk)) return false;
+            if (!load_bf16_tensor_gpu(ckpt, pfx + ".wo.weight", H, p.dsa_n_heads * p.dsa_head_dim, 0, H, q_row_off, q_rows_l, &dst.o_proj, st, trk)) return false;
 
             const std::string ip = pfx + ".indexer";
-            if (!load_bf16_tensor_gpu(ckpt, ip + ".q_input_norm.weight", 1, H, 0, 1, 0, H, &dst.idx_q_input_norm_w, st) ||
-                !load_bf16_tensor_gpu(ckpt, ip + ".q_input_norm.bias",   1, H, 0, 1, 0, H, &dst.idx_q_input_norm_b, st) ||
-                !load_bf16_tensor_gpu(ckpt, ip + ".wq_b.weight", p.dsa_idx_n_heads * p.dsa_idx_head_dim, H, 0, p.dsa_idx_n_heads * p.dsa_idx_head_dim, 0, H, &dst.idx_wq_b, st) ||
-                !load_bf16_tensor_gpu(ckpt, ip + ".k_norm.weight", 1, p.dsa_idx_head_dim, 0, 1, 0, p.dsa_idx_head_dim, &dst.idx_k_norm_w, st) ||
-                !load_bf16_tensor_gpu(ckpt, ip + ".k_norm.bias",   1, p.dsa_idx_head_dim, 0, 1, 0, p.dsa_idx_head_dim, &dst.idx_k_norm_b, st)) {
+            if (!load_bf16_tensor_gpu(ckpt, ip + ".q_input_norm.weight", 1, H, 0, 1, 0, H, &dst.idx_q_input_norm_w, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, ip + ".q_input_norm.bias",   1, H, 0, 1, 0, H, &dst.idx_q_input_norm_b, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, ip + ".wq_b.weight", p.dsa_idx_n_heads * p.dsa_idx_head_dim, H, 0, p.dsa_idx_n_heads * p.dsa_idx_head_dim, 0, H, &dst.idx_wq_b, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, ip + ".k_norm.weight", 1, p.dsa_idx_head_dim, 0, 1, 0, p.dsa_idx_head_dim, &dst.idx_k_norm_w, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, ip + ".k_norm.bias",   1, p.dsa_idx_head_dim, 0, 1, 0, p.dsa_idx_head_dim, &dst.idx_k_norm_b, st, trk)) {
                 return false;
             }
 
@@ -926,68 +975,71 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                 !read_bf16_slice(ckpt, ip + ".weights_proj.weight", p.dsa_idx_n_heads, H, 0, p.dsa_idx_n_heads, 0, H, wkw.data() + static_cast<size_t>(p.dsa_idx_head_dim) * H)) {
                 return false;
             }
-            return upload_gpu_bytes(&dst.idx_wk_weights_proj, wkw.data(), wkw.size() * 2ULL, st, (ip + ".wk_weights").c_str());
+            return upload_gpu_tracked(dst.idx_wk_weights_proj, wkw.data(), wkw.size() * 2ULL, st, (ip + ".wk_weights").c_str(), trk);
         };
 
         auto load_moe = [&](const std::string& pfx, bool has_wide_res, LatentMoeWeights& dst) -> bool {
             if (has_wide_res) {
-                if (!load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".shortcut_moe_reader.read_logit", 3, &dst.shortcut_read_logit, st)) return false;
+                if (!load_bf16_or_f32_1d_as_bf16_gpu(ckpt, pfx + ".shortcut_moe_reader.read_logit", 3, &dst.shortcut_read_logit, st, trk)) return false;
             }
-            if (!load_bf16_tensor_gpu(ckpt, pfx + ".shortcut_moe_pre_norm.weight", 1, H, 0, 1, 0, H, &dst.shortcut_pre_norm, st) ||
-                !load_bf16_tensor_gpu(ckpt, pfx + ".gate.weight", p.num_experts, H, 0, p.num_experts, 0, H, &dst.gate_w, st) ||
-                !load_f32_1d_gpu(ckpt, pfx + ".router_biases", p.num_experts, 0, p.num_experts, &dst.router_biases, st) ||
-                !load_bf16_tensor_gpu(ckpt, pfx + ".routed_expert_down_proj.weight", p.moe_latent_dim, H, 0, p.moe_latent_dim, 0, H, &dst.down_proj, st) ||
-                !load_bf16_tensor_gpu(ckpt, pfx + ".routed_expert_norm.weight", 1, p.moe_latent_dim, 0, 1, 0, p.moe_latent_dim, &dst.routed_norm, st) ||
-                !load_bf16_tensor_gpu(ckpt, pfx + ".routed_expert_up_proj.weight", H, p.moe_latent_dim, 0, H, tp_rank * up_k_l, up_k_l, &dst.up_proj, st) ||
-                !load_bf16_tensor_gpu(ckpt, pfx + ".shared_experts.w1.weight", p.shared_inter_size, H, tp_rank * shared_i_l, shared_i_l, 0, H, &dst.shared_w1, st,
+            if (!load_bf16_tensor_gpu(ckpt, pfx + ".shortcut_moe_pre_norm.weight", 1, H, 0, 1, 0, H, &dst.shortcut_pre_norm, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, pfx + ".gate.weight", p.num_experts, H, 0, p.num_experts, 0, H, &dst.gate_w, st, trk) ||
+                !load_f32_1d_gpu(ckpt, pfx + ".router_biases", p.num_experts, 0, p.num_experts, &dst.router_biases, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, pfx + ".routed_expert_down_proj.weight", p.moe_latent_dim, H, 0, p.moe_latent_dim, 0, H, &dst.down_proj, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, pfx + ".routed_expert_norm.weight", 1, p.moe_latent_dim, 0, 1, 0, p.moe_latent_dim, &dst.routed_norm, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, pfx + ".routed_expert_up_proj.weight", H, p.moe_latent_dim, 0, H, tp_rank * up_k_l, up_k_l, &dst.up_proj, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, pfx + ".shared_experts.w1.weight", p.shared_inter_size, H, tp_rank * shared_i_l, shared_i_l, 0, H, &dst.shared_w1, st, trk,
                                       cfg.use_mxfp8_decode ? &dst.shared_w1_mxfp8.weight : nullptr,
                                       cfg.use_mxfp8_decode ? &dst.shared_w1_mxfp8.weight_scale : nullptr) ||
-                !load_bf16_tensor_gpu(ckpt, pfx + ".shared_experts.w2.weight", H, p.shared_inter_size, 0, H, tp_rank * shared_i_l, shared_i_l, &dst.shared_w2, st,
+                !load_bf16_tensor_gpu(ckpt, pfx + ".shared_experts.w2.weight", H, p.shared_inter_size, 0, H, tp_rank * shared_i_l, shared_i_l, &dst.shared_w2, st, trk,
                                       cfg.use_mxfp8_decode ? &dst.shared_w2_mxfp8.weight : nullptr,
                                       cfg.use_mxfp8_decode ? &dst.shared_w2_mxfp8.weight_scale : nullptr)) {
                 return false;
             }
 
+            const ExpertRange er     = ep_expert_range(p.num_experts, ep_size_, tp_rank);
+            const int local_e        = er.count;
             const int64_t w1_pk      = p.moe_latent_dim / 2;
             const int64_t w1_sk      = p.moe_latent_dim / kMxfp4BlockSize;
-            const int64_t i_off      = static_cast<int64_t>(tp_rank) * moe_i_l;
+            const int64_t i_off      = ep_active ? 0 : (static_cast<int64_t>(tp_rank) * moe_i_l);
             const int64_t w1_e_bytes = static_cast<int64_t>(moe_i_l) * w1_pk;
             const int64_t s1_e_bytes = static_cast<int64_t>(moe_i_l) * w1_sk;
             const int64_t w2_k_tot   = p.moe_inter_size / 2;
             const int64_t w2_k_l     = moe_i_l / 2;
-            const int64_t w2_k_off   = static_cast<int64_t>(tp_rank) * w2_k_l;
+            const int64_t w2_k_off   = ep_active ? 0 : (static_cast<int64_t>(tp_rank) * w2_k_l);
             const int64_t w2_e_bytes = static_cast<int64_t>(p.moe_latent_dim) * w2_k_l;
             const int64_t s2_k_tot   = p.moe_inter_size / kMxfp4BlockSize;
             const int64_t s2_k_l     = moe_i_l / kMxfp4BlockSize;
-            const int64_t s2_k_off   = static_cast<int64_t>(tp_rank) * s2_k_l;
+            const int64_t s2_k_off   = ep_active ? 0 : (static_cast<int64_t>(tp_rank) * s2_k_l);
             const int64_t s2_e_bytes = static_cast<int64_t>(p.moe_latent_dim) * s2_k_l;
 
-            moe_stg.w1.resize(static_cast<size_t>(p.num_experts) * static_cast<size_t>(w1_e_bytes));
-            moe_stg.s1.resize(static_cast<size_t>(p.num_experts) * static_cast<size_t>(s1_e_bytes));
-            moe_stg.w2.resize(static_cast<size_t>(p.num_experts) * static_cast<size_t>(w2_e_bytes));
-            moe_stg.s2.resize(static_cast<size_t>(p.num_experts) * static_cast<size_t>(s2_e_bytes));
+            moe_stg.w1.resize(static_cast<size_t>(local_e) * static_cast<size_t>(w1_e_bytes));
+            moe_stg.s1.resize(static_cast<size_t>(local_e) * static_cast<size_t>(s1_e_bytes));
+            moe_stg.w2.resize(static_cast<size_t>(local_e) * static_cast<size_t>(w2_e_bytes));
+            moe_stg.s2.resize(static_cast<size_t>(local_e) * static_cast<size_t>(s2_e_bytes));
 
             std::atomic<bool> ok{true};
             constexpr int kIoThreads = 4;
             std::thread io_th[kIoThreads];
             for (int tid = 0; tid < kIoThreads; ++tid) {
                 io_th[tid] = std::thread([&, tid]() {
-                    const int e_beg = (p.num_experts * tid) / kIoThreads;
-                    const int e_end = (p.num_experts * (tid + 1)) / kIoThreads;
+                    const int le_beg = (local_e * tid) / kIoThreads;
+                    const int le_end = (local_e * (tid + 1)) / kIoThreads;
                     std::vector<uint8_t> row_tmp_w2(static_cast<size_t>(p.moe_latent_dim * w2_k_tot));
                     std::vector<uint8_t> row_tmp_s2(static_cast<size_t>(p.moe_latent_dim * s2_k_tot));
 
-                    for (int e = e_beg; e < e_end && ok.load(std::memory_order_relaxed); ++e) {
+                    for (int le = le_beg; le < le_end && ok.load(std::memory_order_relaxed); ++le) {
+                        const int e = er.start + le;
                         const std::string ep = pfx + ".experts." + std::to_string(e);
-                        uint8_t* w1_dst = moe_stg.w1.data() + static_cast<size_t>(e) * static_cast<size_t>(w1_e_bytes);
-                        uint8_t* s1_dst = moe_stg.s1.data() + static_cast<size_t>(e) * static_cast<size_t>(s1_e_bytes);
+                        uint8_t* w1_dst = moe_stg.w1.data() + static_cast<size_t>(le) * static_cast<size_t>(w1_e_bytes);
+                        uint8_t* s1_dst = moe_stg.s1.data() + static_cast<size_t>(le) * static_cast<size_t>(s1_e_bytes);
                         if (!ckpt.read_slice(ep + ".w1.weight", static_cast<uint64_t>(i_off * w1_pk), static_cast<uint64_t>(w1_e_bytes), w1_dst) ||
                             !ckpt.read_slice(ep + ".w1.weight_scale", static_cast<uint64_t>(i_off * w1_sk), static_cast<uint64_t>(s1_e_bytes), s1_dst)) {
                             ok.store(false);
                             return;
                         }
-                        uint8_t* w2_dst = moe_stg.w2.data() + static_cast<size_t>(e) * static_cast<size_t>(w2_e_bytes);
-                        uint8_t* s2_dst = moe_stg.s2.data() + static_cast<size_t>(e) * static_cast<size_t>(s2_e_bytes);
+                        uint8_t* w2_dst = moe_stg.w2.data() + static_cast<size_t>(le) * static_cast<size_t>(w2_e_bytes);
+                        uint8_t* s2_dst = moe_stg.s2.data() + static_cast<size_t>(le) * static_cast<size_t>(s2_e_bytes);
                         if (w2_k_l == w2_k_tot) {
                             if (!ckpt.read_slice(ep + ".w2.weight", 0, static_cast<uint64_t>(w2_e_bytes), w2_dst) ||
                                 !ckpt.read_slice(ep + ".w2.weight_scale", 0, static_cast<uint64_t>(s2_e_bytes), s2_dst)) {
@@ -1015,25 +1067,25 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             for (int tid = 0; tid < kIoThreads; ++tid) io_th[tid].join();
             if (!ok.load()) return false;
 
-            return upload_gpu_bytes(reinterpret_cast<void**>(&dst.experts_w1), moe_stg.w1.data(), moe_stg.w1.size(), st, (pfx + ".w1").c_str()) &&
-                   upload_gpu_bytes(reinterpret_cast<void**>(&dst.experts_s1), moe_stg.s1.data(), moe_stg.s1.size(), st, (pfx + ".s1").c_str()) &&
-                   upload_gpu_bytes(reinterpret_cast<void**>(&dst.experts_w2), moe_stg.w2.data(), moe_stg.w2.size(), st, (pfx + ".w2").c_str()) &&
-                   upload_gpu_bytes(reinterpret_cast<void**>(&dst.experts_s2), moe_stg.s2.data(), moe_stg.s2.size(), st, (pfx + ".s2").c_str());
+            return upload_gpu_tracked(dst.experts_w1, moe_stg.w1.data(), moe_stg.w1.size(), st, (pfx + ".w1").c_str(), trk) &&
+                   upload_gpu_tracked(dst.experts_s1, moe_stg.s1.data(), moe_stg.s1.size(), st, (pfx + ".s1").c_str(), trk) &&
+                   upload_gpu_tracked(dst.experts_w2, moe_stg.w2.data(), moe_stg.w2.size(), st, (pfx + ".w2").c_str(), trk) &&
+                   upload_gpu_tracked(dst.experts_s2, moe_stg.s2.data(), moe_stg.s2.size(), st, (pfx + ".s2").c_str(), trk);
         };
 
         // 1. Top-level weights (stage 0 owns tok_embeddings; last stage owns lm_head + norm + optional MTP embed)
         if (is_first || (is_last && has_mtp_ckpt)) {
-            if (!load_bf16_tensor_gpu(ckpt, resolve_tok_embeddings_name(ckpt), V, H, 0, V, 0, H, &rw.embed_tokens, st)) {
+            if (!load_bf16_tensor_gpu(ckpt, resolve_tok_embeddings_name(ckpt), V, H, 0, V, 0, H, &rw.embed_tokens, st, trk)) {
                 load_ok.store(false);
                 return;
             }
         }
         if (is_last) {
-            if (!load_bf16_tensor_gpu(ckpt, "output.weight", V, H, tp_rank * v_l, v_l, 0, H, &rw.lm_head, st,
+            if (!load_bf16_tensor_gpu(ckpt, "output.weight", V, H, tp_rank * v_l, v_l, 0, H, &rw.lm_head, st, trk,
                                       (cfg.use_mxfp8_decode && cfg.load_spec) ? &rw.lm_head_mxfp8.weight : nullptr,
                                       (cfg.use_mxfp8_decode && cfg.load_spec) ? &rw.lm_head_mxfp8.weight_scale : nullptr) ||
-                !load_bf16_or_f32_1d_as_bf16_gpu(ckpt, "wide_residual_readout.read_logit", p.wide_num_residuals, &rw.final_read_logit, st) ||
-                !load_bf16_tensor_gpu(ckpt, "norm.weight", 1, H, 0, 1, 0, H, &rw.final_norm, st)) {
+                !load_bf16_or_f32_1d_as_bf16_gpu(ckpt, "wide_residual_readout.read_logit", p.wide_num_residuals, &rw.final_read_logit, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, "norm.weight", 1, H, 0, 1, 0, H, &rw.final_norm, st, trk)) {
                 load_ok.store(false);
                 return;
             }
@@ -1046,7 +1098,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             bw.spec = sp;
 
             const std::string ap = "layers." + std::to_string(sp.attn_ckpt_layer);
-            if (!load_bf16_tensor_gpu(ckpt, ap + ".attention_norm.weight", 1, H, 0, 1, 0, H, &bw.attn_norm, st) ||
+            if (!load_bf16_tensor_gpu(ckpt, ap + ".attention_norm.weight", 1, H, 0, 1, 0, H, &bw.attn_norm, st, trk) ||
                 !load_wide_conn(ap + ".attention_connection", bw.attn_res)) {
                 load_ok.store(false);
                 return;
@@ -1061,12 +1113,12 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             }
             if (sp.has_dense_ffn) {
                 const std::string fp = "layers." + std::to_string(sp.ffn_ckpt_layer);
-                if (!load_bf16_tensor_gpu(ckpt, fp + ".ffn_norm.weight", 1, H, 0, 1, 0, H, &bw.ffn_norm, st) ||
+                if (!load_bf16_tensor_gpu(ckpt, fp + ".ffn_norm.weight", 1, H, 0, 1, 0, H, &bw.ffn_norm, st, trk) ||
                     !load_wide_conn(fp + ".ffn_connection", bw.ffn_res) ||
-                    !load_bf16_tensor_gpu(ckpt, fp + ".ffn.ffn.w1.weight", p.dense_inter_size, H, tp_rank * dense_i_l, dense_i_l, 0, H, &bw.dense_ffn.w1, st,
+                    !load_bf16_tensor_gpu(ckpt, fp + ".ffn.ffn.w1.weight", p.dense_inter_size, H, tp_rank * dense_i_l, dense_i_l, 0, H, &bw.dense_ffn.w1, st, trk,
                                           cfg.use_mxfp8_decode ? &bw.dense_ffn.w1_mxfp8.weight : nullptr,
                                           cfg.use_mxfp8_decode ? &bw.dense_ffn.w1_mxfp8.weight_scale : nullptr) ||
-                    !load_bf16_tensor_gpu(ckpt, fp + ".ffn.ffn.w2.weight", H, p.dense_inter_size, 0, H, tp_rank * dense_i_l, dense_i_l, &bw.dense_ffn.w2, st,
+                    !load_bf16_tensor_gpu(ckpt, fp + ".ffn.ffn.w2.weight", H, p.dense_inter_size, 0, H, tp_rank * dense_i_l, dense_i_l, &bw.dense_ffn.w2, st, trk,
                                           cfg.use_mxfp8_decode ? &bw.dense_ffn.w2_mxfp8.weight : nullptr,
                                           cfg.use_mxfp8_decode ? &bw.dense_ffn.w2_mxfp8.weight_scale : nullptr)) {
                     load_ok.store(false);
@@ -1074,7 +1126,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                 }
             } else if (sp.has_moe) {
                 const std::string mp = "layers." + std::to_string(sp.ffn_ckpt_layer);
-                if (!load_bf16_tensor_gpu(ckpt, mp + ".ffn_norm.weight", 1, H, 0, 1, 0, H, &bw.ffn_norm, st) ||
+                if (!load_bf16_tensor_gpu(ckpt, mp + ".ffn_norm.weight", 1, H, 0, 1, 0, H, &bw.ffn_norm, st, trk) ||
                     !load_wide_conn(mp + ".ffn_connection", bw.ffn_res) ||
                     !load_moe(mp, /*has_wide_res=*/true, bw.moe)) {
                     load_ok.store(false);
@@ -1086,15 +1138,15 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         // 3. MTP-3 (mtp_layers.0 + mtp_linear + mtp_norm*) — last stage only
         if (is_last && has_mtp_ckpt && load_ok.load()) {
             auto& mtp = rw.mtp;
-            if (!load_bf16_tensor_gpu(ckpt, "mtp_norm_e.weight", 1, H, 0, 1, 0, H, &mtp.norm_e, st) ||
-                !load_bf16_tensor_gpu(ckpt, "mtp_norm_h.weight", 1, H, 0, 1, 0, H, &mtp.norm_h, st) ||
-                !load_bf16_tensor_gpu(ckpt, "mtp_norm.weight",   1, H, 0, 1, 0, H, &mtp.final_norm, st) ||
-                !load_bf16_tensor_gpu(ckpt, "mtp_linear.weight", H, 2 * H, 0, H, tp_rank * mtp_k_l, mtp_k_l, &mtp.mtp_linear, st,
+            if (!load_bf16_tensor_gpu(ckpt, "mtp_norm_e.weight", 1, H, 0, 1, 0, H, &mtp.norm_e, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, "mtp_norm_h.weight", 1, H, 0, 1, 0, H, &mtp.norm_h, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, "mtp_norm.weight",   1, H, 0, 1, 0, H, &mtp.final_norm, st, trk) ||
+                !load_bf16_tensor_gpu(ckpt, "mtp_linear.weight", H, 2 * H, 0, H, tp_rank * mtp_k_l, mtp_k_l, &mtp.mtp_linear, st, trk,
                                       cfg.use_mxfp8_decode ? &mtp.mtp_linear_mxfp8.weight : nullptr,
                                       cfg.use_mxfp8_decode ? &mtp.mtp_linear_mxfp8.weight_scale : nullptr) ||
-                !load_bf16_tensor_gpu(ckpt, "mtp_layers.0.attention_norm.weight", 1, H, 0, 1, 0, H, &mtp.attn_norm, st) ||
+                !load_bf16_tensor_gpu(ckpt, "mtp_layers.0.attention_norm.weight", 1, H, 0, 1, 0, H, &mtp.attn_norm, st, trk) ||
                 !load_dsa("mtp_layers.0.attention", mtp.dsa) ||
-                !load_bf16_tensor_gpu(ckpt, "mtp_layers.0.ffn_norm.weight", 1, H, 0, 1, 0, H, &mtp.ffn_norm, st) ||
+                !load_bf16_tensor_gpu(ckpt, "mtp_layers.0.ffn_norm.weight", 1, H, 0, 1, 0, H, &mtp.ffn_norm, st, trk) ||
                 !load_moe("mtp_layers.0", /*has_wide_res=*/false, mtp.moe)) {
                 load_ok.store(false);
                 return;
@@ -1104,11 +1156,16 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         (void)hipStreamSynchronize(st);
     });
 
-    if (!load_ok.load()) return false;
-    spec_loaded_ = weights_[ctx.last_stage_root()].mtp.loaded;
+    if (!load_ok.load()) {
+        free_weights(ctx);
+        return false;
+    }
+    weights_loaded_ = true;
+    spec_loaded_    = weights_[ctx.last_stage_root()].mtp.loaded;
+    sleep_level_    = 0;
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[sybila][nemochonk] Loaded 40 blocks%s across PP=%d x TP=%d in %.2fs (mxfp8=%d)\n",
-                 spec_loaded_ ? " + MTP-3" : "", pp_size_, tp_size_, elapsed_s, cfg.use_mxfp8_decode ? 1 : 0);
+    std::fprintf(stderr, "[sybila][nemochonk] Loaded 40 blocks%s across PP=%d x TP=%d (EP=%d) in %.2fs (mxfp8=%d)\n",
+                 spec_loaded_ ? " + MTP-3" : "", pp_size_, tp_size_, ep_size_, elapsed_s, cfg.use_mxfp8_decode ? 1 : 0);
     return true;
 }
 
@@ -1232,10 +1289,38 @@ bool NemoChonkArch::alloc_state_pools(
         carve_arch_arena(cfg, m, ca.arch_scratch, ca.max_toks, ca.max_dec_toks, arch_arena_[rank]);
     });
 
-    return ok.load();
+    if (!ok.load()) {
+        free_state_pools(ctx);
+        return false;
+    }
+    return true;
 }
 
-void NemoChonkArch::free_resources(GpuContext& ctx) {
+void NemoChonkArch::free_state_pools(GpuContext& ctx) {
+    const int n_ranks = (total_ranks_ > 0) ? total_ranks_ : ctx.total_ranks;
+    for (int rank = 0; rank < n_ranks && rank < kMaxTp; ++rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        auto& st = states_[rank];
+        for (int g = 0; g < kNemoChonkNumGdpLayers; ++g) {
+            hip_free_ptr(st.gdp_conv_pool[g]);
+            hip_free_ptr(st.gdp_ssm_pool[g]);
+        }
+        for (int d = 0; d < kNemoChonkNumDsaLayers; ++d) {
+            hip_free_ptr(st.dsa_kv_cache[d]);
+            hip_free_ptr(st.dsa_idx_k_cache[d]);
+        }
+        hip_free_ptr(st.mtp_kv_cache);
+        hip_free_ptr(st.mtp_idx_k_cache);
+        hip_free_ptr(st.block_table);
+        hip_free_ptr(st.committed_slot);
+        hip_free_ptr(st.req_seq_lens);
+        hip_free_ptr(st.pc_slab);
+        st = RankStates{};
+        arch_arena_[rank] = RankArchArena{};
+    }
+}
+
+void NemoChonkArch::free_weights(GpuContext& ctx) {
     const int n_ranks = (total_ranks_ > 0) ? total_ranks_ : ctx.total_ranks;
     for (int rank = 0; rank < n_ranks && rank < kMaxTp; ++rank) {
         (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
@@ -1295,26 +1380,190 @@ void NemoChonkArch::free_resources(GpuContext& ctx) {
         free_moe(rw.mtp.moe);
         hip_free_ptr(rw.mtp.final_norm);
         rw.mtp.loaded = false;
-
-        auto& st = states_[rank];
-        for (int g = 0; g < kNemoChonkNumGdpLayers; ++g) {
-            hip_free_ptr(st.gdp_conv_pool[g]);
-            hip_free_ptr(st.gdp_ssm_pool[g]);
-        }
-        for (int d = 0; d < kNemoChonkNumDsaLayers; ++d) {
-            hip_free_ptr(st.dsa_kv_cache[d]);
-            hip_free_ptr(st.dsa_idx_k_cache[d]);
-        }
-        hip_free_ptr(st.mtp_kv_cache);
-        hip_free_ptr(st.mtp_idx_k_cache);
-        hip_free_ptr(st.block_table);
-        hip_free_ptr(st.committed_slot);
-        hip_free_ptr(st.req_seq_lens);
-        hip_free_ptr(st.pc_slab);
-        st = RankStates{};
-        arch_arena_[rank] = RankArchArena{};
+        rw = RankWeights{};
+        weight_slots_[rank].clear();
+        std::vector<uint8_t>().swap(host_weight_slab_[rank]);
     }
-    spec_loaded_ = false;
+    weights_loaded_ = false;
+    spec_loaded_    = false;
+    sleep_level_    = 0;
+}
+
+void NemoChonkArch::free_resources(GpuContext& ctx) {
+    free_state_pools(ctx);
+    free_weights(ctx);
+    tp_size_     = 0;
+    pp_size_     = 1;
+    ep_size_     = 1;
+    total_ranks_ = 0;
+}
+
+bool NemoChonkArch::sleep_weights(GpuContext& ctx, int level) {
+    if (level != 1 && level != 2) return false;
+    if (!weights_loaded_ && sleep_level_ == 0) return false;
+    if (total_ranks_ <= 0 || tp_size_ <= 0) return false;
+    if (sleep_level_ == level) return true;
+    if (sleep_level_ == 2 && level == 1) return false;
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (level == 2) {
+        ctx.parallel_for_ranks([&](int rank) {
+            (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+            (void)hipDeviceSynchronize();
+        });
+        free_weights(ctx);
+        sleep_level_ = 2;
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[sybila][nemochonk] Sleep L2 complete in %.2fs (0 VRAM, 0 host backup)\n", dt);
+        return true;
+    }
+
+    // Level 1: two-phase atomic GPU -> Host RAM backup + hipFree
+    std::atomic<bool> copy_ok{true};
+    std::atomic<size_t> total_bytes_all{0};
+    ctx.parallel_for_ranks([&](int rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        (void)hipDeviceSynchronize();
+        hipStream_t st = ctx.dma_streams[rank] ? ctx.dma_streams[rank] : ctx.main_streams[rank];
+
+        size_t total_b = 0;
+        for (const auto& rec : weight_slots_[rank]) {
+            if (rec.get(rec.slot) != nullptr) total_b += rec.bytes;
+        }
+        try {
+            host_weight_slab_[rank].resize(total_b);
+        } catch (const std::bad_alloc&) {
+            copy_ok.store(false, std::memory_order_release);
+            return;
+        }
+
+        size_t off = 0;
+        bool ok = true;
+        for (const auto& rec : weight_slots_[rank]) {
+            void* p = rec.get(rec.slot);
+            if (p == nullptr || rec.bytes == 0) continue;
+            if (hipMemcpyAsync(host_weight_slab_[rank].data() + off, p, rec.bytes,
+                               hipMemcpyDeviceToHost, st) != hipSuccess) {
+                ok = false;
+                break;
+            }
+            off += rec.bytes;
+        }
+        if (ok && hipStreamSynchronize(st) != hipSuccess) ok = false;
+        if (!ok) {
+            copy_ok.store(false, std::memory_order_release);
+            return;
+        }
+        total_bytes_all.fetch_add(total_b, std::memory_order_relaxed);
+    });
+
+    if (!copy_ok.load()) {
+        for (int r = 0; r < total_ranks_ && r < kMaxTp; ++r) {
+            std::vector<uint8_t>().swap(host_weight_slab_[r]);
+        }
+        return false;
+    }
+
+    ctx.parallel_for_ranks([&](int rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        for (const auto& rec : weight_slots_[rank]) {
+            void* p = rec.get(rec.slot);
+            if (p != nullptr) {
+                (void)hipFree(p);
+                rec.set(rec.slot, nullptr);
+            }
+        }
+    });
+
+    sleep_level_ = 1;
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[sybila][nemochonk] Sleep L1 complete in %.2fs (%.2f GiB offloaded to host RAM)\n",
+                 dt, static_cast<double>(total_bytes_all.load()) / (1024.0 * 1024.0 * 1024.0));
+    return true;
+}
+
+bool NemoChonkArch::wake_weights(GpuContext& ctx, SafetensorsIndex* ckpt_for_l2) {
+    if (sleep_level_ == 0) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (sleep_level_ == 2) {
+        bool ok = false;
+        if (ckpt_for_l2 != nullptr) {
+            ok = load_weights(ctx, *ckpt_for_l2);
+        } else if (!ctx.cfg.model_dir.empty()) {
+            SafetensorsIndex tmp_ckpt;
+            std::string err;
+            if (tmp_ckpt.open(ctx.cfg.model_dir, &err)) {
+                ok = load_weights(ctx, tmp_ckpt);
+            }
+        }
+        if (!ok) {
+            sleep_level_ = 2;
+            return false;
+        }
+        sleep_level_ = 0;
+        return true;
+    }
+
+    // Level 1 wake: allocate GPU weight buffers & stream H2D in parallel (rollback-safe!)
+    std::atomic<bool> wake_ok{true};
+    std::atomic<size_t> total_bytes_all{0};
+    ctx.parallel_for_ranks([&](int rank) {
+        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+        hipStream_t st = ctx.dma_streams[rank] ? ctx.dma_streams[rank] : ctx.main_streams[rank];
+        const auto& slab = host_weight_slab_[rank];
+        size_t off = 0;
+        bool ok = true;
+        for (const auto& rec : weight_slots_[rank]) {
+            if (rec.bytes == 0) continue;
+            if (off + rec.bytes > slab.size()) {
+                ok = false;
+                break;
+            }
+            void* p = nullptr;
+            if (hipMalloc(&p, rec.bytes) != hipSuccess || p == nullptr) {
+                ok = false;
+                break;
+            }
+            rec.set(rec.slot, p);
+            if (hipMemcpyAsync(p, slab.data() + off, rec.bytes,
+                               hipMemcpyHostToDevice, st) != hipSuccess) {
+                ok = false;
+                break;
+            }
+            off += rec.bytes;
+        }
+        if (ok && hipStreamSynchronize(st) != hipSuccess) ok = false;
+        if (!ok) {
+            wake_ok.store(false, std::memory_order_release);
+            return;
+        }
+        total_bytes_all.fetch_add(off, std::memory_order_relaxed);
+    });
+
+    if (!wake_ok.load()) {
+        ctx.parallel_for_ranks([&](int rank) {
+            (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
+            for (const auto& rec : weight_slots_[rank]) {
+                void* p = rec.get(rec.slot);
+                if (p != nullptr) {
+                    (void)hipFree(p);
+                    rec.set(rec.slot, nullptr);
+                }
+            }
+        });
+        return false;
+    }
+
+    for (int r = 0; r < total_ranks_ && r < kMaxTp; ++r) {
+        std::vector<uint8_t>().swap(host_weight_slab_[r]);
+    }
+    sleep_level_ = 0;
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[sybila][nemochonk] Wake L1 complete in %.2fs (%.2f GiB restored to GPU)\n",
+                 dt, static_cast<double>(total_bytes_all.load()) / (1024.0 * 1024.0 * 1024.0));
+    return true;
 }
 
 int32_t* NemoChonkArch::block_table_dev(int rank) const { return states_[rank].block_table; }
@@ -1514,7 +1763,8 @@ void NemoChonkArch::run_routed_moe_trunk(
     auto& ar = arch_arena_[rank];
     const auto& m = ctx.manifest;
     const auto& p = m.nemochonk;
-    const int inter_l = p.moe_inter_size / ctx.tp_size;
+    const bool ep_active = (ep_size_ > 1 && ep_size_ == ctx.tp_size);
+    const int  inter_l   = ep_active ? p.moe_inter_size : (p.moe_inter_size / ctx.tp_size);
 
     // Phase 2.5 single-launch fused Router + TopK-10 + Latent down_proj for T in {1, 2, 4, 8}
     const bool use_fused_router_down =
@@ -1556,7 +1806,64 @@ void NemoChonkArch::run_routed_moe_trunk(
     }
 
     // Phase 2.5 T <= 64 TOK_CA zero-atomic MXFP4 MoE cutoff (100% deterministic across B=1..16 K=3!)
-    if (num_tokens <= 64) {
+    if (ep_active) {
+        const ExpertRange er = ep_expert_range(p.num_experts, ep_size_, ctx.tp_rank_of(rank));
+        if (num_tokens <= 64) {
+            sybila_moe_plan_groups_ep(
+                ar.topk_ids, num_tokens, p.num_experts_per_tok,
+                er.start, er.count,
+                ar.ep_local_topk_ids,
+                nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr,
+                0, s);
+            sybila_moe_mxfp4_w1(
+                ar.moe_latent_in,
+                moe.experts_w1,
+                moe.experts_s1,
+                ar.ep_local_topk_ids,
+                ar.moe_inter,
+                num_tokens,
+                p.moe_latent_dim,
+                inter_l,
+                p.num_experts_per_tok,
+                SYBILA_MOE_ACT_CLAMPED_RELU2,
+                p.clamp_relu2_scale,
+                s);
+            sybila_moe_mxfp4_w2_reduce(
+                ar.moe_inter,
+                moe.experts_w2,
+                moe.experts_s2,
+                ar.ep_local_topk_ids,
+                ar.topk_weights,
+                ar.moe_latent_f32,
+                num_tokens,
+                p.moe_latent_dim,
+                inter_l,
+                p.num_experts_per_tok,
+                s);
+        } else {
+            (void)hipMemsetAsync(
+                ar.moe_latent_f32, 0,
+                static_cast<size_t>(num_tokens) * p.moe_latent_dim * sizeof(float), s);
+            sybila_moe_plan_groups_ep(
+                ar.topk_ids, num_tokens, p.num_experts_per_tok,
+                er.start, er.count,
+                ar.ep_local_topk_ids,
+                ar.moe_exp_cnt, ar.moe_exp_off, ar.moe_sorted,
+                ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles,
+                /*tile_m=*/32, s);
+            const int max_tiles = (num_tokens * p.num_experts_per_tok + 31) / 32 + er.count;
+            sybila_moe_mxfp4_grouped_w1(
+                ar.moe_latent_in, moe.experts_w1, moe.experts_s1, ar.moe_sorted,
+                ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles, max_tiles,
+                ar.moe_inter, p.moe_latent_dim, inter_l, p.num_experts_per_tok,
+                SYBILA_MOE_ACT_CLAMPED_RELU2, p.clamp_relu2_scale, s);
+            sybila_moe_mxfp4_grouped_w2_reduce(
+                ar.moe_inter, moe.experts_w2, moe.experts_s2, ar.moe_sorted, ar.topk_weights,
+                ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles, max_tiles,
+                ar.moe_latent_f32, p.moe_latent_dim, inter_l, p.num_experts_per_tok, s);
+        }
+    } else if (num_tokens <= 64) {
         sybila_moe_mxfp4_w1(
             ar.moe_latent_in,
             moe.experts_w1,

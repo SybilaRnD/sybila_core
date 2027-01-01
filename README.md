@@ -2,6 +2,7 @@
 
 [![Engine License: MIT](https://img.shields.io/badge/Engine%20License-MIT-blue.svg)](LICENSE)
 [![Kernels License: AGPL v3](https://img.shields.io/badge/GPU%20Kernels-AGPL--3.0-orange.svg)](src/kernels/LICENSE)
+[![Engineering Rules](https://img.shields.io/badge/Rules-Non--Regression-red.svg)](RULES.md)
 [![Language: C++20 / HIP / AMDGCN](https://img.shields.io/badge/Stack-C%2B%2B20%20%7C%20HIP%20%7C%20AMDGCN-informational.svg)]()
 [![Python: 0%](https://img.shields.io/badge/Python-0%25%20Build%20%26%20Runtime-brightgreen.svg)]()
 

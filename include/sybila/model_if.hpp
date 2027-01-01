@@ -104,14 +104,29 @@ public:
     virtual bool verify_checkpoint_manifest(const SafetensorsIndex& ckpt,
                                             const ModelManifest& m) const = 0;
 
-    // Lifecycle: weight loading, KV/recurrent state pool allocation, teardown
+    // Lifecycle: weight loading, KV/recurrent state pool allocation, sleep/wake offload, teardown
     virtual bool load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) = 0;
     virtual bool alloc_state_pools(GpuContext& ctx,
                                    int max_reqs,
                                    int max_blocks,
                                    int max_blocks_per_req,
                                    int prefix_cache_slots) = 0;
+    virtual void free_state_pools(GpuContext& ctx) { (void)ctx; }
     virtual void free_resources(GpuContext& ctx) = 0;
+
+    // Model Sleep / Wake weight offload (Level 1 = GPU->Host RAM backup + hipFree;
+    // Level 2 = hipFree without host backup, wake reloads from SafetensorsIndex mmap).
+    virtual bool sleep_weights(GpuContext& ctx, int level) {
+        (void)ctx;
+        (void)level;
+        return false;
+    }
+    virtual bool wake_weights(GpuContext& ctx, SafetensorsIndex* ckpt_for_l2 = nullptr) {
+        (void)ctx;
+        (void)ckpt_for_l2;
+        return false;
+    }
+    virtual bool weights_sleeping() const noexcept { return false; }
 
     // Per-rank GPU pointers owned by state pools (fixed addresses for Unified HIPGraph!)
     virtual int32_t* block_table_dev(int rank) const = 0;
