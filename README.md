@@ -20,13 +20,18 @@ Originally brought up and silicon-verified on **4× AMD Instinct MI250 (`8× gfx
   - `src/kernels/arch/cdna/` — proto-CDNA Wave64 + MFMA accelerated tier (`gfx90a` / `gfx942` / `gfx950`).
   - `src/kernels/arch/gfx90a/` — 124 hand-tuned AMDGCN `.s` → `.hsaco` microkernels + 4-wave split-K MXFP8/MXFP4 kernels (**0 VGPR/SGPR spills, 0 B scratch**).
 - **Strict Numerical Hygiene:** Built without `-ffast-math`, `-fgpu-flush-denormals-to-zero`, or `:xnack-`; exact IEEE-754 RNE and FP32 xGMI AllReduce accumulation across 8 GCDs.
-- **Topology-Agnostic Parallelism (`PP × TP`):** Single-process UVA P2P xGMI collectives (`TP=1/2/4/8 × PP=1/2/4/8`) with automatic `.hsaco` dispatch across all topologies (including zero-extra-VRAM 288-sliced MXFP4 MoE) and VRAM-aware preset auto-adaptation (64 GiB MI250 → 192+ GiB MI300X/MI350X).
+- **Topology-Agnostic Parallelism (`PP × TP × EP`):** Single-process UVA P2P xGMI collectives (`TP=1/2/4/8 × PP=1/2/4/8`) plus zero-All-to-All Expert Parallelism (`TP+EP`, `DP=1`) with automatic `.hsaco` dispatch across all topologies (including zero-extra-VRAM 288-sliced MXFP4 MoE) and VRAM-aware preset auto-adaptation (64 GiB MI250 → 192+ GiB MI300X/MI350X).
 - **Unified Multi-Model Engine (`IModelArch`):**
   - **DeepSeek-V4.1-Flash (763B MoE):** MLA-Sparse attention (4 shared KV sources, 1M context), 384 MXFP4 routed experts, 4-stream mHC Sinkhorn residual highway, 3-layer DSpark speculative decoding + Rank-256 Markov head, zero-copy `mmap` Engram host tables.
   - **NemoChonk-Nano-95B-A7B:** Hybrid 3-Householder GDP + DSA NoPE Sparse MQA + 512 MXFP4 MoE, FP8 KV/Indexer, MTP-3, Pixtral vision.
   - **Qwen4-35B-A3B-FP8:** Hybrid GatedDeltaNet + GQA/QSA with 3D M-RoPE, 4-stream HyperConnections, 256 FP8 block-128 MoE, host-mapped PLE N-gram tables, NVFP4 KV cache, MTP-3, Vision.
-- **Hardened Serving Architecture (`sybila_gateway` + `sybila_server`):**
-  - Single OpenAI-compatible HTTP/SSE entrypoint (`Bearer` auth, rate/body caps, security headers) routing to isolated `0600` `AF_UNIX` workers (`--spawn` or attach mode) with optional `/dev/shm` ARC KV offload.
+- **Native Constrained Decoding, Logprobs & Adaptive Speculation:**
+  - Zero-dependency C++20 DFA + compressed byte-trie `VocabIndex` + Jump-Forward + GPU bitmask for `json_schema`, `json_object`, `regex`, and forced `tool_choice`.
+  - Exact FP32/FP64-accum `logprobs` / `top_logprobs` (0..20) / `prompt_logprobs` and GPU sparse `logit_bias`.
+  - Hardware-agnostic `Sliding-K` (online Step-1 silicon calibration) and zero-weight Prompt Lookup N-gram speculation, with zero hot-path overhead when inactive (see [`RULES.md`](RULES.md)).
+- **Hardened Multi-Protocol Serving (`sybila_gateway` + `sybila_server`):**
+  - OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`), Anthropic (`/v1/messages` with `x-api-key`, `thinking`, `tool_use`, `cache_control`), `/tokenize`, `/detokenize`, `usage.prompt_tokens_details.cached_tokens`, and lock-free Prometheus `/metrics`.
+  - Prefix-aware Rendezvous Hash routing, Engine Sleep/Wake (`L1`/`L2` + single-flight auto-wake), Priority+Aging + adaptive prefill chunking + KV preemption, Best-of-N (`n=1..8`), isolated `0600` `AF_UNIX` workers, and optional `/dev/shm` ARC KV offload.
   - **Memory-safe image decoding** via official **Google Wuffs v0.4** (`third_party/wuffs-v0.4.c`, PNG/JPEG/GIF/BMP/WebP with compile-time bounds safety and pre-allocation decompression-bomb caps).
 
 ---
@@ -72,9 +77,10 @@ sybila_core/
 │       ├── arch/cdna/       # Proto-CDNA Wave64 + MFMA kernels
 │       ├── arch/gfx90a/     # MI250 HIP accelerators + 124 .s kernels + offline asm_gen/
 │       └── runtime/         # Self-contained .hsaco loader
-├── profiles/                # Ready-to-use JSON inference & gateway profiles
-├── tests/                   # 1,233 CPU tests + 3-tier GPU kernel parity & security suites
-├── docs/                    # Architecture notes & ROADMAP_IDEAS.md (TP+EP, gfx942/950, etc.)
+├── profiles/                # Portable JSON inference, TP+EP & gateway profiles
+├── tests/                   # 3,206 CPU checks (6 suites) + 483 3-tier GPU checks
+├── docs/                    # Architecture notes & ROADMAP_IDEAS.md
+├── RULES.md                 # Non-regression, zero-hardcode & numerical hygiene rules
 └── third_party/             # Google Wuffs v0.4 single-file C decoder (Apache-2.0 / MIT)
 ```
 
@@ -102,12 +108,15 @@ All 124 `gfx90a` `.s` assembly kernels are assembled into `build/hsaco/gfx90a/` 
 ### Verification Suite
 
 ```bash
-# CPU & frontend security tests (1,233 checks incl. Wuffs image bomb tests)
+# 6 CPU, protocol, grammar, speculative & security test suites (3,206 checks, 0% GPU)
 ./build/test_sybila_core_cpu
 ./build/test_frontend_cpu
 ./build/test_gateway_cpu
+./build/test_grammar_cpu
+./build/test_protocols_cpu
+./build/test_spec_metrics_cpu
 
-# 3-tier GPU regression on a single GPU (auto / cdna / generic)
+# 3-tier GPU regression on a single GPU (auto / cdna / generic — 483 checks)
 for backend in auto cdna generic; do
   SYBILA_KERNEL_BACKEND=$backend ./build/test_common_kernels_gpu
   SYBILA_KERNEL_BACKEND=$backend ./build/test_arch_kernels_gpu
@@ -144,10 +153,9 @@ SYBILA_KERNEL_BACKEND=generic ./build/sybila_bench ...
 ## Roadmap
 
 See [`docs/ROADMAP_IDEAS.md`](docs/ROADMAP_IDEAS.md) for planned work including:
-- Tiered zero-All-to-All **`TP+EP`** (`TP2+EP2`, `TP4+EP4`, `TP8+EP8`) across Qwen4, NemoChonk, and DSV4.1,
 - **`Attn-DP + MoE-EP`** with device-side UVA P2P All-to-All for ultra-long-context multi-agent fleets,
 - Native **`gfx942` (MI300X/MI325X FP8 MFMA)** and **`gfx950` (MI350X MXFP4/MXFP8 MFMA)** kernel backends,
-- Prefix-aware multi-worker routing in `sybila_gateway`.
+- Disaggregated Prefill / Decode and multi-node xGMI/RoCE scaling.
 
 ---
 
