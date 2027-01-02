@@ -554,6 +554,7 @@ struct EngineConfig {
     bool kv_quant               = true;                 // FP8 (NemoChonk/DSV4.1) / NVFP4 (Qwen4) KV
     bool idx_fp8                = true;                 // FP8 indexer K cache
     bool use_mxfp8_decode       = true;                 // MXFP8 decode GEMM + lossless draft-only lm_head
+    bool quant_lm_head_mxfp8    = false;                // opt-in online BF16->MXFP8 lm_head quantization (50% VRAM & ~2x speed; false = 100% BF16 default)
     bool enable_short_bypass    = true;                 // exact dense causal bypass <= sparse budget
     bool enable_hipgraph        = true;                 // Unified Single-HIPGraph decode/verify
     bool enable_dual_stream     = false;                // opt-in aux stream overlap (false = zero-jitter MI250 HIPGraph default per #156!)

@@ -51,10 +51,13 @@ using models_common::TrackedWeightBuf;
 using models_common::bf16_gemm;
 using models_common::collect_kv_offload_slices;
 using models_common::copy_kv_block_from_pools;
+using models_common::cu_overlap_disabled_env;
 using models_common::dispatch_lm_head_bf16;
+using models_common::dispatch_lm_head_mxfp8;
 using models_common::dispatch_moe_ep_or_tp;
 using models_common::hip_free_ptr;
 using models_common::merge_packed_qkv_o_lora_bf16;
+using models_common::quantize_bf16_to_mxfp8_mt;
 
 inline constexpr bool is_full_attn_layer(int l) noexcept {
     return ((l + 1) % 4) == 0;
@@ -274,10 +277,18 @@ size_t Qwen4Arch::estimate_non_kv_vram_bytes(const EngineConfig& cfg, const Mode
 
     const size_t full_non_ple_w = (36ULL * kGiB) / static_cast<size_t>(tp) + 1536ULL * kMiB;
     const size_t embed_b        = static_cast<size_t>(std::max(m.vocab_size, 1)) * kHiddenSize * 2ULL;
-    const size_t lm_mtp_b       = (embed_b / static_cast<size_t>(tp)) +
+    const size_t bf16_lm_b      = embed_b / static_cast<size_t>(tp);
+    const bool   quant_lm       = cfg.quant_lm_head_mxfp8 && ((kHiddenSize % 32) == 0) && (cfg.vocab_local(m) > 0);
+    const size_t lm_head_b      = quant_lm
+        ? (static_cast<size_t>(cfg.vocab_local(m)) * static_cast<size_t>(kHiddenSize + kHiddenSize / 32))
+        : bf16_lm_b;
+    const size_t lm_vram_saved  = (bf16_lm_b > lm_head_b) ? (bf16_lm_b - lm_head_b) : 0ULL;
+    const size_t bf16_lm_mtp_b  = bf16_lm_b +
                                   (cfg.load_spec ? ((1536ULL * kMiB) / static_cast<size_t>(tp)) : 0ULL);
-    const size_t layer_w_total  = (full_non_ple_w > embed_b + lm_mtp_b)
-        ? (full_non_ple_w - embed_b - lm_mtp_b) : full_non_ple_w;
+    const size_t lm_mtp_b       = lm_head_b +
+                                  (cfg.load_spec ? ((1536ULL * kMiB) / static_cast<size_t>(tp)) : 0ULL);
+    const size_t layer_w_total  = (full_non_ple_w > embed_b + bf16_lm_mtp_b)
+        ? (full_non_ple_w - embed_b - bf16_lm_mtp_b) : full_non_ple_w;
 
     const size_t ple_vram_full  = (cfg.load_ple && !cfg.ple_on_host)
         ? ((19ULL * kGiB + 512ULL * kMiB) / static_cast<size_t>(tp))
@@ -320,7 +331,7 @@ size_t Qwen4Arch::estimate_non_kv_vram_bytes(const EngineConfig& cfg, const Mode
         const size_t kv_layers = fa_in_stage + ((is_last && cfg.load_spec) ? 1ULL : 0ULL);
 
         const size_t stage_w = (pp == 1)
-            ? full_non_ple_w
+            ? ((full_non_ple_w > lm_vram_saved) ? (full_non_ple_w - lm_vram_saved) : full_non_ple_w)
             : ((layer_w_total * static_cast<size_t>(range.count())) / static_cast<size_t>(kNumLayers) +
                ((is_first || (is_last && cfg.load_spec)) ? embed_b : 0ULL) +
                (is_last ? lm_mtp_b : 0ULL));
@@ -443,7 +454,9 @@ bool Qwen4Arch::verify_checkpoint_manifest(const SafetensorsIndex& ckpt,
     const std::string emb_name = ckpt.has("model.language_model.embed_tokens.weight")
         ? "model.language_model.embed_tokens.weight" : "model.embed_tokens.weight";
     ok &= check_tensor_entry(ckpt, emb_name, {m.vocab_size, kHiddenSize});
-    ok &= check_tensor_entry(ckpt, "lm_head.weight", {m.vocab_size, kHiddenSize});
+    if (!m.tied_embeddings || ckpt.has("lm_head.weight")) {
+        ok &= check_tensor_entry(ckpt, "lm_head.weight", {m.vocab_size, kHiddenSize});
+    }
     ok &= verify_hc_manifest(ckpt, "model.language_model.hyper_connection_mixer.", false);
 
     for (int l = 0; l < kNumLayers && ok; ++l) {
@@ -584,6 +597,11 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     const bool do_mtp = cfg.load_spec && ckpt.has("mtp.fc_embedding.weight");
 
     const size_t vocab_l        = static_cast<size_t>(cfg.vocab_local(m));
+    const bool   quant_lm       = cfg.quant_lm_head_mxfp8 && ((kHiddenSize % 32) == 0) && (vocab_l > 0);
+    const std::string emb_name  = ckpt.has("model.language_model.embed_tokens.weight")
+        ? "model.language_model.embed_tokens.weight" : "model.embed_tokens.weight";
+    const bool   tied_lm        = m.tied_embeddings || !ckpt.has("lm_head.weight");
+    const std::string lm_src_name = tied_lm ? emb_name : "lm_head.weight";
     const size_t shared_inter_l = static_cast<size_t>(kSharedInterSize / tp);
     const size_t routed_inter_l = static_cast<size_t>(ep_active ? kMoeInterSize : (kMoeInterSize / tp));
     const size_t routed_n_sc_l  = static_cast<size_t>(moe_scale_n_blocks(static_cast<int>(routed_inter_l)));
@@ -738,8 +756,14 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             ok = alloc_w(rank, rw.embed_tokens, static_cast<size_t>(m.vocab_size) * kHiddenSize * 2, false, "embed");
         }
         if (ok && is_last) {
-            ok = alloc_w(rank, rw.lm_head, vocab_l * kHiddenSize * 2, false, "lm_head") &&
-                 alloc_hc(rw.hc_mixer, rank);
+            if (quant_lm) {
+                ok = alloc_w(rank, rw.lm_head_fp8, vocab_l * kHiddenSize, false, "lm_head_fp8") &&
+                     alloc_w(rank, rw.lm_head_scale, vocab_l * (kHiddenSize / 32), false, "lm_head_scale") &&
+                     alloc_hc(rw.hc_mixer, rank);
+            } else {
+                ok = alloc_w(rank, rw.lm_head, vocab_l * kHiddenSize * 2, false, "lm_head") &&
+                     alloc_hc(rw.hc_mixer, rank);
+            }
         }
         for (int l = range.start; l < range.end && ok; ++l) {
             auto& lw = rw.layers[l];
@@ -1052,13 +1076,41 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
 
         bool ok = true;
         if (is_first || (is_last && do_mtp)) {
-            const std::string emb_name = ckpt.has("model.language_model.embed_tokens.weight")
-                ? "model.language_model.embed_tokens.weight" : "model.embed_tokens.weight";
             ok &= load_bf16_rep(emb_name, rw.embed_tokens, 0, static_cast<size_t>(m.vocab_size) * kHiddenSize);
         }
         if (ok && is_last) {
-            ok &= load_bf16_row_shard("lm_head.weight", rw.lm_head, 0, vocab_l, kHiddenSize,
-                                      static_cast<size_t>(tp_rank) * vocab_l);
+            if (quant_lm) {
+                const SafetensorEntry* lme = ckpt.find(lm_src_name);
+                if (!lme) {
+                    ok = false;
+                } else {
+                    const size_t eb = dtype_elem_bytes(lme->dtype);
+                    const size_t row_start = static_cast<size_t>(tp_rank) * vocab_l;
+                    const size_t nbytes = vocab_l * kHiddenSize * eb;
+                    raw_buf.resize(nbytes);
+                    ok &= ckpt.read_slice(lm_src_name, row_start * kHiddenSize * eb, nbytes, raw_buf.data());
+                    if (ok) {
+                        const uint16_t* bf16_src = nullptr;
+                        if (lme->dtype == DType::kBF16) {
+                            bf16_src = reinterpret_cast<const uint16_t*>(raw_buf.data());
+                        } else {
+                            bf16_buf.resize(vocab_l * kHiddenSize);
+                            convert_to_bf16_cpu(raw_buf.data(), lme->dtype, bf16_buf.data(), vocab_l * kHiddenSize);
+                            bf16_src = bf16_buf.data();
+                        }
+                        std::vector<uint8_t> h_fp8(vocab_l * kHiddenSize);
+                        std::vector<uint8_t> h_sc(vocab_l * (kHiddenSize / 32));
+                        quantize_bf16_to_mxfp8_mt(bf16_src, static_cast<int64_t>(vocab_l), kHiddenSize,
+                                                  h_fp8.data(), h_sc.data());
+                        ok &= (hipMemcpyAsync(rw.lm_head_fp8,   h_fp8.data(), h_fp8.size(), hipMemcpyHostToDevice, st) == hipSuccess);
+                        ok &= (hipMemcpyAsync(rw.lm_head_scale, h_sc.data(),  h_sc.size(),  hipMemcpyHostToDevice, st) == hipSuccess);
+                        ok &= (hipStreamSynchronize(st) == hipSuccess);
+                    }
+                }
+            } else {
+                ok &= load_bf16_row_shard(lm_src_name, rw.lm_head, 0, vocab_l, kHiddenSize,
+                                          static_cast<size_t>(tp_rank) * vocab_l);
+            }
             ok &= load_hc("model.language_model.hyper_connection_mixer.", false, rw.hc_mixer);
         }
 
@@ -1156,9 +1208,9 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-        "[sybila][qwen4] Loaded 40L + PLE(%s) + MTP(%d) across PP=%d x TP=%d (EP=%d) in %.2fs\n",
+        "[sybila][qwen4] Loaded 40L + PLE(%s) + MTP(%d) across PP=%d x TP=%d (EP=%d, lm_head=%s) in %.2fs\n",
         !do_ple ? "off" : (cfg.ple_on_host ? "host" : "vram"),
-        spec_loaded_ ? 1 : 0, pp, tp, ep_size_, secs);
+        spec_loaded_ ? 1 : 0, pp, tp, ep_size_, quant_lm ? "mxfp8" : "bf16", secs);
     return true;
 }
 
@@ -1419,6 +1471,8 @@ void Qwen4Arch::free_weights(GpuContext& ctx) {
         auto& rw = weights_[rank];
         hip_free_ptr(rw.embed_tokens);
         hip_free_ptr(rw.lm_head);
+        hip_free_ptr(rw.lm_head_fp8);
+        hip_free_ptr(rw.lm_head_scale);
         free_hc(rw.hc_mixer);
 
         auto& p = rw.ple;
@@ -1517,6 +1571,7 @@ void Qwen4Arch::run_hc_read(GpuContext& ctx, int rank, const HcWeights& hc_w,
         sybila_hc_mix_up_reduce(
             ar.hc_d, ar.h_norm, hc_w.up_w, ar.sublayer_in, num_tokens, s);
     } else {
+        ctx.rocblas[rank].set_stream(s);
         ctx.rocblas[rank].gemm_bf16_nt(
             ar.h_norm, hc_w.down_inj_w, ar.hc_down_gemm,
             num_tokens, 256, kHcHiddenSize, false);
@@ -1528,6 +1583,7 @@ void Qwen4Arch::run_hc_read(GpuContext& ctx, int rank, const HcWeights& hc_w,
                 static_cast<const uint16_t*>(hc_w.down_inj_w) + 256ULL * kHcHiddenSize,
                 ar.hc_inj, num_tokens, s);
         }
+        ctx.rocblas[rank].set_stream(s);
         ctx.rocblas[rank].gemm_bf16_nt(
             ar.hc_d, hc_w.up_w, ar.hc_up_gemm,
             num_tokens, kHcHiddenSize, kHcLowrank, false);
@@ -1579,6 +1635,7 @@ void Qwen4Arch::run_qsa_paged(
                     const int T_tile = std::min(256, num_tokens - t0);
                     const uint16_t* q_t0 = static_cast<const uint16_t*>(ar.qsa_q_norm) +
                                            static_cast<size_t>(t0) * 4 * kQsaIndexerHeadDim;
+                    ctx.rocblas[rank].set_stream(s);
                     ctx.rocblas[rank].gemm_bf16_nt(
                         q_t0, ar.qsa_k_tile, ar.qsa_scores_f32,
                         T_tile * 4, g_cnt, kQsaIndexerHeadDim, true);
@@ -1621,10 +1678,10 @@ void Qwen4Arch::run_moe_sublayer(
         (void)hipStreamWaitEvent(aux, fev, 0);
     }
 
-    if (!overlap_shared && !shared_has_lora && num_tokens <= 8) {
+    if (!shared_has_lora && num_tokens <= 8) {
         sybila_shared_expert_fused_bf16(
             ar.sublayer_in, moe.shared_gu, moe.shared_dn, moe.shared_gate,
-            ar.shared_inter, ar.shared_out, num_tokens, kHiddenSize, shared_inter_l, s);
+            ar.shared_inter, ar.shared_out, num_tokens, kHiddenSize, shared_inter_l, sh_s);
     } else {
         bf16_gemm(ctx, rank, ar.sublayer_in, moe.shared_gu, ar.shared_gu_out,
                   num_tokens, 2 * shared_inter_l, kHiddenSize, false, true, sh_s);
@@ -1702,7 +1759,6 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
          !is_prefill && ctx.main_dec_streams[rank])
             ? ctx.main_dec_streams[rank]
             : ctx.main_streams[rank];
-    hipStream_t aux = ctx.aux_streams[rank];
     auto& w  = weights_[rank];
     auto& ca = ctx.arena[rank];
     auto& ar = arch_arena_[rank];
@@ -1720,11 +1776,18 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
     RankStageTimer timer(args.prof != nullptr && rank == ctx.last_stage_root() && !args.graph_capture_mode, s);
 
     const bool do_ple = ctx.cfg.load_ple && owns_ple && w.ple.loaded;
+    // Rule #1 MI250 silicon finding: Qwen4's BF16 Shared Expert (~4.2 MB/layer) starves on
+    // a 4-CU masked aux_dec_stream (+10 ms/step regression vs full-CU sequential execution).
+    // Keep opt-in dual-stream overlap only on full-CU aux_streams when T > 8.
+    const bool use_track_a_aux = false;
     const bool can_dual_stream =
         ctx.cfg.enable_dual_stream && !is_prefill && (num_tokens <= 32) &&
-        (aux != nullptr) && (ctx.aux_fork_ev_ring[rank][0] != nullptr);
+        (ctx.aux_streams[rank] != nullptr) &&
+        (ctx.aux_fork_ev_ring[rank][0] != nullptr);
+    hipStream_t aux_ple    = ctx.aux_streams[rank];
+    hipStream_t aux_shared = use_track_a_aux ? ctx.aux_dec_streams[rank] : ctx.aux_streams[rank];
     const bool overlap_ple    = do_ple && is_first && can_dual_stream;
-    const bool overlap_shared = can_dual_stream && (num_tokens > 8);
+    const bool overlap_shared = use_track_a_aux || (can_dual_stream && (num_tokens > 8));
 
     const int tp            = ctx.tp_size;
     const int gdn_ipr       = gdn_in_proj_rows(tp);
@@ -1768,18 +1831,18 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
             ar.h_norm,
             num_tokens, kHiddenSize, m.vocab_size, eps, s);
 
-        // Optional L1 PLE overlap behind Layer 0 on aux_stream (dedicated event slot 63)
+        // Optional L1 PLE overlap behind Layer 0 on aux_ple (dedicated event slot 63)
         if (overlap_ple) {
             (void)hipEventRecord(ctx.aux_fork_ev_ring[rank][63], s);
-            (void)hipStreamWaitEvent(aux, ctx.aux_fork_ev_ring[rank][63], 0);
+            (void)hipStreamWaitEvent(aux_ple, ctx.aux_fork_ev_ring[rank][63], 0);
             sybila_ple_hash_and_gather(
                 &ple_ptrs_[rank], ca.step_input_ids, ca.step_req_slots, nullptr,
                 num_reqs, args.qlen_uniform, kStatePoolSlots,
-                st.ple_ngram_pool, st.committed_slot, 0, ar.ple_emb, aux);
+                st.ple_ngram_pool, st.committed_slot, 0, ar.ple_emb, aux_ple);
             sybila_gemm_bf16_small_m(
                 ar.ple_emb, w.ple.key_val_proj, ar.ple_kv_proj,
-                num_tokens, kHcHiddenSize + kHiddenSize, kPleEmbedDim, 0, 1, aux);
-            (void)hipEventRecord(ctx.aux_join_ev_ring[rank][63], aux);
+                num_tokens, kHcHiddenSize + kHiddenSize, kPleEmbedDim, 0, 1, aux_ple);
+            (void)hipEventRecord(ctx.aux_join_ev_ring[rank][63], aux_ple);
         }
     } else {
         if (range.count() > 0 && !(range.start == kPleLayerIdx && do_ple)) {
@@ -1927,8 +1990,8 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         run_hc_read(ctx, rank, lw.mlp_hc, /*has_inj=*/true, num_tokens, s);
         timer.mark(StageTag::HcAr);
 
-        const bool overlap_shared_l = overlap_shared && !(l == 0 && overlap_ple);
-        run_moe_sublayer(ctx, rank, lw.moe, num_tokens, overlap_shared_l, l, s, aux, l, args.lora);
+        const bool overlap_shared_l = overlap_shared && !(l == 0 && overlap_ple && aux_shared == aux_ple);
+        run_moe_sublayer(ctx, rank, lw.moe, num_tokens, overlap_shared_l, l, s, aux_shared, l, args.lora);
         timer.mark(StageTag::Moe);
 
         const void* next_norm_w = nullptr;
@@ -1941,8 +2004,13 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         } else if (is_last) {
             next_norm_w = w.hc_mixer.hc_norm;
         }
-        // On non-final stage tail, write updated 4-stream HC directly into pp_out!
-        void* mlp_dst = (is_stage_tail && !is_last && pp_out != nullptr) ? pp_out : h_nxt;
+        // On non-final stage tail, write directly into pp_out; on final layer with spec capture,
+        // write directly into ca.mtp_saved_target_h (eliminates extra D2D hipMemcpyAsync launch!).
+        void* mlp_dst = (is_stage_tail && !is_last && pp_out != nullptr)
+            ? pp_out
+            : ((is_stage_tail && is_last && args.capture_h_for_spec && ca.mtp_saved_target_h != nullptr)
+                   ? ca.mtp_saved_target_h
+                   : h_nxt);
         sybila_xgmi_ar_hc_combine_norm(
             &ctx.xgmi_peers[rank], ar.moe_out_f32, 1, ar.shared_out, nullptr,
             h_cur, ar.hc_inj, mlp_dst, next_norm_w, next_norm_w ? ar.h_norm : nullptr,
@@ -1962,8 +2030,8 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         return;
     }
 
-    // Save 4-stream HC state for MTP (works uniformly for prefill & decode!)
-    if (args.capture_h_for_spec && ca.mtp_saved_target_h != nullptr) {
+    // Fallback copy only if stage owned 0 layers (otherwise layer 39 wrote directly to mtp_saved_target_h)
+    if (args.capture_h_for_spec && ca.mtp_saved_target_h != nullptr && h_cur != ca.mtp_saved_target_h) {
         (void)hipMemcpyAsync(
             ca.mtp_saved_target_h, h_cur,
             static_cast<size_t>(num_tokens) * kHcHiddenSize * sizeof(uint16_t),
@@ -1978,9 +2046,15 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         const uint16_t* x_lm = static_cast<const uint16_t*>(ar.sublayer_in) +
                                static_cast<size_t>(args.lm_head_tok_offset) * kHiddenSize;
         const int vocab_local = ctx.cfg.vocab_local(m);
-        dispatch_lm_head_bf16(
-            ctx, rank, x_lm, w.lm_head, args.lm_head_num_toks, kHiddenSize,
-            vocab_local, tp_rank * vocab_local, args.output_full_logits, ca.pred_tokens, s);
+        if (w.lm_head_fp8 != nullptr && w.lm_head_scale != nullptr) {
+            dispatch_lm_head_mxfp8(
+                ctx, rank, x_lm, w.lm_head_fp8, w.lm_head_scale, args.lm_head_num_toks, kHiddenSize,
+                vocab_local, tp_rank * vocab_local, args.output_full_logits, ca.pred_tokens, s);
+        } else {
+            dispatch_lm_head_bf16(
+                ctx, rank, x_lm, w.lm_head, args.lm_head_num_toks, kHiddenSize,
+                vocab_local, tp_rank * vocab_local, args.output_full_logits, ca.pred_tokens, s);
+        }
         timer.mark(StageTag::LmHead);
     }
 
@@ -2022,9 +2096,12 @@ void Qwen4Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
     const int kv_nvfp4    = ctx.cfg.kv_quant ? 1 : 0;
     const bool need_lm    = (args.preds_out_dev != nullptr) || args.output_full_logits;
     const int attn_splits = choose_attn_splits(args.is_prefill, args.max_ctx_len);
-    const bool overlap_shared =
+    const bool use_track_a_aux = false;
+    const bool can_dual_stream =
         ctx.cfg.enable_dual_stream && !args.is_prefill && (num_tokens > 8) && (num_tokens <= 32) &&
         (aux != nullptr) && (ctx.aux_fork_ev_ring[rank][0] != nullptr);
+    hipStream_t aux_shared = use_track_a_aux ? ctx.aux_dec_streams[rank] : aux;
+    const bool overlap_shared = use_track_a_aux || can_dual_stream;
 
     const int64_t* mrope_ptr = args.use_mrope ? ca.step_mrope_pos_3d : nullptr;
     const int64_t* delta_ptr = nullptr;
@@ -2116,7 +2193,7 @@ void Qwen4Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
 
     // 5. MLP HC Read + MoE
     run_hc_read(ctx, rank, mtp.mlp_hc, /*has_inj=*/true, num_tokens, s);
-    run_moe_sublayer(ctx, rank, mtp.moe, num_tokens, overlap_shared, 56, s, aux);
+    run_moe_sublayer(ctx, rank, mtp.moe, num_tokens, overlap_shared, 56, s, aux_shared);
 
     // 6. Fused MoE xGMI AR + HC Combine (ca.mtp_h_b -> hc_dst) + mtp.hc_mixer.hc_norm
     const bool alias_hb = (args.h_out_dev == ca.mtp_h_b);
@@ -2150,9 +2227,15 @@ void Qwen4Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
         }
 
         const int vocab_local = ctx.cfg.vocab_local(m);
-        dispatch_lm_head_bf16(
-            ctx, rank, x_lm, w.lm_head, lm_rows, kHiddenSize,
-            vocab_local, tp_rank * vocab_local, args.output_full_logits, args.preds_out_dev, s);
+        if (w.lm_head_fp8 != nullptr && w.lm_head_scale != nullptr) {
+            dispatch_lm_head_mxfp8(
+                ctx, rank, x_lm, w.lm_head_fp8, w.lm_head_scale, lm_rows, kHiddenSize,
+                vocab_local, tp_rank * vocab_local, args.output_full_logits, args.preds_out_dev, s);
+        } else {
+            dispatch_lm_head_bf16(
+                ctx, rank, x_lm, w.lm_head, lm_rows, kHiddenSize,
+                vocab_local, tp_rank * vocab_local, args.output_full_logits, args.preds_out_dev, s);
+        }
     }
 }
 

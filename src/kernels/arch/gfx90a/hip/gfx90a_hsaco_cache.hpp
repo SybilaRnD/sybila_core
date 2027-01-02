@@ -81,19 +81,27 @@ inline hipFunction_t load_hsaco_slow(int dev, HsacoDeviceSlot& slot, const char*
         slot.fn[dev].store(1u, std::memory_order_release);
         return nullptr;
     }
-    // Never trigger hipModuleLoad while actively capturing a HIP graph (fallback cleanly).
-    if (stream != nullptr) {
-        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
-        if (hipStreamIsCapturing(stream, &cap) == hipSuccess && cap != hipStreamCaptureStatusNone) {
-            return nullptr;
-        }
-    }
 
     auto& st = device_state(dev);
     std::lock_guard<std::mutex> lk(st.mu);
     const uintptr_t cur = slot.fn[dev].load(std::memory_order_acquire);
     if (cur > 1u) return reinterpret_cast<hipFunction_t>(cur);
     if (cur == 1u) return nullptr;
+
+    // Fast-path: if already preloaded in `st.reg` (e.g. via GpuContext warmup),
+    // bind directly into the lock-free slot — 100% hipGraph capture safe!
+    if (hipFunction_t pre = st.reg.get(stem)) {
+        slot.fn[dev].store(reinterpret_cast<uintptr_t>(pre), std::memory_order_release);
+        return pre;
+    }
+
+    // Never trigger hipModuleLoad from disk while actively capturing a HIP graph.
+    if (stream != nullptr) {
+        hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(stream, &cap) == hipSuccess && cap != hipStreamCaptureStatusNone) {
+            return nullptr;
+        }
+    }
 
     if (!st.dir_probed) {
         st.dir = sybila::hsaco::resolve_hsaco_dir("gfx90a");
@@ -110,6 +118,39 @@ inline hipFunction_t load_hsaco_slow(int dev, HsacoDeviceSlot& slot, const char*
     hipFunction_t f = st.reg.get(stem);
     slot.fn[dev].store(f ? reinterpret_cast<uintptr_t>(f) : 1u, std::memory_order_release);
     return f;
+}
+
+inline void preload_tier2_hsacos_on_device(int dev) noexcept {
+    if (dev < 0 || dev >= 64 || hsaco_env_disabled() || !is_gfx90a_device(dev)) return;
+    static std::atomic<uint8_t> s_preloaded[64];
+    if (s_preloaded[dev].load(std::memory_order_acquire) != 0) return;
+
+    auto& st = device_state(dev);
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (s_preloaded[dev].load(std::memory_order_acquire) != 0) return;
+    if (!st.dir_probed) {
+        st.dir = sybila::hsaco::resolve_hsaco_dir("gfx90a");
+        st.dir_probed = true;
+    }
+    if (!st.dir.empty()) {
+        static constexpr const char* kTier2Stems[] = {
+            "bf16_dyn_m8_wk1_b_kp",  "bf16_dyn_m8_wk2_b_kp",  "bf16_dyn_m8_wk4_b_kp",
+            "bf16_dyn_m8_wk1_f_kp",  "bf16_dyn_m8_wk2_f_kp",  "bf16_dyn_m8_wk4_f_kp",
+            "bf16_dyn_m16_wk1_b_kp", "bf16_dyn_m16_wk2_b_kp", "bf16_dyn_m16_wk4_b_kp",
+            "bf16_dyn_m16_wk1_f_kp", "bf16_dyn_m16_wk2_f_kp", "bf16_dyn_m16_wk4_f_kp",
+            "q4_moe_fp8_g1_swiglu_h2048_kp", "q4_moe_fp8_g2_reduce_h2048_kp",
+            "nc_moe_mxfp4_w1_relu2_k768_kp", "nc_moe_mxfp4_w2_reduce_n768_kp",
+            "dsv41_c3_router_topk_m8_kp", "dsv41_c3_router_topk_m16_kp",
+            "dsv41_c3_mhc_prenorm_sinkhorn_kp",
+            "q4nc_c3_lm_head_bf16_h2048_m1_kp", "q4nc_c3_lm_head_bf16_h2048_m4_kp",
+            "q4nc_c3_lm_head_mxfp8_m1_kp",      "q4nc_c3_lm_head_mxfp8_m4_kp",
+            "q4nc_c3_hc_mix_down_inj_kp",       "q4nc_c3_hc_mix_up_reduce_kp",
+        };
+        for (const char* stem : kTier2Stems) {
+            (void)st.reg.load_one(st.dir, stem);
+        }
+    }
+    s_preloaded[dev].store(1u, std::memory_order_release);
 }
 
 } // namespace detail

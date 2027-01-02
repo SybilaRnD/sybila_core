@@ -1365,6 +1365,9 @@ bool GpuContext::init(const EngineConfig& config,
             init_ok.store(false);
             return;
         }
+        // Preload arch-specific microkernels (e.g. gfx90a Tier-2 .hsaco modules & LUTs)
+        // in parallel across ranks BEFORE first decode or hipGraph capture.
+        sybila_kernel_warmup_device();
 
         // Streams & events
         if (hipStreamCreateWithFlags(&main_streams[rank], hipStreamNonBlocking) != hipSuccess ||
@@ -1403,8 +1406,9 @@ bool GpuContext::init(const EngineConfig& config,
             int total_cus = 104;
             (void)hipDeviceGetAttribute(&total_cus, hipDeviceAttributeMultiprocessorCount, dev);
             const int main_cus = std::clamp(cfg.track_a_main_cus, 64, std::max(64, total_cus - 8));
-            const int mhc_cus  = 4;
-            const int aux_cus  = std::max(4, total_cus - main_cus - mhc_cus);
+            const int rem_cus  = std::max(8, total_cus - main_cus);
+            const int mhc_cus  = std::max(4, rem_cus / 2);
+            const int aux_cus  = std::max(4, rem_cus - mhc_cus);
             bool ok_ta = create_cumask_stream(&main_dec_streams[rank], 0, main_cus, total_cus) &&
                          create_cumask_stream(&mhc_dec_streams[rank], main_cus, mhc_cus, total_cus) &&
                          create_cumask_stream(&aux_dec_streams[rank], main_cus + mhc_cus, aux_cus, total_cus);

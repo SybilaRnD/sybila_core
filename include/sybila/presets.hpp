@@ -61,6 +61,7 @@ struct PresetConfig {
     std::optional<bool>             idx_fp8;
     std::optional<bool>             enable_short_bypass;
     std::optional<bool>             use_mxfp8_decode;
+    std::optional<bool>             quant_lm_head_mxfp8;
     std::optional<int>              vision_max_size;
     std::optional<bool>             verbose;
 

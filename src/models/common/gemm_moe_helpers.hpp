@@ -10,9 +10,50 @@
 #include "sybila/runtime.hpp"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
 #include <hip/hip_runtime.h>
 
 namespace sybila::models_common {
+
+// Runtime opt-out for Track-A CU-masked stream overlap (A/B benchmark toggle; zero hot-path overhead).
+inline bool cu_overlap_disabled_env() noexcept {
+    static const bool disabled = []() noexcept {
+        const char* v = std::getenv("SYBILA_DISABLE_CU_OVERLAP");
+        return (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0);
+    }();
+    return disabled;
+}
+
+// Multi-threaded row-partitioned BF16 -> OCP MXFP8 quantizer (bit-exact with SafetensorsIndex::quantize_bf16_to_mxfp8).
+inline void quantize_bf16_to_mxfp8_mt(const uint16_t* src_bf16,
+                                      int64_t N, int64_t K,
+                                      uint8_t* out_fp8_u8,
+                                      uint8_t* out_scale_u8)
+{
+    if (N <= 0 || K <= 0 || (K % 32) != 0 ||
+        src_bf16 == nullptr || out_fp8_u8 == nullptr || out_scale_u8 == nullptr) {
+        return;
+    }
+    const int64_t k_blocks = K / 32;
+    if (N * K >= (16LL << 20) && N >= 16) {
+        constexpr int kThreads = 4;
+        std::thread th[kThreads];
+        for (int t = 0; t < kThreads; ++t) {
+            const int64_t r0 = (N * t) / kThreads;
+            const int64_t r1 = (N * (t + 1)) / kThreads;
+            th[t] = std::thread([=]() {
+                SafetensorsIndex::quantize_bf16_to_mxfp8(
+                    src_bf16 + r0 * K, r1 - r0, K,
+                    out_fp8_u8 + r0 * K, out_scale_u8 + r0 * k_blocks);
+            });
+        }
+        for (int t = 0; t < kThreads; ++t) th[t].join();
+    } else {
+        SafetensorsIndex::quantize_bf16_to_mxfp8(src_bf16, N, K, out_fp8_u8, out_scale_u8);
+    }
+}
 
 template <int SmallMCutoff = 32>
 inline void bf16_gemm(GpuContext& ctx, int rank,
@@ -68,6 +109,41 @@ inline void dispatch_lm_head_bf16(GpuContext& ctx, int rank,
                 x_lm_bf16, lm_head_w_bf16, ca.local_logits_f32,
                 lm_rows, vocab_local, hidden_size, true);
         }
+        if (final_softcap > 0.0f) {
+            sybila_std_logit_softcap_f32(
+                ca.local_logits_f32,
+                static_cast<int64_t>(lm_rows) * static_cast<int64_t>(vocab_local),
+                final_softcap, stream);
+        }
+    }
+}
+
+// Unified OCP MXFP8 LM-head dispatch for greedy distributed argmax OR full FP32 sharded logits.
+// Optional `final_softcap > 0.0f` applies Gemma2/3 tanh logit softcapping in-place.
+inline void dispatch_lm_head_mxfp8(GpuContext& ctx, int rank,
+                                   const void* x_lm_bf16,
+                                   const uint8_t* lm_head_fp8,
+                                   const uint8_t* lm_head_scale,
+                                   int lm_rows, int hidden_size,
+                                   int vocab_local, int vocab_offset,
+                                   bool output_full_logits,
+                                   int32_t* preds_out,
+                                   hipStream_t stream,
+                                   float final_softcap = 0.0f) noexcept
+{
+    if (lm_rows <= 0 || lm_head_fp8 == nullptr || lm_head_scale == nullptr) return;
+    auto& ca = ctx.arena[rank];
+    if (!output_full_logits) {
+        sybila_lm_head_mxfp8_greedy_argmax_f32(
+            x_lm_bf16, lm_head_fp8, lm_head_scale, ca.lm_row_best,
+            lm_rows, hidden_size, vocab_local, vocab_offset, stream);
+        sybila_xgmi_argmax_reduce(
+            &ctx.xgmi_peers[rank], ca.lm_row_best, preds_out,
+            lm_rows, ctx.xgmi[rank].seq_cnt, stream);
+    } else {
+        sybila_lm_head_mxfp8_logits_f32(
+            x_lm_bf16, lm_head_fp8, lm_head_scale, ca.local_logits_f32,
+            lm_rows, hidden_size, vocab_local, stream);
         if (final_softcap > 0.0f) {
             sybila_std_logit_softcap_f32(
                 ca.local_logits_f32,

@@ -55,6 +55,10 @@ const char* detected_arch_name() noexcept;
 ArchId      active_backend_arch() noexcept;
 ArchId      detected_device_arch() noexcept;
 
+using ArchWarmupFn = void (*)() noexcept;
+void set_arch_warmup_hook(ArchId id, ArchWarmupFn fn) noexcept;
+void warmup_current_device() noexcept;
+
 // 3-tier registration hooks: generic -> cdna -> chip-specific
 void register_generic_ops(OpTable& table) noexcept;
 void register_cdna_ops(OpTable& table) noexcept;

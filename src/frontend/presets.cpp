@@ -185,6 +185,20 @@ bool parse_preset_json_impl(
     if (!read_bool("idx_fp8", ov.idx_fp8)) return false;
     if (!read_bool("enable_short_bypass", ov.enable_short_bypass)) return false;
     if (!read_bool("use_mxfp8_decode", ov.use_mxfp8_decode)) return false;
+    if (!read_bool("quant_lm_head_mxfp8", ov.quant_lm_head_mxfp8)) return false;
+    if (const auto* jql = root.get("quant_lm_head"); jql && !jql->is_null()) {
+        if (!jql->is_string()) {
+            if (err) *err = "Field 'quant_lm_head' must be string ('mxfp8' or 'bf16')";
+            return false;
+        }
+        const std::string ql = to_lower_ascii(jql->sval);
+        if (ql == "mxfp8") ov.quant_lm_head_mxfp8 = true;
+        else if (ql == "bf16") ov.quant_lm_head_mxfp8 = false;
+        else {
+            if (err) *err = "Field 'quant_lm_head' must be 'mxfp8' or 'bf16'";
+            return false;
+        }
+    }
     if (!read_int("vision_max_size", ov.vision_max_size)) return false;
     if (!read_bool("verbose", ov.verbose)) return false;
 
@@ -502,6 +516,7 @@ void merge_preset_overlay(PresetConfig& base, const PresetConfig& ov) {
     take(base.idx_fp8,               ov.idx_fp8);
     take(base.enable_short_bypass,   ov.enable_short_bypass);
     take(base.use_mxfp8_decode,      ov.use_mxfp8_decode);
+    take(base.quant_lm_head_mxfp8,   ov.quant_lm_head_mxfp8);
     take(base.vision_max_size,       ov.vision_max_size);
     take(base.verbose,               ov.verbose);
     take(base.default_temperature,   ov.default_temperature);

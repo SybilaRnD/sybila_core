@@ -92,11 +92,16 @@ void sybila_gemm_bf16_small_m_strided(
            reinterpret_cast<uintptr_t>(B_bf16) |
            reinterpret_cast<uintptr_t>(C_out)) & 15u) == 0u);
 
+    // Rule #1 MI250 silicon crossover:
+    //   - K >= 1536 (Q4 router/gdn_in/qkv/sh_gu/o_tp1, NC router/sh_gu, DSV): 1.03x-1.99x win
+    //   - K >= 1024 && M >= 8 (Q4 o_tp2 M=8..16, DSV f32_out): 1.01x-1.39x win
+    //   - Small K < 1024 (Q4 sh_dn K=256, NC up_lat K=768 / sh_dn K=512) & K=1024 M<8 stay on cdna!
     const bool shape_ok =
         (nt_weights != 0) &&
         (M >= 4 && M <= 16) &&
         (N >= 64 && (N & 15) == 0) &&
-        (K >= 64 && (K & 63) == 0) &&
+        (K >= 1024 && (K & 63) == 0) &&
+        ((K >= 1536) || (M >= 8)) &&
         (a_stride >= 0 && (a_stride & 7) == 0) &&
         (a_col_offset >= 0 && (a_col_offset & 7) == 0);
 

@@ -148,6 +148,8 @@ private:
     struct RankWeights {
         void*                           embed_tokens         = nullptr; // [V, H] BF16
         void*                           lm_head              = nullptr; // [V/tp, H] BF16 (or alias to embed_tokens)
+        uint8_t*                        lm_head_fp8          = nullptr; // optional opt-in MXFP8 [V/tp, H] E4M3FN
+        uint8_t*                        lm_head_scale        = nullptr; // optional opt-in MXFP8 [V/tp, H/32] UE8M0
         bool                            lm_head_tied_alias   = false;
         void*                           final_norm           = nullptr; // [H] BF16
         std::vector<DecoderLayerWeights> layers;

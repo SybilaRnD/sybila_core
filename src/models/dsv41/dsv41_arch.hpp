@@ -616,7 +616,8 @@ private:
                              const uint8_t* w2_u,  const uint8_t* s2_u,
                              int T, int E, int topk, int n_slices, hipStream_t stream,
                              const float* router_bias_vl = nullptr,
-                             const int32_t* vis_map = nullptr) const;
+                             const int32_t* vis_map = nullptr,
+                             bool moe_out_prezeroed = false) const;
     void run_mxfp4_moe_generic(GpuContext& ctx, int rank,
                                const void* x_bf16,
                                const void* router_w, const void* router_w_p16, const float* router_bias,

@@ -96,6 +96,7 @@ struct ServerOpts {
     bool idx_fp8                = true;
     bool enable_short_bypass    = true;
     bool use_mxfp8_decode       = true;
+    bool quant_lm_head_mxfp8    = false;
     bool verbose                = false;
 
     int vision_device_idx = 0; // rank index inside selected devices (default rank 0)
@@ -346,6 +347,7 @@ inline void apply_preset_to_server_opts(const PresetConfig& p, ServerOpts& o) {
     if (p.idx_fp8)               o.idx_fp8               = *p.idx_fp8;
     if (p.enable_short_bypass)   o.enable_short_bypass   = *p.enable_short_bypass;
     if (p.use_mxfp8_decode)      o.use_mxfp8_decode      = *p.use_mxfp8_decode;
+    if (p.quant_lm_head_mxfp8)   o.quant_lm_head_mxfp8   = *p.quant_lm_head_mxfp8;
     if (p.vision_max_size)       o.vision_max_size       = std::max(0, *p.vision_max_size);
     if (p.verbose)               o.verbose               = *p.verbose;
     if (p.default_temperature)   o.default_temperature   = *p.default_temperature;
@@ -671,6 +673,18 @@ inline bool parse_server_args(
         else if (a == "--idx-bf16") { o.idx_fp8 = false; }
         else if (a == "--no-short-bypass" || a == "--no-dsa-bypass" || a == "--no-qsa-bypass") { o.enable_short_bypass = false; }
         else if (a == "--no-mxfp8-decode") { o.use_mxfp8_decode = false; }
+        else if (a == "--quant-lm-head-mxfp8") { o.quant_lm_head_mxfp8 = true; }
+        else if (a == "--no-quant-lm-head-mxfp8") { o.quant_lm_head_mxfp8 = false; }
+        else if (a == "--quant-lm-head") {
+            auto* v = need("--quant-lm-head"); if (!v) return false;
+            const std::string ql = to_lower_ascii(v);
+            if (ql == "mxfp8") o.quant_lm_head_mxfp8 = true;
+            else if (ql == "bf16") o.quant_lm_head_mxfp8 = false;
+            else {
+                if (err) *err = "--quant-lm-head must be 'mxfp8' or 'bf16'";
+                return false;
+            }
+        }
         else if (a == "--no-ple") { o.load_ple = false; }
         else if (a == "--no-ple-host") { o.ple_on_host = false; }
         else if (a == "--ple-host") { o.ple_on_host = true; }

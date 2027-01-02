@@ -170,8 +170,8 @@ void SlidingKController::init_analytical_cost_priors_locked() {
 
     for (int bb = 0; bb < kNumBatchBkt; ++bb) {
         const double b = kBucketB[static_cast<size_t>(bb)];
-        const double log2_b = std::log2(b);
-        const double base_b = 1.0 + 0.14 * std::pow(b - 1.0, 0.85);
+        const double log2_b = static_cast<double>(bb); // kBucketB = {1,2,4,8,16} -> exact integer log2(b)
+        const double base_b = (b > 1.0) ? (1.0 + 0.14 * std::pow(b - 1.0, 0.85)) : 1.0;
 
         const double fixed_draft_frac = parallel_draft ? 0.10 : 0.0;
         const double slope_k = parallel_draft
@@ -424,10 +424,14 @@ void SlidingKController::observe_step_cost_locked(int batch_size,
     const int32_t nk = st.obs_n[ku];
 
     // Adaptive Winsorization:
-    //   - First bucket observation (scale_n == 0): anchor directly to physical silicon ms!
-    //   - First visit to rung K (nk == 0): wide [0.25x, 4.0x] band so real silicon cliffs snap fast.
+    //   - Very first observation on the controller (scale_n == 0 && global_scale_n_ == 0):
+    //     anchor directly to true physical silicon ms with ZERO clamp (0.05 ms .. 5000 ms)!
+    //   - First visit to a new (B, tier) bucket once silicon speed is known (global_scale_n_ > 0):
+    //     generous [0.20x, 5.0x] band around global_scale_ms_ * r0 so genuine compute/ctx cliffs
+    //     snap immediately while transient OS/thermal spikes cannot poison the new bucket or global anchor!
+    //   - First visit to rung K inside a calibrated bucket (nk == 0): [0.25x, 4.0x] band.
     //   - Warmup (nk < 4): moderate [0.45x, 2.2x] band with fast 1/(nk+1) sample-mean convergence.
-    //   - Steady state (nk >= 4): tight [0.65x, 1.35x] band resisting OS/thermal glitch spikes!
+    //   - Steady state (nk >= 4): tight [0.65x, 1.35x] band resisting glitch spikes!
     double ms_c = base_ms;
     if (st.scale_n > 0) {
         const double cur_est = (nk > 0) ? st.ewma_ms[ku] : (st.scale * r0);
@@ -438,6 +442,9 @@ void SlidingKController::observe_step_cost_locked(int batch_size,
         } else {
             ms_c = std::clamp(base_ms, 0.65 * cur_est, 1.35 * cur_est);
         }
+    } else if (global_scale_n_ > 0) {
+        const double cur_est = std::max(0.05, global_scale_ms_ * r0);
+        ms_c = std::clamp(base_ms, 0.20 * cur_est, 5.00 * cur_est);
     }
 
     // 1. Bucket physical ms scale factor (propagates silicon speed to ALL unvisited rungs!)
@@ -592,28 +599,58 @@ void SlidingKController::q_vec_locked(const SlotState& st,
     const double decay_out = std::clamp(1.0 - 0.55 * (1.0 - p_base), 0.72, 0.960);
 
     qs[0] = 0.0;
-    double q_prev = p_base;
     const int lim = std::clamp(max_k, 0, kMaxSpecK);
-    for (int i = 1; i <= lim; ++i) {
-        const double dec = (i <= cfg_.native_horizon) ? decay_in : decay_out;
-        double p_prior = (i == 1)
-                             ? p_base
-                             : std::clamp(q_prev * dec, cfg_.p_min, cfg_.p_max);
-        if (i > cfg_.native_horizon) {
+    if (lim <= 0) return;
+
+    const int in_lim = std::min(lim, cfg_.native_horizon);
+    double q_prev = p_base;
+
+    if (!has_obs) {
+        for (int i = 1; i <= in_lim; ++i) {
+            const double p_prior = (i == 1)
+                                       ? p_base
+                                       : std::clamp(q_prev * decay_in, cfg_.p_min, cfg_.p_max);
+            qs[static_cast<size_t>(i)] = p_prior;
+            q_prev = p_prior;
+        }
+        for (int i = in_lim + 1; i <= lim; ++i) {
+            double p_prior = std::clamp(q_prev * decay_out, cfg_.p_min, cfg_.p_max);
             const double ts = tail_succ_[static_cast<size_t>(i)];
             const double tf = tail_fail_[static_cast<size_t>(i)];
             if (ts + tf > 1e-6) {
                 p_prior = std::clamp((ts + 1.5 * p_prior) / (ts + tf + 1.5),
                                      cfg_.p_min, cfg_.p_max);
             }
+            qs[static_cast<size_t>(i)] = p_prior;
+            q_prev = p_prior;
         }
-        double qi = p_prior;
-        if (has_obs) {
-            const double s = st.h_succ[static_cast<size_t>(i)];
-            const double f = st.h_fail[static_cast<size_t>(i)];
-            qi = std::clamp((s + cfg_.pos_prior_w * p_prior) / (s + f + cfg_.pos_prior_w),
-                            cfg_.p_min, cfg_.p_max);
+        return;
+    }
+
+    const double pos_w = cfg_.pos_prior_w;
+    for (int i = 1; i <= in_lim; ++i) {
+        const double p_prior = (i == 1)
+                                   ? p_base
+                                   : std::clamp(q_prev * decay_in, cfg_.p_min, cfg_.p_max);
+        const double s = st.h_succ[static_cast<size_t>(i)];
+        const double f = st.h_fail[static_cast<size_t>(i)];
+        const double qi = std::clamp((s + pos_w * p_prior) / (s + f + pos_w),
+                                     cfg_.p_min, cfg_.p_max);
+        qs[static_cast<size_t>(i)] = qi;
+        q_prev = qi;
+    }
+    for (int i = in_lim + 1; i <= lim; ++i) {
+        double p_prior = std::clamp(q_prev * decay_out, cfg_.p_min, cfg_.p_max);
+        const double ts = tail_succ_[static_cast<size_t>(i)];
+        const double tf = tail_fail_[static_cast<size_t>(i)];
+        if (ts + tf > 1e-6) {
+            p_prior = std::clamp((ts + 1.5 * p_prior) / (ts + tf + 1.5),
+                                 cfg_.p_min, cfg_.p_max);
         }
+        const double s = st.h_succ[static_cast<size_t>(i)];
+        const double f = st.h_fail[static_cast<size_t>(i)];
+        const double qi = std::clamp((s + pos_w * p_prior) / (s + f + pos_w),
+                                     cfg_.p_min, cfg_.p_max);
         qs[static_cast<size_t>(i)] = qi;
         q_prev = qi;
     }
@@ -702,8 +739,8 @@ int SlidingKController::select_k(int slot, int active_batch_size) {
         return chosen;
     }
 
-    if (!cfg_.adaptive) {
-        const int chosen = snap_to_rungs_locked(rl, cfg_.fixed_k);
+    if (!cfg_.adaptive || rl.count == 1) {
+        const int chosen = (rl.count == 1) ? rl.vals[0] : snap_to_rungs_locked(rl, cfg_.fixed_k);
         st.last_k = chosen;
         record_choice_locked(chosen);
         return chosen;
@@ -856,8 +893,8 @@ int SlidingKController::select_batch_k(const int* active_slots,
         return chosen;
     }
 
-    if (!cfg_.adaptive) {
-        const int chosen = snap_to_rungs_locked(rl, cfg_.fixed_k);
+    if (!cfg_.adaptive || rl.count == 1) {
+        const int chosen = (rl.count == 1) ? rl.vals[0] : snap_to_rungs_locked(rl, cfg_.fixed_k);
         last_batch_k_ = chosen;
         for (int i = 0; i < n_valid; ++i) {
             slots_[static_cast<size_t>(valid[static_cast<size_t>(i)])].last_k = chosen;
@@ -955,6 +992,7 @@ bool SlidingKController::should_break_burst(const int* active_slots,
     }
 
     const RungList& rl = rungs_for_batch_locked(n_valid);
+    if (rl.count <= 1) return false;
     int cur_idx = -1;
     for (int idx = 0; idx < rl.count; ++idx) {
         if (rl.vals[static_cast<size_t>(idx)] == current_k) {
@@ -1060,8 +1098,9 @@ void SlidingKController::observe(int slot,
         const double p_up = std::min(0.96, p0 + cfg_.cusum_delta);
         const double p_dn = std::max(0.12, p0 - cfg_.cusum_delta);
         if (p_up > p0 + 0.05) {
-            const double llr_up = static_cast<double>(a) * std::log(p_up / p0) +
-                                  fail * std::log((1.0 - p_up) / (1.0 - p0));
+            double llr_up = 0.0;
+            if (a > 0)      llr_up += static_cast<double>(a) * std::log(p_up / p0);
+            if (!full_hit)  llr_up += std::log((1.0 - p_up) / (1.0 - p0));
             if (std::isfinite(llr_up)) {
                 st.cusum_up = std::max(0.0, st.cusum_up + llr_up);
             }
@@ -1069,8 +1108,9 @@ void SlidingKController::observe(int slot,
             st.cusum_up = 0.0;
         }
         if (p_dn < p0 - 0.05) {
-            const double llr_dn = static_cast<double>(a) * std::log(p_dn / p0) +
-                                  fail * std::log((1.0 - p_dn) / (1.0 - p0));
+            double llr_dn = 0.0;
+            if (a > 0)      llr_dn += static_cast<double>(a) * std::log(p_dn / p0);
+            if (!full_hit)  llr_dn += std::log((1.0 - p_dn) / (1.0 - p0));
             if (std::isfinite(llr_dn)) {
                 st.cusum_dn = std::max(0.0, st.cusum_dn + llr_dn);
             }
@@ -1113,10 +1153,16 @@ void SlidingKController::observe(int slot,
             st.f_slow = cfg_.lambda_slow * st.f_slow + fail;
         }
         const int tested_end = std::min(a + 1, k);
-        for (int i = 1; i <= cfg_.max_spec_k; ++i) {
-            const double dec = (i <= tested_end) ? cfg_.lambda_slow : cfg_.lambda_stale;
-            st.h_succ[static_cast<size_t>(i)] *= dec;
-            st.h_fail[static_cast<size_t>(i)] *= dec;
+        const int max_k = cfg_.max_spec_k;
+        const double l_slow = cfg_.lambda_slow;
+        const double l_stale = cfg_.lambda_stale;
+        for (int i = 1; i <= tested_end && i <= max_k; ++i) {
+            st.h_succ[static_cast<size_t>(i)] *= l_slow;
+            st.h_fail[static_cast<size_t>(i)] *= l_slow;
+        }
+        for (int i = tested_end + 1; i <= max_k; ++i) {
+            st.h_succ[static_cast<size_t>(i)] *= l_stale;
+            st.h_fail[static_cast<size_t>(i)] *= l_stale;
         }
     }
 

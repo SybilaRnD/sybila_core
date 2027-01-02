@@ -3385,8 +3385,15 @@ def collect_all_mono_kernels() -> list[tuple]:
         ksz, mv, ma, ms = nc_limits[stem]
         specs.append((stem, asm_src, ksz, mv, ma, ms))
 
-    assert len(specs) == 140, (
-        f"Expected 140 gfx90a AMDGCN kernels (44 v20 + 50 v21 + 24 v22 + 6 prefill MoE + 16 Wave C2), got {len(specs)}"
+    # 12. Wave C3 Fused DSV4.1 Router+TopK / mHC+Sinkhorn (3) + Qwen4/NemoChonk LM-Head & HC Decode (6)
+    from emit_dsv41_fused_c3 import collect_dsv41_fused_c3_specs
+    from emit_q4_nc_decode_c3 import collect_q4_nc_decode_c3_specs
+
+    specs.extend(collect_dsv41_fused_c3_specs())
+    specs.extend(collect_q4_nc_decode_c3_specs())
+
+    assert len(specs) == 149, (
+        f"Expected 149 gfx90a AMDGCN kernels (44 v20 + 50 v21 + 24 v22 + 6 prefill MoE + 16 Wave C2 + 9 Wave C3), got {len(specs)}"
     )
     return specs
 

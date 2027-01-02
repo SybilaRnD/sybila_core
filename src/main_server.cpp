@@ -111,6 +111,8 @@ void print_usage(const char* prog) {
         "  --idx-bf16                  Use BF16 indexer cache instead of FP8\n"
         "  --no-short-bypass           Disable exact dense short-context bypass (aliases: --no-dsa-bypass, --no-qsa-bypass)\n"
         "  --no-mxfp8-decode           Disable MXFP8 decode GEMM & draft-only lm_head\n"
+        "  --quant-lm-head-mxfp8       Opt-in online BF16->MXFP8 lm_head quantization (50%% VRAM, ~2x speed)\n"
+        "  --quant-lm-head <mxfp8|bf16> Select lm_head quantization mode (default: bf16)\n"
         "  --no-ple / --no-ple-host    Disable or GPU-place Qwen4 PLE table\n"
         "  --no-engram / --no-hsaco    Disable DSV4.1 Engram / HSACO fast path\n"
         "  --default-temperature <F>   Override default temperature when client omits it\n"
@@ -2394,6 +2396,7 @@ int main(int argc, char** argv) {
     cfg.kv_quant               = sctx.opt.kv_quant;
     cfg.idx_fp8                = sctx.opt.idx_fp8;
     cfg.use_mxfp8_decode       = sctx.opt.use_mxfp8_decode;
+    cfg.quant_lm_head_mxfp8    = sctx.opt.quant_lm_head_mxfp8;
     cfg.enable_short_bypass    = sctx.opt.enable_short_bypass;
     cfg.enable_hipgraph        = sctx.opt.enable_hipgraph;
     cfg.enable_dual_stream     = sctx.opt.enable_dual_stream;

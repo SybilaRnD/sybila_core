@@ -201,8 +201,10 @@ private:
     };
 
     struct RankWeights {
-        void*               embed_tokens = nullptr;
-        void*               lm_head      = nullptr;
+        void*               embed_tokens  = nullptr;
+        void*               lm_head       = nullptr;
+        uint8_t*            lm_head_fp8   = nullptr;
+        uint8_t*            lm_head_scale = nullptr;
         HcWeights           hc_mixer;
         PleWeights          ple;
         DecoderLayerWeights layers[kNumLayers];

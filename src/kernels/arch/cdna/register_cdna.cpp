@@ -101,3 +101,7 @@ void register_cdna_ops(OpTable& t) noexcept {
 }
 
 } // namespace sybila::kernels
+
+extern "C" void sybila_plugin_register_cdna(sybila::kernels::OpTable* t) noexcept {
+    if (t != nullptr) sybila::kernels::register_cdna_ops(*t);
+}

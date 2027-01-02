@@ -1,10 +1,18 @@
 #include "sybila/config.hpp"
 #include "sybila/engine.hpp"
 #include "sybila/kv_cache.hpp"
+#include "sybila/ngram_spec.hpp"
 #include "sybila/runtime.hpp"
+#include "sybila/sliding_k.hpp"
 #include "sybila/types.hpp"
 #include "runtime/mini_json.hpp"
 #include "kernels/api/arch_detect.hpp"
+
+// Include the pure-CPU packed-key & open-addressed flat cache helpers directly from unified_graph.cpp
+// so tests verify the exact production implementation with zero duplication or HIP dependency!
+#define SYBILA_UNIFIED_GRAPH_DETAIL_ONLY
+#include "engine/unified_graph.cpp"
+#undef SYBILA_UNIFIED_GRAPH_DETAIL_ONLY
 
 #include <cassert>
 #include <cmath>
@@ -16,6 +24,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -680,6 +689,308 @@ void test_wave2_sampling_config_and_scheduler_policy() {
     }
 }
 
+void test_unified_graph_key_packing_and_flat_cache() {
+    using namespace sybila;
+    using namespace sybila::unified_graph_detail;
+
+    // 1. Lossless packed key bijection across valid runtime domain (0 collisions, exact has_lora bit)
+    std::unordered_set<uint64_t> seen_packed;
+    seen_packed.reserve(4096);
+    bool all_exact_in_range = true;
+    bool all_lora_bits_ok   = true;
+    for (int B : {1, 2, 4, 8, 16, 64}) {
+        for (int K : {0, 1, 3, 5, 7, 10}) {
+            for (int sp : {0, 1, 2}) {
+                for (int stg : {-1, 0, 1, 3, 7}) {
+                    for (int f = 0; f < 64; ++f) {
+                        UnifiedGraphKey k{};
+                        k.num_reqs         = B;
+                        k.spec_k           = K;
+                        k.sparse_mode      = sp;
+                        k.pp_stage         = stg;
+                        k.use_rope_delta   = ((f & 1) != 0);
+                        k.stochastic_mode  = ((f & 2) != 0);
+                        k.track_a_cumask   = ((f & 4) != 0);
+                        k.apply_logit_bias = ((f & 8) != 0);
+                        k.skip_spec_draft  = ((f & 16) != 0);
+                        k.has_lora         = ((f & 32) != 0);
+
+                        const uint64_t pk = pack_unified_graph_key(k);
+                        if (pk == kEmptyPackedKey ||
+                            (pk & kKeyOccupiedBit) == 0ULL ||
+                            (pk & kKeyOverflowBit) != 0ULL) {
+                            all_exact_in_range = false;
+                        }
+                        if (packed_key_has_lora(pk) != k.has_lora) {
+                            all_lora_bits_ok = false;
+                        }
+                        seen_packed.insert(pk);
+                    }
+                }
+            }
+        }
+    }
+    const size_t expected_total = 6ULL * 6ULL * 3ULL * 5ULL * 64ULL;
+    CHECK(all_exact_in_range, "pack_unified_graph_key sets occupied=1, overflow=0 across full valid domain");
+    CHECK(all_lora_bits_ok, "packed_key_has_lora matches UnifiedGraphKey::has_lora bit-for-bit");
+    CHECK(seen_packed.size() == expected_total,
+          "pack_unified_graph_key is strictly bijective (0 collisions across 34,560 keys)");
+
+    // 2. Out-of-range overflow key fallback preserves exact key equality and has_lora bit
+    {
+        UnifiedGraphKey oob1{};
+        oob1.num_reqs = 70000;
+        oob1.pp_stage = 300;
+        oob1.has_lora = true;
+
+        UnifiedGraphKey oob2 = oob1;
+        oob2.num_reqs = 70001;
+        oob2.has_lora = false;
+
+        const uint64_t pk1 = pack_unified_graph_key(oob1);
+        const uint64_t pk2 = pack_unified_graph_key(oob2);
+        CHECK((pk1 & kKeyOverflowBit) != 0ULL && packed_key_has_lora(pk1),
+              "out-of-range key sets overflow bit and preserves has_lora=true");
+        CHECK((pk2 & kKeyOverflowBit) != 0ULL && !packed_key_has_lora(pk2),
+              "out-of-range key sets overflow bit and preserves has_lora=false");
+
+        FlatGraphTable<int> tbl;
+        CHECK(tbl.insert_or_assign(oob1, 111) != nullptr, "insert oob1");
+        CHECK(tbl.insert_or_assign(oob2, 222) != nullptr, "insert oob2");
+        const int* v1 = tbl.find(oob1);
+        const int* v2 = tbl.find(oob2);
+        CHECK(v1 && *v1 == 111 && v2 && *v2 == 222, "FlatGraphTable distinguishes overflow keys exactly");
+    }
+
+    // 3. FlatGraphTable O(1) insert, rehash (>64 slots), backward-shift erase_if (clear_lora_graphs), churn & clear
+    {
+        FlatGraphTable<int> tbl;
+        CHECK(tbl.empty() && tbl.capacity() == FlatGraphTable<int>::kInitialCapacity,
+              "FlatGraphTable pre-allocates 64 slots cleanly");
+
+        std::vector<UnifiedGraphKey> keys;
+        keys.reserve(160);
+        for (int i = 0; i < 160; ++i) {
+            UnifiedGraphKey k{};
+            k.num_reqs         = (i % 16) + 1;
+            k.spec_k           = (i / 16) % 10;
+            k.sparse_mode      = (i % 3);
+            k.pp_stage         = (i % 5) - 1;
+            k.stochastic_mode  = ((i & 1) != 0);
+            k.track_a_cumask   = ((i & 2) != 0);
+            k.apply_logit_bias = ((i & 4) != 0);
+            k.has_lora         = ((i % 2) == 0); // half are LoRA graphs
+            keys.push_back(k);
+            int* p = tbl.insert_or_assign(k, i + 1000);
+            CHECK(p != nullptr && *p == i + 1000, "FlatGraphTable insert_or_assign returns live value ptr");
+        }
+        CHECK(tbl.size() == 160 && tbl.capacity() >= 256,
+              "FlatGraphTable auto-grows cleanly above 70% load factor");
+
+        // Update existing key in place (size must not change)
+        int* updated = tbl.insert_or_assign(keys[7], 99999);
+        CHECK(updated && *updated == 99999 && tbl.size() == 160,
+              "FlatGraphTable insert_or_assign updates existing key without growing size");
+        tbl.insert_or_assign(keys[7], 1007);
+
+        // Verify all 160 keys found
+        bool all_found = true;
+        for (int i = 0; i < 160; ++i) {
+            const int* v = tbl.find(keys[static_cast<size_t>(i)]);
+            if (!v || *v != i + 1000) all_found = false;
+        }
+        CHECK(all_found, "FlatGraphTable finds all 160 keys after multi-rehash growth");
+
+        // Erase all has_lora entries via Knuth Algorithm R backward-shift deletion
+        int erased_count = 0;
+        tbl.erase_if(
+            [](uint64_t pk, const UnifiedGraphKey&) noexcept { return packed_key_has_lora(pk); },
+            [&](int&) { ++erased_count; });
+        CHECK(erased_count == 80 && tbl.size() == 80,
+              "FlatGraphTable erase_if removes exact 80 LoRA entries");
+        CHECK(!tbl.any_match([](uint64_t pk, const UnifiedGraphKey&) noexcept {
+                  return packed_key_has_lora(pk);
+              }),
+              "FlatGraphTable has zero LoRA entries remaining after erase_if");
+
+        // Verify 100% of remaining non-LoRA entries are still reachable (backward-shift invariant!)
+        bool post_erase_ok = true;
+        for (int i = 0; i < 160; ++i) {
+            const int* v = tbl.find(keys[static_cast<size_t>(i)]);
+            if (keys[static_cast<size_t>(i)].has_lora) {
+                if (v != nullptr) post_erase_ok = false;
+            } else {
+                if (!v || *v != i + 1000) post_erase_ok = false;
+            }
+        }
+        CHECK(post_erase_ok,
+              "FlatGraphTable backward-shift deletion preserves 100% lookup integrity with 0 tombstones");
+
+        // Re-insert erased keys (churn test) and clear()
+        for (int i = 0; i < 160; i += 2) {
+            tbl.insert_or_assign(keys[static_cast<size_t>(i)], i + 2000);
+        }
+        CHECK(tbl.size() == 160, "FlatGraphTable re-inserts 80 churned entries cleanly");
+        bool post_churn_ok = true;
+        for (int i = 0; i < 160; ++i) {
+            const int* v = tbl.find(keys[static_cast<size_t>(i)]);
+            const int expect = (i % 2 == 0) ? (i + 2000) : (i + 1000);
+            if (!v || *v != expect) post_churn_ok = false;
+        }
+        CHECK(post_churn_ok, "FlatGraphTable lookup 100% exact after delete+reinsert churn");
+
+        const size_t cap_before_clear = tbl.capacity();
+        tbl.clear();
+        CHECK(tbl.empty() && tbl.capacity() == cap_before_clear && tbl.find(keys[1]) == nullptr,
+              "FlatGraphTable clear resets size to 0 while keeping pre-allocated capacity");
+    }
+}
+
+void test_sliding_k_step1_calibration_and_invariants() {
+    using namespace sybila;
+
+    // 1. Rule #2: Dimensionless cold-start prior anchored at exact 1.0 across all SpecModes
+    for (SpecMode mode : {SpecMode::kNone, SpecMode::kMtp, SpecMode::kDspark}) {
+        SlidingKController cold(SlidingKConfig::for_spec_mode(mode, 7));
+        CHECK(std::fabs(cold.estimated_cost_ms(1, 0) - 1.0) < 1e-9,
+              "Sliding-K cold-start prior anchored at exact dimensionless 1.0");
+    }
+
+    // 2. Step-1 instant silicon calibration across 100x GPU speed range (0.5 ms, 4.0 ms, 50.0 ms)
+    for (double gpu_ms : {0.5, 4.0, 50.0}) {
+        SlidingKController ctrl(SlidingKConfig::for_spec_mode(SpecMode::kDspark, 7));
+        ctrl.observe_step_cost(1, 3, gpu_ms, 0, true);
+        const double est_obs = ctrl.estimated_cost_ms(1, 3, 0, true);
+        CHECK(std::fabs(est_obs - gpu_ms) < gpu_ms * 1e-6,
+              "Step-1 calibration anchors observed rung to exact measured GPU ms");
+
+        // Unvisited batch bucket B=4 must inherit global_scale_ms_ immediately!
+        const double est_b4 = ctrl.estimated_cost_ms(4, 0, 0, true);
+        CHECK(est_b4 > gpu_ms * 0.5 && est_b4 < gpu_ms * 2.5,
+              "Step-1 calibration propagates physical silicon scale to unvisited batch buckets");
+    }
+
+    // 3. New-bucket glitch-spike immunity (transient 500ms spike on unvisited bucket cannot poison anchor)
+    {
+        SlidingKController ctrl(SlidingKConfig::for_spec_mode(SpecMode::kDspark, 7));
+        for (int i = 0; i < 6; ++i) {
+            ctrl.observe_step_cost(1, 0, 3.0, 0, true);
+        }
+        const double before_b8 = ctrl.estimated_cost_ms(8, 0, 0, true);
+        // Inject 500ms OS/thermal glitch on a brand-new unvisited (B=4, tier=2) bucket!
+        ctrl.observe_step_cost(4, 2, 500.0, 2, true);
+        const double after_b4 = ctrl.estimated_cost_ms(4, 2, 2, true);
+        const double after_b8 = ctrl.estimated_cost_ms(8, 0, 0, true);
+        CHECK(after_b4 < 40.0, "Cold-bucket Winsorization bounds 500ms spike on first visit to new bucket");
+        CHECK(after_b8 < before_b8 * 1.75,
+              "Cold-bucket 500ms spike does not poison global silicon scale for other unvisited buckets");
+    }
+
+    // 4. Single-rung fast path (inactive K=0 ladder) & PAVA monotonicity + NaN/Inf immunity
+    {
+        SlidingKConfig cfg = SlidingKConfig::for_spec_mode(SpecMode::kMtp, 0);
+        SlidingKController ctrl(cfg);
+        CHECK(ctrl.select_k(0, 1) == 0, "Single-rung {0} fast path returns 0");
+        const int s[2] = {0, 1};
+        CHECK(ctrl.select_batch_k(s, 2) == 0, "Single-rung {0} select_batch_k returns 0");
+        CHECK(!ctrl.should_break_burst(s, 2, 0), "Single-rung {0} never breaks burst");
+
+        // Verify NaN/Inf/negative step_ms never corrupt calibrated cost
+        SlidingKController cal(SlidingKConfig::for_spec_mode(SpecMode::kMtp, 3));
+        cal.observe(0, 3, 2, 6.0);
+        const double base_c = cal.estimated_cost_ms(1, 3);
+        cal.observe(0, 3, 2, std::numeric_limits<double>::quiet_NaN());
+        cal.observe(0, 3, 2, std::numeric_limits<double>::infinity());
+        cal.observe(0, 3, 2, -5.0);
+        CHECK(std::fabs(cal.estimated_cost_ms(1, 3) - base_c) < 1e-12,
+              "NaN/Inf/negative step_ms cleanly skipped without perturbing calibrated cost");
+    }
+}
+
+void test_ngram_spec_hot_path_and_rolling_hash_invariants() {
+    using namespace sybila;
+
+    // 1. Inactive / empty / OOB fast-path early exits (zero allocation before first ingest)
+    {
+        NgramSpecConfig cfg;
+        cfg.max_slots = 4;
+        cfg.n_min = 3;
+        cfg.n_max = 5;
+        cfg.max_draft_k = 5;
+        cfg.max_window_tokens = 256;
+        NgramSpecDrafter d(cfg);
+
+        int32_t out[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+        CHECK(d.propose_draft(0, 5, out) == 0, "unallocated slot returns 0");
+        CHECK(d.propose_draft(-1, 5, out) == 0 && d.propose_draft(4, 5, out) == 0, "OOB slot returns 0");
+        CHECK(d.propose_draft(0, 0, out) == 0 && d.propose_draft(0, 5, nullptr) == 0, "invalid args return 0");
+
+        const int32_t short_toks[2] = {10, 20};
+        d.ingest_prompt(0, short_toks, 2);
+        CHECK(d.slot_token_count(0) == 2 && d.propose_draft(0, 5, out) == 0,
+              "prompt shorter than n_min returns 0 drafts");
+    }
+
+    // 2. Rolling backward hash consistency: longest-first + most-recent across orders n_min=1..n_max=8
+    {
+        NgramSpecConfig cfg;
+        cfg.max_slots = 2;
+        cfg.n_min = 2;
+        cfg.n_max = 6;
+        cfg.max_draft_k = 5;
+        cfg.max_window_tokens = 256;
+        NgramSpecDrafter d(cfg);
+
+        // Pattern A (6-gram): [10,20,30,40,50,60] -> [701,702,703]
+        // Pattern B (3-gram, more recent): [40,50,60] -> [801,802,803]
+        // Query suffix: [10,20,30,40,50,60] -> MUST choose 6-gram [701,702,703]!
+        const std::vector<int32_t> seq = {
+            10, 20, 30, 40, 50, 60, 701, 702, 703,
+            900, 901, 902,
+            40, 50, 60, 801, 802, 803,
+            950, 951, 952,
+            10, 20, 30, 40, 50
+        };
+        d.ingest_prompt(0, seq.data(), static_cast<int>(seq.size()));
+        d.append_token(0, 60); // exercises single-token fast path
+        int32_t out[5] = {};
+        const int n = d.propose_draft(0, 3, out);
+        CHECK(n == 3 && out[0] == 701 && out[1] == 702 && out[2] == 703,
+              "Rolling backward hash picks longest 6-gram match over newer 3-gram");
+
+        // Self-overlap cap + wrap-around + hash saturation collision rejection
+        const std::vector<int32_t> rep = {9, 9, 9, 9, 9, 9, 9};
+        d.ingest_prompt(1, rep.data(), static_cast<int>(rep.size()));
+        const int n_rep = d.propose_draft(1, 5, out);
+        CHECK(n_rep == 1 && out[0] == 9, "Constant repetition safely caps draft to avail=1");
+
+        // Saturate 256-bucket table with >400 unique 3-grams to force hash collisions; must return 0!
+        std::vector<int32_t> unique_toks(420);
+        for (int i = 0; i < 420; ++i) unique_toks[static_cast<size_t>(i)] = 50000 + i;
+        d.ingest_prompt(1, unique_toks.data(), static_cast<int>(unique_toks.size()));
+        CHECK(d.slot_token_count(1) == 256, "Ring window caps live token count to 256");
+        CHECK(d.propose_draft(1, 5, out) == 0,
+              "Saturated 256-bucket hash table rejects 100% of hash collisions via exact token verify");
+
+        // Epoch reset on append_tokens(len >= max_window_tokens) & O(1) reset_slot isolation
+        std::vector<int32_t> big_append(300);
+        for (int i = 0; i < 300; ++i) big_append[static_cast<size_t>(i)] = 80000 + i;
+        big_append[280] = 10; big_append[281] = 20; big_append[282] = 30;
+        big_append[283] = 444; big_append[284] = 555;
+        big_append[297] = 10; big_append[298] = 20; big_append[299] = 30;
+        d.append_tokens(1, big_append.data(), static_cast<int>(big_append.size()));
+        const int n_big = d.propose_draft(1, 2, out);
+        CHECK(n_big == 2 && out[0] == 444 && out[1] == 555,
+              "Oversized append_tokens cleanly resets epoch and indexes trailing window");
+
+        d.reset_slot(1);
+        CHECK(d.slot_token_count(1) == 0 && d.propose_draft(1, 2, out) == 0,
+              "O(1) reset_slot clears slot 1");
+        CHECK(d.propose_draft(0, 3, out) == 3,
+              "reset_slot(1) leaves slot 0 untouched");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -693,6 +1004,9 @@ int main() {
     test_kv_and_offload_security_hardening();
     test_multirack_arch_detection_and_backend_parsing();
     test_wave2_sampling_config_and_scheduler_policy();
+    test_unified_graph_key_packing_and_flat_cache();
+    test_sliding_k_step1_calibration_and_invariants();
+    test_ngram_spec_hot_path_and_rolling_hash_invariants();
 
     std::printf("test_sybila_core_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -4,6 +4,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <string>
+#if defined(SYBILA_USE_ARCH_PLUGINS) && defined(__linux__)
+#include <dlfcn.h>
+#endif
 
 namespace sybila::kernels {
 
@@ -12,6 +16,7 @@ namespace {
 constexpr size_t kNumArchSlots = 6;
 
 OpTable                     g_tables[kNumArchSlots]{};
+std::atomic<ArchWarmupFn>   g_warmup_hooks[kNumArchSlots]{};
 std::atomic<const OpTable*> g_active_table{nullptr};
 std::atomic<ArchId>         g_active_arch{ArchId::kGeneric};
 std::atomic<ArchId>         g_detected_arch{ArchId::kGeneric};
@@ -45,11 +50,77 @@ ArchId resolve_arch_for_mode(BackendMode mode, ArchId detected) noexcept {
     return ArchId::kGeneric;
 }
 
+#if defined(SYBILA_USE_ARCH_PLUGINS) && defined(__linux__)
+using PluginRegisterFn = void (*)(OpTable*) noexcept;
+
+std::string find_kernels_so_dir() noexcept {
+    Dl_info dli{};
+    if (::dladdr(reinterpret_cast<const void*>(&find_kernels_so_dir), &dli) != 0 &&
+        dli.dli_fname != nullptr) {
+        std::string p(dli.dli_fname);
+        const size_t slash = p.rfind('/');
+        if (slash != std::string::npos) return p.substr(0, slash);
+    }
+    return ".";
+}
+
+PluginRegisterFn load_arch_plugin(const std::string& dir, const char* so_name, const char* sym_name) noexcept {
+    const std::string full = dir + "/" + so_name;
+    void* handle = ::dlopen(full.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        std::fprintf(stderr, "[sybila::kernels] WARNING: failed to dlopen %s: %s\n",
+                     full.c_str(), ::dlerror());
+        return nullptr;
+    }
+    void* sym = ::dlsym(handle, sym_name);
+    if (!sym) {
+        std::fprintf(stderr, "[sybila::kernels] WARNING: symbol %s missing in %s\n",
+                     sym_name, full.c_str());
+        return nullptr;
+    }
+    return reinterpret_cast<PluginRegisterFn>(sym);
+}
+#endif
+
 void init_all_tables_once() noexcept {
     // Tier 0: populate 100% of every table from portable generic/
     for (size_t i = 0; i < kNumArchSlots; ++i) {
         register_generic_ops(g_tables[i]);
     }
+
+    const ArchId detected = detect_current_device_arch();
+    g_detected_arch.store(detected, std::memory_order_relaxed);
+
+#if defined(SYBILA_USE_ARCH_PLUGINS) && defined(__linux__)
+    // Multi-arch build: dlopen ONLY the plugin(s) matching the live GPU ISA so
+    // ROCm CLR never eagerly loads non-matching arch fatbins under DEFERRED_LOADING=0!
+    const std::string dir = find_kernels_so_dir();
+    if (is_cdna_family(detected) && is_arch_compiled(ArchId::kCdna)) {
+        if (auto fn = load_arch_plugin(dir, "libsybila_arch_cdna.so", "sybila_plugin_register_cdna")) {
+            fn(&g_tables[arch_index(ArchId::kCdna)]);
+            if (detected != ArchId::kCdna) {
+                fn(&g_tables[arch_index(detected)]);
+            }
+        }
+    }
+    if (detected == ArchId::kGfx90a && is_arch_compiled(ArchId::kGfx90a)) {
+        if (auto fn = load_arch_plugin(dir, "libsybila_arch_gfx90a.so", "sybila_plugin_register_gfx90a")) {
+            fn(&g_tables[arch_index(ArchId::kGfx90a)]);
+        }
+    } else if (detected == ArchId::kGfx942 && is_arch_compiled(ArchId::kGfx942)) {
+        if (auto fn = load_arch_plugin(dir, "libsybila_arch_gfx942.so", "sybila_plugin_register_gfx942")) {
+            fn(&g_tables[arch_index(ArchId::kGfx942)]);
+        }
+    } else if (detected == ArchId::kGfx950 && is_arch_compiled(ArchId::kGfx950)) {
+        if (auto fn = load_arch_plugin(dir, "libsybila_arch_gfx950.so", "sybila_plugin_register_gfx950")) {
+            fn(&g_tables[arch_index(ArchId::kGfx950)]);
+        }
+    } else if (detected == ArchId::kRdna && is_arch_compiled(ArchId::kRdna)) {
+        if (auto fn = load_arch_plugin(dir, "libsybila_arch_rdna.so", "sybila_plugin_register_rdna")) {
+            fn(&g_tables[arch_index(ArchId::kRdna)]);
+        }
+    }
+#else
     // Tier 1: overlay proto-CDNA onto cdna + all CDNA chip tables
     register_cdna_ops(g_tables[arch_index(ArchId::kCdna)]);
     register_cdna_ops(g_tables[arch_index(ArchId::kGfx90a)]);
@@ -60,6 +131,7 @@ void init_all_tables_once() noexcept {
     register_gfx942_ops(g_tables[arch_index(ArchId::kGfx942)]);
     register_gfx950_ops(g_tables[arch_index(ArchId::kGfx950)]);
     register_rdna_ops(g_tables[arch_index(ArchId::kRdna)]);
+#endif
 
     // Fail-fast completeness guard: every slot in every arch table must be non-null
     for (size_t i = 0; i < kNumArchSlots; ++i) {
@@ -67,9 +139,6 @@ void init_all_tables_once() noexcept {
             std::abort();
         }
     }
-
-    const ArchId detected = detect_current_device_arch();
-    g_detected_arch.store(detected, std::memory_order_relaxed);
 
     BackendMode mode = BackendMode::kAuto;
     if (const char* env = std::getenv("SYBILA_KERNEL_BACKEND"); env && env[0] != '\0') {
@@ -174,6 +243,18 @@ ArchId detected_device_arch() noexcept {
     return g_detected_arch.load(std::memory_order_relaxed);
 }
 
+void set_arch_warmup_hook(ArchId id, ArchWarmupFn fn) noexcept {
+    g_warmup_hooks[arch_index(id)].store(fn, std::memory_order_release);
+}
+
+void warmup_current_device() noexcept {
+    ensure_initialized();
+    const ArchId act = g_active_arch.load(std::memory_order_relaxed);
+    if (auto fn = g_warmup_hooks[arch_index(act)].load(std::memory_order_acquire)) {
+        fn();
+    }
+}
+
 } // namespace sybila::kernels
 
 // ============================================================================
@@ -200,6 +281,10 @@ const char* sybila_kernel_active_backend(void) {
 
 const char* sybila_kernel_detected_arch(void) {
     return sybila::kernels::detected_arch_name();
+}
+
+void sybila_kernel_warmup_device(void) {
+    sybila::kernels::warmup_current_device();
 }
 
 #define SYBILA_DEFINE_C_DISPATCH(domain, slot, ret, params, args) \

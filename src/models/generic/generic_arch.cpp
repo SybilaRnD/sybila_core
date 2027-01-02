@@ -445,11 +445,22 @@ size_t GenericTransformerArch::estimate_non_kv_vram_bytes(
     const GenericTransformerParams p = resolve_params_for_manifest(m);
     const int nlayers = (m.num_layers > 0) ? m.num_layers : num_layers_;
     const int hdim    = (m.hidden_size > 0) ? m.hidden_size : hidden_size_;
-    return p.estimate_non_kv_vram_bytes(
+    size_t est = p.estimate_non_kv_vram_bytes(
         cfg.tp_size, cfg.pp_size, cfg.ep_size,
         m.vocab_size, hdim, nlayers,
         cfg.max_batch_size, cfg.max_batched_tokens,
         cfg.prefill_chunk_size, cfg.max_seq_len);
+    if (cfg.quant_lm_head_mxfp8 && hdim > 0 && (hdim % 32) == 0 && cfg.vocab_local(m) > 0) {
+        const size_t vl     = static_cast<size_t>(cfg.vocab_local(m));
+        const size_t bf16_b = vl * static_cast<size_t>(hdim) * 2ULL;
+        const size_t fp8_b  = vl * static_cast<size_t>(hdim + hdim / 32);
+        if (p.tie_word_embeddings && cfg.tp_size == 1 && cfg.pp_size == 1) {
+            est += fp8_b;
+        } else if (est > (bf16_b - fp8_b)) {
+            est -= (bf16_b - fp8_b);
+        }
+    }
+    return est;
 }
 
 size_t GenericTransformerArch::extra_arena_bytes(
@@ -655,6 +666,7 @@ bool GenericTransformerArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckp
     const int  H                  = hidden_size_;
     const int  V                  = m.vocab_size;
     const int  vocab_local        = V / tp_size_;
+    const bool quant_lm           = cfg.quant_lm_head_mxfp8 && ((H % 32) == 0) && (vocab_local > 0);
     const int  q_heads_l          = params_.local_q_heads(tp_size_);
     const int  kv_heads_l         = params_.local_kv_heads(tp_size_);
     const int  hd                 = params_.head_dim;
@@ -753,7 +765,29 @@ bool GenericTransformerArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckp
             if (ok) ok &= upload_bf16_buf(rw.final_norm, h_fn, "final_norm");
 
             if (ok) {
-                if (tied_lm && tp_size_ == 1 && pp_size_ == 1 && rw.embed_tokens != nullptr) {
+                if (quant_lm) {
+                    // Keep embed_tokens intact in BF16; quantize a compact MXFP8 copy for lm_head
+                    // (frees full BF16 lm_head buffer when untied or TP>1/PP>1!).
+                    const std::string src_key = tied_lm ? (pfx + "embed_tokens.weight") : lm_head_key;
+                    std::vector<uint16_t> h_lm(static_cast<size_t>(vocab_local) * static_cast<size_t>(H));
+                    ok &= read_2d_slice_bf16(ckpt, src_key,
+                                             static_cast<int64_t>(tp_rank) * vocab_local, vocab_local,
+                                             0, H, params_.fp8_block_size, h_lm.data());
+                    if (ok) {
+                        const size_t w_b = static_cast<size_t>(vocab_local) * static_cast<size_t>(H);
+                        const size_t s_b = static_cast<size_t>(vocab_local) * static_cast<size_t>(H / 32);
+                        std::vector<uint8_t> h_fp8(w_b);
+                        std::vector<uint8_t> h_sc(s_b);
+                        models_common::quantize_bf16_to_mxfp8_mt(h_lm.data(), vocab_local, H, h_fp8.data(), h_sc.data());
+                        ok &= alloc_and_track(rw.lm_head_fp8, w_b, "lm_head_fp8");
+                        ok &= alloc_and_track(rw.lm_head_scale, s_b, "lm_head_scale");
+                        if (ok) {
+                            ok &= (hipMemcpyAsync(rw.lm_head_fp8,   h_fp8.data(), w_b, hipMemcpyHostToDevice, st) == hipSuccess);
+                            ok &= (hipMemcpyAsync(rw.lm_head_scale, h_sc.data(),  s_b, hipMemcpyHostToDevice, st) == hipSuccess);
+                            if (ok) ok &= (hipStreamSynchronize(st) == hipSuccess);
+                        }
+                    }
+                } else if (tied_lm && tp_size_ == 1 && pp_size_ == 1 && rw.embed_tokens != nullptr) {
                     rw.lm_head            = rw.embed_tokens;
                     rw.lm_head_tied_alias = true;
                 } else {
@@ -1290,12 +1324,12 @@ bool GenericTransformerArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckp
     sleep_mgr_.sleep_level = 0;
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-                 "[sybila][generic] Loaded %s (%dL, H=%d, Q=%d/KV=%d/HD=%d, %s, PP=%d TP=%d EP=%d) in %.2fs\n",
+                 "[sybila][generic] Loaded %s (%dL, H=%d, Q=%d/KV=%d/HD=%d, %s, PP=%d TP=%d EP=%d, lm_head=%s) in %.2fs\n",
                  generic_subfamily_name(params_.subfamily),
                  num_layers_, hidden_size_,
                  params_.num_attention_heads, params_.num_key_value_heads, params_.head_dim,
                  params_.is_moe ? "MoE" : "Dense",
-                 pp_size_, tp_size_, ep_size_, dt);
+                 pp_size_, tp_size_, ep_size_, quant_lm ? "mxfp8" : "bf16", dt);
     return true;
 }
 
@@ -1503,6 +1537,8 @@ void GenericTransformerArch::free_weights(GpuContext& ctx) {
         }
         hip_free_ptr(rw.embed_tokens);
         hip_free_ptr(rw.lm_head);
+        hip_free_ptr(rw.lm_head_fp8);
+        hip_free_ptr(rw.lm_head_scale);
         hip_free_ptr(rw.final_norm);
 
         for (auto& l : rw.layers) {
@@ -1757,7 +1793,7 @@ void GenericTransformerArch::forward_target_rank(
     ensure_arch_scratch(ctx, rank);
 
     const bool is_prefill = (args.prefill_mode != 0);
-    hipStream_t s         = ctx.main_streams[rank];
+    hipStream_t s         = ctx.decode_stream(rank, !is_prefill);
     const auto& w         = weights_[rank];
     auto&       ca        = ctx.arena[rank];
     auto&       ar        = arch_arena_[rank];
@@ -2034,15 +2070,23 @@ void GenericTransformerArch::forward_target_rank(
             hipMemcpyDeviceToDevice, s);
     }
 
-    if (args.run_lm_head && args.lm_head_num_toks > 0 && w.lm_head != nullptr) {
+    const bool has_mxfp8_lm = (w.lm_head_fp8 != nullptr && w.lm_head_scale != nullptr);
+    if (args.run_lm_head && args.lm_head_num_toks > 0 && (has_mxfp8_lm || w.lm_head != nullptr)) {
         const uint16_t* x_lm = static_cast<const uint16_t*>(ar.h_norm) +
                                static_cast<size_t>(args.lm_head_tok_offset) * static_cast<size_t>(H);
         const int vocab_local = ctx.cfg.vocab_local(m);
         // Note: c * tanh(x / c) is strictly monotonic, preserving exact greedy argmax!
-        models_common::dispatch_lm_head_bf16(
-            ctx, rank, x_lm, w.lm_head,
-            args.lm_head_num_toks, H, vocab_local, tp_rank * vocab_local,
-            args.output_full_logits, ca.pred_tokens, s, params_.final_logit_softcapping);
+        if (has_mxfp8_lm) {
+            models_common::dispatch_lm_head_mxfp8(
+                ctx, rank, x_lm, w.lm_head_fp8, w.lm_head_scale,
+                args.lm_head_num_toks, H, vocab_local, tp_rank * vocab_local,
+                args.output_full_logits, ca.pred_tokens, s, params_.final_logit_softcapping);
+        } else {
+            models_common::dispatch_lm_head_bf16(
+                ctx, rank, x_lm, w.lm_head,
+                args.lm_head_num_toks, H, vocab_local, tp_rank * vocab_local,
+                args.output_full_logits, ca.pred_tokens, s, params_.final_logit_softcapping);
+        }
         timer.mark(StageTag::LmHead);
     }
 

@@ -328,14 +328,19 @@ void sybila_moe_mxfp4_w1(
         return;
     }
 
+    const bool cdna_specialized =
+        (topk == 10) &&
+        (inter_local == 512 || inter_local == 1024 || inter_local == 2048 || inter_local == 4096);
     const bool shape_ok =
         (num_tokens >= 1 && num_tokens <= 8) &&
         (in_dim == 768) &&
         (inter_local >= 64 && (inter_local & 63) == 0 && (inter_local >> 5) <= 65535) &&
         (topk >= 1 && topk <= 65535) &&
         (act_mode == SYBILA_MOE_ACT_CLAMPED_RELU2) &&
-        // MI250 silicon-verified crossover: 256-thr LDS-cached .hsaco strictly beats cdna for T*inter >= 8192
-        (int64_t(num_tokens) * int64_t(inter_local) >= 8192LL || topk != 10);
+        // Rule #1 MI250 silicon finding (live NemoChonk-95B TP=2, 56 MoE layers):
+        // cdna::sybila_moe_mxfp4_w1 beats .hsaco by ~1.44 ms/step on specialized topk==10
+        // power-of-2 shapes (matching w2_reduce below); .hsaco accelerates arbitrary topk/inter!
+        !cdna_specialized;
 
     const bool align_ok =
         detail::is_ptr_aligned(x_bf16, 16u) &&

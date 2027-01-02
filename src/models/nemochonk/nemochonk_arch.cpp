@@ -228,7 +228,7 @@ bool quantize_bf16_slice_to_mxfp8_gpu(
     std::vector<uint8_t> w_sc(static_cast<size_t>(rows * sc_cols));
 
     if (!have_ckpt_scales) {
-        SafetensorsIndex::quantize_bf16_to_mxfp8(bf16_buf, rows, cols, w_fp8.data(), w_sc.data());
+        models_common::quantize_bf16_to_mxfp8_mt(bf16_buf, rows, cols, w_fp8.data(), w_sc.data());
     } else {
         auto quant_rows = [&](int64_t r0, int64_t r1) {
             for (int64_t r = r0; r < r1; ++r) {
@@ -449,9 +449,15 @@ size_t NemoChonkArch::estimate_non_kv_vram_bytes(const EngineConfig& cfg, const 
                                 : (tp >= 2) ? (38ULL << 30)
                                             : (54ULL << 30);
     const size_t embed_b  = static_cast<size_t>(m.vocab_size) * static_cast<size_t>(m.hidden_size) * 2ULL;
-    const size_t lm_mtp_b = (embed_b / static_cast<size_t>(tp)) + (cfg.load_spec ? (2ULL << 30) / static_cast<size_t>(tp) : 0ULL);
-    const size_t block_weights_total = (full_weights_b > embed_b + lm_mtp_b)
-        ? (full_weights_b - embed_b - lm_mtp_b) : full_weights_b;
+    const size_t bf16_lm_b = embed_b / static_cast<size_t>(tp);
+    const bool   quant_lm  = cfg.quant_lm_head_mxfp8 && ((m.hidden_size % 32) == 0) && (cfg.vocab_local(m) > 0);
+    const size_t lm_head_b = quant_lm
+        ? (static_cast<size_t>(cfg.vocab_local(m)) * static_cast<size_t>(m.hidden_size + m.hidden_size / 32))
+        : bf16_lm_b;
+    const size_t bf16_lm_mtp_b = bf16_lm_b + (cfg.load_spec ? (2ULL << 30) / static_cast<size_t>(tp) : 0ULL);
+    const size_t lm_mtp_b      = lm_head_b + (cfg.load_spec ? (2ULL << 30) / static_cast<size_t>(tp) : 0ULL);
+    const size_t block_weights_total = (full_weights_b > embed_b + bf16_lm_mtp_b)
+        ? (full_weights_b - embed_b - bf16_lm_mtp_b) : full_weights_b;
 
     const size_t gdp_conv_slot = static_cast<size_t>(gdp_conv_l) * 3ULL * 2ULL;
     const size_t gdp_ssm_slot  = static_cast<size_t>(gdp_heads_l) * 64ULL * 128ULL * 4ULL;
@@ -706,6 +712,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     const int H     = m.hidden_size;
     const int V     = m.vocab_size;
     const int v_l   = cfg.vocab_local(m);
+    const bool quant_lm = cfg.quant_lm_head_mxfp8 && ((H % 32) == 0) && (v_l > 0);
     const bool has_mtp_ckpt = cfg.load_spec && ckpt.has("mtp_linear.weight");
 
     const int gdp_heads_l   = p.gdp_n_heads / tp_size_;
@@ -958,9 +965,24 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             }
         }
         if (is_last) {
-            if (!load_bf16_tensor_gpu(ckpt, "output.weight", V, H, tp_rank * v_l, v_l, 0, H, &rw.lm_head, st, trk,
-                                      (cfg.use_mxfp8_decode && cfg.load_spec) ? &rw.lm_head_mxfp8.weight : nullptr,
-                                      (cfg.use_mxfp8_decode && cfg.load_spec) ? &rw.lm_head_mxfp8.weight_scale : nullptr) ||
+            const std::string lm_src =
+                (m.tied_embeddings || !ckpt.has("output.weight"))
+                    ? resolve_tok_embeddings_name(ckpt)
+                    : std::string("output.weight");
+            bool lm_ok = false;
+            if (quant_lm) {
+                std::vector<uint16_t> h_lm(static_cast<size_t>(v_l) * static_cast<size_t>(H));
+                lm_ok = read_bf16_slice(ckpt, lm_src, V, H, tp_rank * v_l, v_l, 0, H, h_lm.data()) &&
+                        quantize_bf16_slice_to_mxfp8_gpu(
+                            ckpt, lm_src, h_lm.data(), v_l, H, tp_rank * v_l, 0,
+                            &rw.lm_head_mxfp8.weight, &rw.lm_head_mxfp8.weight_scale, st, trk);
+            } else {
+                lm_ok = load_bf16_tensor_gpu(
+                    ckpt, lm_src, V, H, tp_rank * v_l, v_l, 0, H, &rw.lm_head, st, trk,
+                    (cfg.use_mxfp8_decode && cfg.load_spec) ? &rw.lm_head_mxfp8.weight : nullptr,
+                    (cfg.use_mxfp8_decode && cfg.load_spec) ? &rw.lm_head_mxfp8.weight_scale : nullptr);
+            }
+            if (!lm_ok ||
                 !load_bf16_or_f32_1d_as_bf16_gpu(ckpt, "wide_residual_readout.read_logit", p.wide_num_residuals, &rw.final_read_logit, st, trk) ||
                 !load_bf16_tensor_gpu(ckpt, "norm.weight", 1, H, 0, 1, 0, H, &rw.final_norm, st, trk)) {
                 load_ok.store(false);
@@ -1041,8 +1063,9 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     spec_loaded_           = weights_[ctx.last_stage_root()].mtp.loaded;
     sleep_mgr_.sleep_level = 0;
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[sybila][nemochonk] Loaded 40 blocks%s across PP=%d x TP=%d (EP=%d) in %.2fs (mxfp8=%d)\n",
-                 spec_loaded_ ? " + MTP-3" : "", pp_size_, tp_size_, ep_size_, elapsed_s, cfg.use_mxfp8_decode ? 1 : 0);
+    std::fprintf(stderr, "[sybila][nemochonk] Loaded 40 blocks%s across PP=%d x TP=%d (EP=%d) in %.2fs (mxfp8=%d, lm_head=%s)\n",
+                 spec_loaded_ ? " + MTP-3" : "", pp_size_, tp_size_, ep_size_, elapsed_s,
+                 cfg.use_mxfp8_decode ? 1 : 0, quant_lm ? "mxfp8" : "bf16");
     return true;
 }
 
@@ -1436,9 +1459,9 @@ void NemoChonkArch::run_routed_moe_trunk(
     const bool ep_active = (ep_size_ > 1 && ep_size_ == ctx.tp_size);
     const int  inter_l   = ep_active ? p.moe_inter_size : (p.moe_inter_size / ctx.tp_size);
 
-    // Phase 2.5 single-launch fused Router + TopK-10 + Latent down_proj for T in {1, 2, 4, 8}
+    // Phase 2.5 single-launch fused Router + TopK-10 + Latent down_proj for T in {1, 2, 3, 4, 8}
     const bool use_fused_router_down =
-        (num_tokens == 1 || num_tokens == 2 || num_tokens == 4 || num_tokens == 8) &&
+        ((num_tokens >= 1 && num_tokens <= 4) || num_tokens == 8) &&
         (m.hidden_size == 3072) && (p.num_experts == 512) &&
         (p.num_experts_per_tok == 10) && (p.moe_latent_dim == 768);
 
@@ -1551,6 +1574,7 @@ void NemoChonkArch::run_routed_moe_up_proj(
     } else {
         const uint16_t* a_ptr =
             static_cast<const uint16_t*>(ar.moe_latent_ar) + static_cast<size_t>(tp_rank) * up_k_l;
+        ctx.rocblas[rank].set_stream(s);
         ctx.rocblas[rank].gemm_bf16_nt(
             a_ptr, moe.up_proj, ar.moe_routed_out,
             num_tokens, m.hidden_size, up_k_l,
@@ -1648,34 +1672,27 @@ void NemoChonkArch::run_lm_head_rank(
     int lm_rows, bool output_full_logits, int32_t* preds_out_dev,
     bool is_draft_mtp, hipStream_t s)
 {
-    auto& ca = ctx.arena[rank];
     const auto& w = weights_[rank];
     const auto& m = ctx.manifest;
     const int vocab_l = ctx.cfg.vocab_local(m);
     const int tp_rank = ctx.tp_rank_of(rank);
-    // Lossless draft-only MXFP8 lm_head on MTP; Target verify ALWAYS exact BF16->FP32!
+    // Opt-in MXFP8 lm_head (Target + MTP) OR lossless draft-only MXFP8 lm_head on MTP!
     const bool use_mxfp8_lm =
-        is_draft_mtp && ctx.cfg.use_mxfp8_decode && w.lm_head_mxfp8.valid() && (lm_rows <= 16);
+        w.lm_head_mxfp8.valid() &&
+        ((ctx.cfg.quant_lm_head_mxfp8 && w.lm_head == nullptr) ||
+         (is_draft_mtp && ctx.cfg.use_mxfp8_decode && (lm_rows <= 16)));
 
-    if (!use_mxfp8_lm) {
-        models_common::dispatch_lm_head_bf16(
-            ctx, rank, x_lm_bf16, w.lm_head, lm_rows, m.hidden_size,
-            vocab_l, tp_rank * vocab_l, output_full_logits, preds_out_dev, s);
+    if (use_mxfp8_lm) {
+        models_common::dispatch_lm_head_mxfp8(
+            ctx, rank, x_lm_bf16, w.lm_head_mxfp8.weight, w.lm_head_mxfp8.weight_scale,
+            lm_rows, m.hidden_size, vocab_l, tp_rank * vocab_l,
+            output_full_logits, preds_out_dev, s);
         return;
     }
 
-    if (!output_full_logits) {
-        sybila_lm_head_mxfp8_greedy_argmax_f32(
-            x_lm_bf16, w.lm_head_mxfp8.weight, w.lm_head_mxfp8.weight_scale,
-            ca.lm_row_best, lm_rows, m.hidden_size, vocab_l, tp_rank * vocab_l, s);
-        sybila_xgmi_argmax_reduce(
-            &ctx.xgmi_peers[rank], ca.lm_row_best, preds_out_dev, lm_rows,
-            ctx.xgmi[rank].seq_cnt, s);
-    } else {
-        sybila_lm_head_mxfp8_logits_f32(
-            x_lm_bf16, w.lm_head_mxfp8.weight, w.lm_head_mxfp8.weight_scale,
-            ca.local_logits_f32, lm_rows, m.hidden_size, vocab_l, s);
-    }
+    models_common::dispatch_lm_head_bf16(
+        ctx, rank, x_lm_bf16, w.lm_head, lm_rows, m.hidden_size,
+        vocab_l, tp_rank * vocab_l, output_full_logits, preds_out_dev, s);
 }
 
 // ============================================================================
@@ -1701,21 +1718,24 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
     const auto& p = m.nemochonk;
     const int H   = m.hidden_size;
 
-    // Zero-jitter dual-stream overlap: strictly single-stream for T == 1 (#161/#163),
-    // and uses 64-slot aux_fork_ev_ring / aux_join_ev_ring (Target 0..55, MTP 56..59) -> zero event reuse!
+    // Rule #1 MI250 silicon finding: NemoChonk's 10-expert Routed MoE / Shared Expert starves on
+    // a 4-CU masked aux_dec_stream. Keep full-CU legacy dual-stream overlap (strictly T>=2).
+    const bool use_track_a_aux = false;
     const bool use_dual =
         ctx.cfg.enable_dual_stream && !is_prefill && (num_tokens >= 2) && (num_tokens <= 32) &&
         (aux_s != nullptr) && (ctx.aux_fork_ev_ring[rank][0] != nullptr);
+    hipStream_t phase_b_aux = use_track_a_aux ? ctx.aux_dec_streams[rank] : aux_s;
+    const bool use_phase_b_overlap = use_track_a_aux || use_dual;
     int dual_ev_idx = 0;
 
-    auto fork_aux = [&]() {
+    auto fork_aux = [&](hipStream_t target_aux) {
         hipEvent_t ev = ctx.aux_fork_ev_ring[rank][dual_ev_idx & 63];
         (void)hipEventRecord(ev, s);
-        (void)hipStreamWaitEvent(aux_s, ev, 0);
+        (void)hipStreamWaitEvent(target_aux, ev, 0);
     };
-    auto join_aux_record = [&]() {
+    auto join_aux_record = [&](hipStream_t target_aux) {
         hipEvent_t ev = ctx.aux_join_ev_ring[rank][dual_ev_idx & 63];
-        (void)hipEventRecord(ev, aux_s);
+        (void)hipEventRecord(ev, target_aux);
     };
     auto join_aux_wait = [&]() {
         hipEvent_t ev = ctx.aux_join_ev_ring[rank][dual_ev_idx & 63];
@@ -1838,9 +1858,9 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
         // Phase A: Optional dual-stream overlap of Shortcut Routed MoE on aux_s
         const bool overlap_phase_a = use_dual && spec.has_moe;
         if (overlap_phase_a) {
-            fork_aux();
+            fork_aux(aux_s);
             run_routed_moe_trunk(ctx, rank, blk.moe, ar.shortcut_in, num_tokens, aux_s);
-            join_aux_record();
+            join_aux_record(aux_s);
         }
 
         // Phase A1: Mixer (3-Householder GDP or DSA NoPE Sparse MQA)
@@ -1867,9 +1887,9 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
                     args.prefill_mode, ar.gdp_core_out, s);
             }
 
-            // Phase 2.5 Fused T<=2 Gated RMSNorm + o_proj (for TP8/TP4/TP2: H_LOCAL in {3, 6, 12})
+            // Phase 2.5 Fused T<=4 Gated RMSNorm + o_proj (for TP8/TP4/TP2: H_LOCAL in {3, 6, 12})
             const bool gdp_o_lora = (args.lora && args.lora->has_module(b, LoraTarget::kOProj));
-            if (!gdp_o_lora && num_tokens <= 2 && (gdp_heads_l == 3 || gdp_heads_l == 6 || gdp_heads_l == 12)) {
+            if (!gdp_o_lora && num_tokens <= 4 && (gdp_heads_l == 3 || gdp_heads_l == 6 || gdp_heads_l == 12)) {
                 sybila_gdp_gated_rmsnorm_oproj_fused(
                     ar.gdp_core_out, ar.gdp_qkvz_ab, gdp_in_rows, gdp_z_offset,
                     blk.gdp.o_norm_w, blk.gdp.o_proj, ar.sublayer_out,
@@ -1961,10 +1981,10 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
             advance_streams(tail_streams_dst);
             timer.mark(StageTag::CommRes);
         } else {
-            if (use_dual) {
-                fork_aux();
-                run_routed_moe_up_proj(ctx, rank, blk.moe, num_tokens, aux_s);
-                join_aux_record();
+            if (use_phase_b_overlap) {
+                fork_aux(phase_b_aux);
+                run_routed_moe_up_proj(ctx, rank, blk.moe, num_tokens, phase_b_aux);
+                join_aux_record(phase_b_aux);
             }
 
             mxfp8_or_bf16(ar.sublayer_in, blk.moe.shared_w1, blk.moe.shared_w1_mxfp8, ar.ffn_inter,
@@ -1972,7 +1992,7 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
             mxfp8_or_bf16(ar.ffn_inter, blk.moe.shared_w2, blk.moe.shared_w2_mxfp8, ar.shared_out,
                           num_tokens, H, shared_inter_l, /*fuse_relu2=*/false);
 
-            if (use_dual) join_aux_wait();
+            if (use_phase_b_overlap) join_aux_wait();
             else run_routed_moe_up_proj(ctx, rank, blk.moe, num_tokens, s);
             timer.mark(StageTag::Moe);
 
@@ -1999,15 +2019,10 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
         return;
     }
 
-    // 4. Capture post-norm hidden state for MTP-3 when requested
-    if (args.capture_h_for_spec && ca.mtp_saved_target_h != nullptr) {
-        (void)hipMemcpyAsync(
-            ca.mtp_saved_target_h, ar.final_hidden,
-            static_cast<size_t>(num_tokens) * H * sizeof(uint16_t),
-            hipMemcpyDeviceToDevice, s);
-    }
+    // 4. final_hidden_for_spec_dev(rank) directly exposes ar.final_hidden (zero D2D copy needed!)
+    (void)args.capture_h_for_spec;
 
-    // 5. Shared Exact BF16->FP32 Target LM-Head
+    // 5. Shared Exact BF16->FP32 (or opt-in MXFP8) Target LM-Head
     if (args.run_lm_head && args.lm_head_num_toks > 0) {
         const uint16_t* x_lm =
             static_cast<const uint16_t*>(ar.final_hidden) +
@@ -2050,9 +2065,12 @@ void NemoChonkArch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForward
     const int idx_fp8        = ctx.cfg.idx_fp8 ? 1 : 0;
     const int shared_inter_l = p.shared_inter_size / ctx.tp_size;
     const int mtp_k_l        = (2 * H) / ctx.tp_size;
+    const bool use_track_a_aux = false;
     const bool use_dual =
         ctx.cfg.enable_dual_stream && !args.is_prefill && (num_tokens >= 2) && (num_tokens <= 32) &&
         (aux_s != nullptr) && (ctx.aux_fork_ev_ring[rank][0] != nullptr);
+    hipStream_t phase_b_aux = use_track_a_aux ? ctx.aux_dec_streams[rank] : aux_s;
+    const bool use_phase_b_overlap = use_track_a_aux || use_dual;
     int dual_ev_idx = 56; // disjoint ring slice [56..59] from Target [0..55]!
 
     auto mxfp8_or_bf16 = [&](const void* A, const void* B_bf16, const Mxfp8Weight& B_mx,
@@ -2079,13 +2097,17 @@ void NemoChonkArch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForward
         mtp.norm_e, mtp.norm_h, ar.mtp_concat_local,
         num_tokens, H, m.vocab_size, tp_rank, ctx.tp_size, m.rms_norm_eps, s);
 
-    // 2. RowParallel mtp_linear [3072, 6144/TP] -> xGMI AR -> ca.mtp_h_a
-    mxfp8_or_bf16(ar.mtp_concat_local, mtp.mtp_linear, mtp.mtp_linear_mxfp8, ar.sublayer_out,
-                  num_tokens, H, mtp_k_l, false);
-
-    sybila_xgmi_allreduce(
-        &ctx.xgmi_peers[rank], ar.sublayer_out, 0, nullptr, 0, ca.mtp_h_a,
-        num_tokens, H, ctx.xgmi[rank].seq_cnt, s);
+    // 2. RowParallel mtp_linear [3072, 6144/TP] -> xGMI AR -> ca.mtp_h_a (direct write on TP=1!)
+    if (ctx.tp_size <= 1) {
+        mxfp8_or_bf16(ar.mtp_concat_local, mtp.mtp_linear, mtp.mtp_linear_mxfp8, ca.mtp_h_a,
+                      num_tokens, H, mtp_k_l, false);
+    } else {
+        mxfp8_or_bf16(ar.mtp_concat_local, mtp.mtp_linear, mtp.mtp_linear_mxfp8, ar.sublayer_out,
+                      num_tokens, H, mtp_k_l, false);
+        sybila_xgmi_allreduce(
+            &ctx.xgmi_peers[rank], ar.sublayer_out, 0, nullptr, 0, ca.mtp_h_a,
+            num_tokens, H, ctx.xgmi[rank].seq_cnt, s);
+    }
 
     // 3. Pre-attn RMSNorm + Shortcut MoE Pre-Norm
     sybila_rmsnorm_bf16(ca.mtp_h_a, mtp.attn_norm, ar.sublayer_in, num_tokens, H, m.rms_norm_eps, s);
@@ -2128,13 +2150,13 @@ void NemoChonkArch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForward
         0.0f, m.rms_norm_eps, ctx.xgmi[rank].seq_cnt, s);
 
     // 7. MTP Shared Expert + K-sharded up_proj
-    if (use_dual) {
+    if (use_phase_b_overlap) {
         hipEvent_t fev = ctx.aux_fork_ev_ring[rank][dual_ev_idx & 63];
         hipEvent_t jev = ctx.aux_join_ev_ring[rank][dual_ev_idx & 63];
         (void)hipEventRecord(fev, s);
-        (void)hipStreamWaitEvent(aux_s, fev, 0);
-        run_routed_moe_up_proj(ctx, rank, mtp.moe, num_tokens, aux_s);
-        (void)hipEventRecord(jev, aux_s);
+        (void)hipStreamWaitEvent(phase_b_aux, fev, 0);
+        run_routed_moe_up_proj(ctx, rank, mtp.moe, num_tokens, phase_b_aux);
+        (void)hipEventRecord(jev, phase_b_aux);
     }
 
     mxfp8_or_bf16(ar.sublayer_in, mtp.moe.shared_w1, mtp.moe.shared_w1_mxfp8, ar.ffn_inter,
@@ -2142,7 +2164,7 @@ void NemoChonkArch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForward
     mxfp8_or_bf16(ar.ffn_inter, mtp.moe.shared_w2, mtp.moe.shared_w2_mxfp8, ar.shared_out,
                   num_tokens, H, shared_inter_l, /*fuse_relu2=*/false);
 
-    if (use_dual) {
+    if (use_phase_b_overlap) {
         (void)hipStreamWaitEvent(s, ctx.aux_join_ev_ring[rank][dual_ev_idx & 63], 0);
     } else {
         run_routed_moe_up_proj(ctx, rank, mtp.moe, num_tokens, s);

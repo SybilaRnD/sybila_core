@@ -266,10 +266,26 @@ if(HIPCC_EXECUTABLE AND EXISTS "${SYBILA_EARLY_ENV_SRC}" AND _generic_present)
         -I${ROCM_INCLUDE_DIR}
     )
 
-    set(SYBILA_ALL_KERNEL_OBJECTS "")
+    # Multi-arch builds (>1 GPU arch) package arch-subset tiers (cdna, gfx90a,
+    # gfx942, gfx950, rdna) into sibling dlopen plugins (libsybila_arch_*.so)
+    # loaded strictly for the detected GPU ISA. This keeps HIP_ENABLE_DEFERRED_LOADING=0
+    # (zero ROCm CLR lazy-load stalls/races) and avoids loading non-matching ISA fatbins!
+    # Single-arch builds link everything directly into one libsybila_kernels.so.
+    list(LENGTH SYBILA_GPU_ARCHS _sybila_n_archs)
+    set(SYBILA_USE_ARCH_PLUGINS FALSE)
+    if(_sybila_n_archs GREATER 1)
+        set(SYBILA_USE_ARCH_PLUGINS TRUE)
+    endif()
 
-    # Helper macro to add a per-TU HIP compile rule with specific arch flags
-    macro(sybila_add_hip_obj _src _arch_flags _extra_flags _label)
+    set(SYBILA_CORE_KERNEL_OBJECTS "")
+    set(SYBILA_CDNA_PLUGIN_OBJECTS "")
+    set(SYBILA_GFX90A_PLUGIN_OBJECTS "")
+    set(SYBILA_GFX942_PLUGIN_OBJECTS "")
+    set(SYBILA_GFX950_PLUGIN_OBJECTS "")
+    set(SYBILA_RDNA_PLUGIN_OBJECTS "")
+
+    # Helper macro to add a per-TU HIP compile rule into a target object list
+    macro(sybila_add_hip_obj_to _out_list _src _arch_flags _extra_flags _label)
         file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}/src" "${_src}")
         string(REPLACE "/" "_" _stem "${_rel}")
         set(_obj "${SYBILA_HIP_OBJ_DIR}/${_stem}.o")
@@ -280,15 +296,15 @@ if(HIPCC_EXECUTABLE AND EXISTS "${SYBILA_EARLY_ENV_SRC}" AND _generic_present)
             COMMENT "Compiling ${_label} HIP object ${_rel}"
             VERBATIM
         )
-        list(APPEND SYBILA_ALL_KERNEL_OBJECTS "${_obj}")
+        list(APPEND ${_out_list} "${_obj}")
     endmacro()
 
     # 1. MUST BE FIRST (.init_array[0]):
-    sybila_add_hip_obj("${SYBILA_EARLY_ENV_SRC}" "${SYBILA_ALL_ARCH_FLAGS}" "" "core")
+    sybila_add_hip_obj_to(SYBILA_CORE_KERNEL_OBJECTS "${SYBILA_EARLY_ENV_SRC}" "${SYBILA_ALL_ARCH_FLAGS}" "" "core")
 
     # 2. Portable generic/ baseline (compiled for ALL target archs):
     foreach(_gsrc IN LISTS SYBILA_GENERIC_HIP_SRCS)
-        sybila_add_hip_obj("${_gsrc}" "${SYBILA_ALL_ARCH_FLAGS}" "" "generic")
+        sybila_add_hip_obj_to(SYBILA_CORE_KERNEL_OBJECTS "${_gsrc}" "${SYBILA_ALL_ARCH_FLAGS}" "" "generic")
     endforeach()
 
     # 3. Tier-1 proto-CDNA Wave64+MFMA baseline (compiled for ALL CDNA2+ archs: gfx90a/942/950/96x):
@@ -298,24 +314,24 @@ if(HIPCC_EXECUTABLE AND EXISTS "${SYBILA_EARLY_ENV_SRC}" AND _generic_present)
             list(APPEND _cdna_flags "--offload-arch=${_ca}")
         endforeach()
         foreach(_csrc IN LISTS SYBILA_CDNA_HIP_SRCS)
-            sybila_add_hip_obj("${_csrc}" "${_cdna_flags}" "-mllvm;--amdgpu-kernarg-preload-count=16" "cdna")
+            sybila_add_hip_obj_to(SYBILA_CDNA_PLUGIN_OBJECTS "${_csrc}" "${_cdna_flags}" "-mllvm;--amdgpu-kernarg-preload-count=16" "cdna")
         endforeach()
     endif()
 
     # 4. Tier-2 chip-specific overrides (each compiled ONLY for its matching ISA!):
     if(SYBILA_HAS_ARCH_GFX90A)
         foreach(_asrc IN LISTS SYBILA_GFX90A_HIP_SRCS)
-            sybila_add_hip_obj("${_asrc}" "--offload-arch=gfx90a" "-mllvm;--amdgpu-kernarg-preload-count=16" "gfx90a")
+            sybila_add_hip_obj_to(SYBILA_GFX90A_PLUGIN_OBJECTS "${_asrc}" "--offload-arch=gfx90a" "-mllvm;--amdgpu-kernarg-preload-count=16" "gfx90a")
         endforeach()
     endif()
     if(SYBILA_HAS_ARCH_GFX942)
         foreach(_asrc IN LISTS SYBILA_GFX942_HIP_SRCS)
-            sybila_add_hip_obj("${_asrc}" "--offload-arch=gfx942" "-mllvm;--amdgpu-kernarg-preload-count=16" "gfx942")
+            sybila_add_hip_obj_to(SYBILA_GFX942_PLUGIN_OBJECTS "${_asrc}" "--offload-arch=gfx942" "-mllvm;--amdgpu-kernarg-preload-count=16" "gfx942")
         endforeach()
     endif()
     if(SYBILA_HAS_ARCH_GFX950)
         foreach(_asrc IN LISTS SYBILA_GFX950_HIP_SRCS)
-            sybila_add_hip_obj("${_asrc}" "--offload-arch=gfx950" "-mllvm;--amdgpu-kernarg-preload-count=16" "gfx950")
+            sybila_add_hip_obj_to(SYBILA_GFX950_PLUGIN_OBJECTS "${_asrc}" "--offload-arch=gfx950" "-mllvm;--amdgpu-kernarg-preload-count=16" "gfx950")
         endforeach()
     endif()
     if(SYBILA_HAS_ARCH_RDNA AND SYBILA_RDNA_ARCHS)
@@ -324,19 +340,24 @@ if(HIPCC_EXECUTABLE AND EXISTS "${SYBILA_EARLY_ENV_SRC}" AND _generic_present)
             list(APPEND _rdna_flags "--offload-arch=${_ra}")
         endforeach()
         foreach(_asrc IN LISTS SYBILA_RDNA_HIP_SRCS)
-            sybila_add_hip_obj("${_asrc}" "${_rdna_flags}" "" "rdna")
+            sybila_add_hip_obj_to(SYBILA_RDNA_PLUGIN_OBJECTS "${_asrc}" "${_rdna_flags}" "" "rdna")
         endforeach()
     endif()
 
-    # 4. Host OpTable dispatch & backend registration C++20 TUs:
-    foreach(_csrc IN LISTS SYBILA_KERNEL_API_CPP_SRCS)
+    # 5. Host OpTable dispatch & backend registration C++20 TUs:
+    set(_sybila_plugin_def "")
+    if(SYBILA_USE_ARCH_PLUGINS)
+        set(_sybila_plugin_def "-DSYBILA_USE_ARCH_PLUGINS=1")
+    endif()
+
+    macro(sybila_add_api_cpp_obj _out_list _csrc)
         file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}/src" "${_csrc}")
         string(REPLACE "/" "_" _stem "${_rel}")
         set(_obj "${SYBILA_HIP_OBJ_DIR}/${_stem}.o")
         add_custom_command(
             OUTPUT "${_obj}"
             COMMAND "${HIPCC_EXECUTABLE}" -x c++ -O3 -std=c++20 -fPIC -Wall -Wextra -Wno-unused-parameter -fno-fast-math
-                    -D__HIP_PLATFORM_AMD__ ${SYBILA_ARCH_DEFINES}
+                    -D__HIP_PLATFORM_AMD__ ${SYBILA_ARCH_DEFINES} ${_sybila_plugin_def}
                     -I${CMAKE_CURRENT_SOURCE_DIR}/include
                     -I${CMAKE_CURRENT_SOURCE_DIR}/src
                     -I${ROCM_INCLUDE_DIR}
@@ -345,25 +366,168 @@ if(HIPCC_EXECUTABLE AND EXISTS "${SYBILA_EARLY_ENV_SRC}" AND _generic_present)
             COMMENT "Compiling kernel API object ${_rel}"
             VERBATIM
         )
-        list(APPEND SYBILA_ALL_KERNEL_OBJECTS "${_obj}")
-    endforeach()
+        list(APPEND ${_out_list} "${_obj}")
+    endmacro()
 
-    add_custom_command(
-        OUTPUT "${SYBILA_KERNELS_SO}"
-        COMMAND "${HIPCC_EXECUTABLE}"
-            ${SYBILA_ALL_ARCH_FLAGS}
-            -O3
-            -shared
-            -fPIC
-            -Wl,-soname,libsybila_kernels.so
-            -Wl,-rpath,${ROCM_LIB_DIR}
-            ${SYBILA_ALL_KERNEL_OBJECTS}
-            -o "${SYBILA_KERNELS_SO}"
-        DEPENDS ${SYBILA_ALL_KERNEL_OBJECTS}
-        COMMENT "Linking multi-rack libsybila_kernels.so (${SYBILA_RESOLVED_GPU_ARCHS})"
-        VERBATIM
-    )
-    add_custom_target(sybila_kernels_target ALL DEPENDS "${SYBILA_KERNELS_SO}")
+    set(SYBILA_ARCH_PLUGIN_SOS "")
+    if(NOT SYBILA_USE_ARCH_PLUGINS)
+        # Single-arch build: link everything into one libsybila_kernels.so
+        foreach(_csrc IN LISTS SYBILA_KERNEL_API_CPP_SRCS)
+            sybila_add_api_cpp_obj(SYBILA_CORE_KERNEL_OBJECTS "${_csrc}")
+        endforeach()
+        set(SYBILA_ALL_KERNEL_OBJECTS
+            ${SYBILA_CORE_KERNEL_OBJECTS}
+            ${SYBILA_CDNA_PLUGIN_OBJECTS}
+            ${SYBILA_GFX90A_PLUGIN_OBJECTS}
+            ${SYBILA_GFX942_PLUGIN_OBJECTS}
+            ${SYBILA_GFX950_PLUGIN_OBJECTS}
+            ${SYBILA_RDNA_PLUGIN_OBJECTS}
+        )
+        add_custom_command(
+            OUTPUT "${SYBILA_KERNELS_SO}"
+            COMMAND "${HIPCC_EXECUTABLE}"
+                ${SYBILA_ALL_ARCH_FLAGS}
+                -O3
+                -shared
+                -fPIC
+                -Wl,-soname,libsybila_kernels.so
+                -Wl,-rpath,${ROCM_LIB_DIR}
+                ${SYBILA_ALL_KERNEL_OBJECTS}
+                -o "${SYBILA_KERNELS_SO}"
+            DEPENDS ${SYBILA_ALL_KERNEL_OBJECTS}
+            COMMENT "Linking multi-rack libsybila_kernels.so (${SYBILA_RESOLVED_GPU_ARCHS})"
+            VERBATIM
+        )
+    else()
+        # Multi-arch build: core libsybila_kernels.so (all archs) + per-tier dlopen plugins
+        foreach(_csrc
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/arch_detect.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/ops_dispatch.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/runtime/hsaco_loader.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/register_generic.cpp"
+        )
+            sybila_add_api_cpp_obj(SYBILA_CORE_KERNEL_OBJECTS "${_csrc}")
+        endforeach()
+
+        add_custom_command(
+            OUTPUT "${SYBILA_KERNELS_SO}"
+            COMMAND "${HIPCC_EXECUTABLE}"
+                ${SYBILA_ALL_ARCH_FLAGS}
+                -O3
+                -shared
+                -fPIC
+                -Wl,-soname,libsybila_kernels.so
+                -Wl,-rpath,${ROCM_LIB_DIR}
+                ${SYBILA_CORE_KERNEL_OBJECTS}
+                -ldl
+                -o "${SYBILA_KERNELS_SO}"
+            DEPENDS ${SYBILA_CORE_KERNEL_OBJECTS}
+            COMMENT "Linking multi-arch core libsybila_kernels.so (${SYBILA_RESOLVED_GPU_ARCHS})"
+            VERBATIM
+        )
+
+        set(SYBILA_ARCH_CDNA_SO "${CMAKE_BINARY_DIR}/libsybila_arch_cdna.so")
+        if(SYBILA_HAS_ARCH_CDNA AND SYBILA_CDNA_ARCHS)
+            sybila_add_api_cpp_obj(SYBILA_CDNA_PLUGIN_OBJECTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/cdna/register_cdna.cpp")
+            add_custom_command(
+                OUTPUT "${SYBILA_ARCH_CDNA_SO}"
+                COMMAND "${HIPCC_EXECUTABLE}"
+                    ${_cdna_flags}
+                    -O3 -shared -fPIC
+                    -Wl,-soname,libsybila_arch_cdna.so
+                    "-Wl,-rpath,$ORIGIN:${ROCM_LIB_DIR}"
+                    ${SYBILA_CDNA_PLUGIN_OBJECTS}
+                    "${SYBILA_KERNELS_SO}"
+                    -o "${SYBILA_ARCH_CDNA_SO}"
+                DEPENDS ${SYBILA_CDNA_PLUGIN_OBJECTS} "${SYBILA_KERNELS_SO}"
+                COMMENT "Linking Tier-1 plugin libsybila_arch_cdna.so"
+                VERBATIM
+            )
+            list(APPEND SYBILA_ARCH_PLUGIN_SOS "${SYBILA_ARCH_CDNA_SO}")
+        endif()
+
+        if(SYBILA_HAS_ARCH_GFX90A)
+            set(_so "${CMAKE_BINARY_DIR}/libsybila_arch_gfx90a.so")
+            sybila_add_api_cpp_obj(SYBILA_GFX90A_PLUGIN_OBJECTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/register_gfx90a.cpp")
+            add_custom_command(
+                OUTPUT "${_so}"
+                COMMAND "${HIPCC_EXECUTABLE}"
+                    --offload-arch=gfx90a
+                    -O3 -shared -fPIC
+                    -Wl,-soname,libsybila_arch_gfx90a.so
+                    "-Wl,-rpath,$ORIGIN:${ROCM_LIB_DIR}"
+                    ${SYBILA_GFX90A_PLUGIN_OBJECTS}
+                    "${SYBILA_ARCH_CDNA_SO}" "${SYBILA_KERNELS_SO}"
+                    -o "${_so}"
+                DEPENDS ${SYBILA_GFX90A_PLUGIN_OBJECTS} "${SYBILA_ARCH_CDNA_SO}" "${SYBILA_KERNELS_SO}"
+                COMMENT "Linking Tier-2 plugin libsybila_arch_gfx90a.so"
+                VERBATIM
+            )
+            list(APPEND SYBILA_ARCH_PLUGIN_SOS "${_so}")
+        endif()
+
+        if(SYBILA_HAS_ARCH_GFX942)
+            set(_so "${CMAKE_BINARY_DIR}/libsybila_arch_gfx942.so")
+            sybila_add_api_cpp_obj(SYBILA_GFX942_PLUGIN_OBJECTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx942/register_gfx942.cpp")
+            add_custom_command(
+                OUTPUT "${_so}"
+                COMMAND "${HIPCC_EXECUTABLE}"
+                    --offload-arch=gfx942
+                    -O3 -shared -fPIC
+                    -Wl,-soname,libsybila_arch_gfx942.so
+                    "-Wl,-rpath,$ORIGIN:${ROCM_LIB_DIR}"
+                    ${SYBILA_GFX942_PLUGIN_OBJECTS}
+                    "${SYBILA_ARCH_CDNA_SO}" "${SYBILA_KERNELS_SO}"
+                    -o "${_so}"
+                DEPENDS ${SYBILA_GFX942_PLUGIN_OBJECTS} "${SYBILA_ARCH_CDNA_SO}" "${SYBILA_KERNELS_SO}"
+                COMMENT "Linking Tier-2 plugin libsybila_arch_gfx942.so"
+                VERBATIM
+            )
+            list(APPEND SYBILA_ARCH_PLUGIN_SOS "${_so}")
+        endif()
+
+        if(SYBILA_HAS_ARCH_GFX950)
+            set(_so "${CMAKE_BINARY_DIR}/libsybila_arch_gfx950.so")
+            sybila_add_api_cpp_obj(SYBILA_GFX950_PLUGIN_OBJECTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx950/register_gfx950.cpp")
+            add_custom_command(
+                OUTPUT "${_so}"
+                COMMAND "${HIPCC_EXECUTABLE}"
+                    --offload-arch=gfx950
+                    -O3 -shared -fPIC
+                    -Wl,-soname,libsybila_arch_gfx950.so
+                    "-Wl,-rpath,$ORIGIN:${ROCM_LIB_DIR}"
+                    ${SYBILA_GFX950_PLUGIN_OBJECTS}
+                    "${SYBILA_ARCH_CDNA_SO}" "${SYBILA_KERNELS_SO}"
+                    -o "${_so}"
+                DEPENDS ${SYBILA_GFX950_PLUGIN_OBJECTS} "${SYBILA_ARCH_CDNA_SO}" "${SYBILA_KERNELS_SO}"
+                COMMENT "Linking Tier-2 plugin libsybila_arch_gfx950.so"
+                VERBATIM
+            )
+            list(APPEND SYBILA_ARCH_PLUGIN_SOS "${_so}")
+        endif()
+
+        if(SYBILA_HAS_ARCH_RDNA AND SYBILA_RDNA_ARCHS)
+            set(_so "${CMAKE_BINARY_DIR}/libsybila_arch_rdna.so")
+            sybila_add_api_cpp_obj(SYBILA_RDNA_PLUGIN_OBJECTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/rdna/register_rdna.cpp")
+            add_custom_command(
+                OUTPUT "${_so}"
+                COMMAND "${HIPCC_EXECUTABLE}"
+                    ${_rdna_flags}
+                    -O3 -shared -fPIC
+                    -Wl,-soname,libsybila_arch_rdna.so
+                    "-Wl,-rpath,$ORIGIN:${ROCM_LIB_DIR}"
+                    ${SYBILA_RDNA_PLUGIN_OBJECTS}
+                    "${SYBILA_KERNELS_SO}"
+                    -o "${_so}"
+                DEPENDS ${SYBILA_RDNA_PLUGIN_OBJECTS} "${SYBILA_KERNELS_SO}"
+                COMMENT "Linking Tier-2 plugin libsybila_arch_rdna.so"
+                VERBATIM
+            )
+            list(APPEND SYBILA_ARCH_PLUGIN_SOS "${_so}")
+        endif()
+    endif()
+
+    add_custom_target(sybila_kernels_target ALL DEPENDS "${SYBILA_KERNELS_SO}" ${SYBILA_ARCH_PLUGIN_SOS})
 endif()
 
 # ============================================================================

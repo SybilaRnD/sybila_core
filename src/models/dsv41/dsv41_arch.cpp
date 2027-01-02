@@ -74,6 +74,14 @@ inline int dsv41_max_attn_splits() noexcept {
     return std::clamp(dsv41_cached_cu_count() / 5, 20, 64);
 }
 
+inline bool dsv41_cu_overlap_disabled() noexcept {
+    static const bool disabled = []() {
+        const char* v = std::getenv("SYBILA_DISABLE_CU_OVERLAP");
+        return (v != nullptr && v[0] == '1');
+    }();
+    return disabled;
+}
+
 inline int stage_of_dsv41_layer(int layer, int pp_size) noexcept {
     const int pp = (pp_size > 0) ? pp_size : 1;
     for (int s = 0; s < pp; ++s) {
@@ -2553,6 +2561,7 @@ void Dsv41Arch::run_mxfp8_linear(
             return;
         }
         sybila_dequant_mxfp8_packed_to_bf16(w.w, w.scale, sc.dequant_w_buf, w.N, w.K, w.layout_nt, stream);
+        ctx.rocblas[rank].set_stream(stream);
         ctx.rocblas[rank].gemm_bf16_nt(x_bf16, sc.dequant_w_buf, out_bf16, M, w.N, w.K, /*out_f32=*/false);
         return;
     }
@@ -2565,6 +2574,7 @@ void Dsv41Arch::run_mxfp8_linear(
             /*nt_weights=*/(M <= 8 ? 1 : 0), stream);
     } else {
         sybila_dequant_mxfp8_to_bf16(w.w, w.scale, sc.dequant_w_buf, w.N, w.K, w.block2d ? 1 : 0, stream);
+        ctx.rocblas[rank].set_stream(stream);
         ctx.rocblas[rank].gemm_bf16_nt(x_bf16, sc.dequant_w_buf, out_bf16, M, w.N, w.K, /*out_f32=*/false);
     }
 }
@@ -2622,6 +2632,7 @@ void Dsv41Arch::run_mxfp8_wqa_wkv(
         }
         // Prefill M > 128: dequant NT2 -> BF16 + rocBLAS out_f32 into sc.q_full_buf (M*7168B <= M*8192B!)
         sybila_dequant_mxfp8_packed_to_bf16(fused_w.w, fused_w.scale, sc.dequant_w_buf, 1792, kHiddenSize, 2, stream);
+        ctx.rocblas[rank].set_stream(stream);
         ctx.rocblas[rank].gemm_bf16_nt(x_bf16, sc.dequant_w_buf, sc.q_full_buf, M, 1792, kHiddenSize, /*out_f32=*/true);
         sybila_dsv41_reduce_splitk_wqa_qkv_norm_swa(
             static_cast<const float*>(sc.q_full_buf), q_norm_w, kv_norm_w,
@@ -2751,7 +2762,8 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
     const uint8_t* w13_u, const uint8_t* s13_u,
     const uint8_t* w2_u,  const uint8_t* s2_u,
     int T, int E, int topk, int n_slices, hipStream_t stream,
-    const float* router_bias_vl, const int32_t* vis_map
+    const float* router_bias_vl, const int32_t* vis_map,
+    bool moe_out_prezeroed
 ) const {
     if (T <= 0 || n_slices <= 0) return;
     auto& sc = scratch_[static_cast<size_t>(rank)];
@@ -2785,11 +2797,16 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
     } else if (T <= 16) {
         sybila_gemm_bf16_small_m(x_bf16, router_w, sc.router_partial_f32, T, E, kHiddenSize, 1, 0, stream);
     } else {
+        ctx.rocblas[rank].set_stream(stream);
         ctx.rocblas[rank].gemm_bf16_nt(x_bf16, router_w, sc.router_partial_f32, T, E, kHiddenSize, /*out_f32=*/true);
     }
 
     // 2. Pure-DPP SqrtSoftplus+Bias TopK + HSACO Tile Planner + Level-3 AMDGCN MXFP4 G1 & G2 (n_slices x 288!)
+    //    On gfx90a (E <= 512, topk <= 16), dec_g1/dec_g2 never read exp_counts/exp_offsets; passing nullptr
+    //    skips the dead 512-element LDS histogram + 6-pass scan + 769 global stores in plan_tiles_wave64/512!
     const bool use_vl_bias = (router_bias_vl != nullptr && vis_map != nullptr);
+    int32_t* const plan_exp_counts = (E <= 512 && topk <= 16) ? nullptr : sc.moe_exp_counts;
+    int32_t* const plan_exp_offs   = (E <= 512 && topk <= 16) ? nullptr : sc.moe_exp_offs;
     if (TL <= 1024) {
         const int max_g = std::min(sc.moe_max_tiles, (TL <= 256) ? TL : std::min(TL, E + TL / 8));
         if (use_vl_bias) {
@@ -2797,14 +2814,14 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
                 sc.router_partial_f32, router_bias, router_bias_vl, vis_map,
                 sc.moe_topk_ids, sc.moe_topk_w,
                 sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_sorted,
-                sc.moe_exp_counts, sc.moe_exp_offs,
+                plan_exp_counts, plan_exp_offs,
                 T, E, topk, r_splits, /*tile_m=*/8, max_g, kRoutedScale, stream);
         } else {
             sybila_dsv41_router_topk_plan(
                 sc.router_partial_f32, router_bias,
                 sc.moe_topk_ids, sc.moe_topk_w,
                 sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_sorted,
-                sc.moe_exp_counts, sc.moe_exp_offs,
+                plan_exp_counts, plan_exp_offs,
                 T, E, topk, r_splits, /*tile_m=*/8, max_g, kRoutedScale, stream);
         }
 
@@ -2827,7 +2844,9 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
         hipFunction_t fn_g1 = reg.get(g1_stem);
         hipFunction_t fn_g2 = reg.get(g2_stem);
 
-        (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T) * kHiddenSize * sizeof(float), stream);
+        if (!moe_out_prezeroed) {
+            (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T) * kHiddenSize * sizeof(float), stream);
+        }
 
         for (int sl = 0; sl < n_slices; ++sl) {
             sybila::hsaco::DecodeMxfp4G1Args g1{};
@@ -2869,14 +2888,14 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
             sc.router_partial_f32, router_bias, router_bias_vl, vis_map,
             sc.moe_topk_ids, sc.moe_topk_w,
             sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_sorted,
-            sc.moe_exp_counts, sc.moe_exp_offs,
+            plan_exp_counts, plan_exp_offs,
             T, E, topk, r_splits, /*tile_m=*/64, max_tiles, kRoutedScale, stream);
     } else {
         sybila_dsv41_router_topk_plan(
             sc.router_partial_f32, router_bias,
             sc.moe_topk_ids, sc.moe_topk_w,
             sc.moe_tile_eid, sc.moe_tile_st, sc.moe_tile_cnt, sc.moe_sorted,
-            sc.moe_exp_counts, sc.moe_exp_offs,
+            plan_exp_counts, plan_exp_offs,
             T, E, topk, r_splits, /*tile_m=*/64, max_tiles, kRoutedScale, stream);
     }
 
@@ -2885,7 +2904,9 @@ void Dsv41Arch::run_mxfp4_moe_hsaco(
     hipFunction_t fn_pg1 = reg.get(pg1_stem);
     hipFunction_t fn_pg2 = reg.get(pg2_stem);
 
-    (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T) * kHiddenSize * sizeof(float), stream);
+    if (!moe_out_prezeroed) {
+        (void)hipMemsetAsync(sc.moe_out_f32, 0, static_cast<size_t>(T) * kHiddenSize * sizeof(float), stream);
+    }
 
     for (int sl = 0; sl < n_slices; ++sl) {
         sybila::hsaco::PrefillMxfp4G1Args pg1{};
@@ -2979,6 +3000,7 @@ void Dsv41Arch::run_mxfp4_moe_generic(
                 sybila_gemm_bf16_small_m(x_bf16, router_w, sc.router_partial_f32,
                                          T, E, kHiddenSize, 1, 0, stream);
             } else {
+                ctx.rocblas[rank].set_stream(stream);
                 ctx.rocblas[rank].gemm_bf16_nt(x_bf16, router_w, sc.router_partial_f32,
                                                T, E, kHiddenSize, /*out_f32=*/true);
             }
@@ -3111,6 +3133,22 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
          args.prefill_mode == 0 && ctx.main_dec_streams[rank])
             ? ctx.main_dec_streams[rank]
             : ctx.main_streams[rank];
+    const hipStream_t mhc_stream = ctx.mhc_dec_streams[rank];
+    const hipStream_t aux_stream = ctx.aux_dec_streams[rank];
+    const bool cu_overlap =
+        ctx.cfg.enable_track_a_cumask && ctx.track_a_streams_ready &&
+        args.prefill_mode == 0 && !dsv41_cu_overlap_disabled() &&
+        ctx.main_dec_streams[rank] != nullptr &&
+        mhc_stream != nullptr && aux_stream != nullptr &&
+        ctx.aux_fork_ev_ring[rank][0] != nullptr &&
+        ctx.aux_join_ev_ring[rank][0] != nullptr;
+    int  fork_ev_idx       = 0;
+    int  join_ev_idx       = 0;
+    bool mhc_pending       = false;
+    int  mhc_join_slot     = 0;
+    bool aux_pending       = false;
+    int  aux_join_slot     = 0;
+    bool moe_out_prezeroed = false;
 
     const int tp           = std::max(1, ctx.tp_size);
     const int pp           = std::max(1, ctx.pp_size);
@@ -3198,13 +3236,54 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
     };
 
     // Helper: run mHC Sinkhorn prenorm (20 iterations, g_sp=40 for T<=16 & 2D Split-K for 17<=T<=128!)
-    auto run_mhc_prenorm = [&](const MhcWeights& hc) {
+    auto run_mhc_prenorm = [&](const MhcWeights& hc, hipStream_t dst_stream) {
         if (hc.fn != nullptr && hc.base != nullptr && hc.scale != nullptr) {
             sybila_mhc_prenorm_sinkhorn(
                 res_cur, hc.fn, hc.scale, hc.base,
                 sc.mhc_partial, sc.mhc_done_cnt,
                 sc.mhc_pre_mix, sc.mhc_post_mix, sc.mhc_comb_mix,
-                T_cur, kMhcTotalDim, /*g_sp=*/40, kRmsEps, kHcEps, kHcEps, 2.0f, kSinkhornIters, stream);
+                T_cur, kMhcTotalDim, /*g_sp=*/40, kRmsEps, kHcEps, kHcEps, 2.0f, kSinkhornIters, dst_stream);
+        }
+    };
+    auto layer_uses_moe_hsaco = [&](int layer_id) noexcept -> bool {
+        const auto& LL = W.layers[static_cast<size_t>(layer_id)];
+        return !ep_active && LL.experts_prepacked && W.use_gfx90a_hsaco && W.hsaco.registry && W.fp4_lut;
+    };
+    // Track-A-v2 CU-masked overlap: fork L.hc_attn (+ moe_out_f32 pre-zero) onto disjoint mhc_dec_streams[rank]
+    // during Attention, and join strictly before Seam 1 (0-cost DAG edges inside hipGraph capture!).
+    auto schedule_mhc_attn = [&](const MhcWeights& hc, bool prezero_moe_out) {
+        moe_out_prezeroed = false;
+        const bool has_hc = (hc.fn != nullptr && hc.base != nullptr && hc.scale != nullptr);
+        if (cu_overlap && (has_hc || prezero_moe_out)) {
+            hipEvent_t fev = ctx.aux_fork_ev_ring[rank][fork_ev_idx++ & 63];
+            (void)hipEventRecord(fev, stream);
+            (void)hipStreamWaitEvent(mhc_stream, fev, 0);
+            if (has_hc) {
+                run_mhc_prenorm(hc, mhc_stream);
+            }
+            if (prezero_moe_out) {
+                (void)hipMemsetAsync(sc.moe_out_f32, 0,
+                                     static_cast<size_t>(T_cur) * kHiddenSize * sizeof(float),
+                                     mhc_stream);
+                moe_out_prezeroed = true;
+            }
+            mhc_join_slot = join_ev_idx++ & 63;
+            (void)hipEventRecord(ctx.aux_join_ev_ring[rank][mhc_join_slot], mhc_stream);
+            mhc_pending = true;
+        } else if (has_hc) {
+            run_mhc_prenorm(hc, stream);
+        }
+    };
+    auto join_mhc = [&]() {
+        if (mhc_pending) {
+            (void)hipStreamWaitEvent(stream, ctx.aux_join_ev_ring[rank][mhc_join_slot], 0);
+            mhc_pending = false;
+        }
+    };
+    auto join_aux = [&]() {
+        if (aux_pending) {
+            (void)hipStreamWaitEvent(stream, ctx.aux_join_ev_ring[rank][aux_join_slot], 0);
+            aux_pending = false;
         }
     };
 
@@ -3227,7 +3306,8 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
             sc.x_norm, entry_norm, res_cur, entry_norm ? sc.x_norm : nullptr,
             sc.mhc_pre_mix, T, kHiddenSize, kRmsEps, stream);
         if (range.count() > 0) {
-            run_mhc_prenorm(W.layers[static_cast<size_t>(range.start)].hc_attn);
+            schedule_mhc_attn(W.layers[static_cast<size_t>(range.start)].hc_attn,
+                              layer_uses_moe_hsaco(range.start));
         }
     } else {
         // Unpack WAR-safe PP handoff from pp_in:
@@ -3273,10 +3353,18 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                 T, kHiddenSize, kRmsEps, nullptr, stream);
         }
         if (range.count() > 0) {
-            run_mhc_prenorm(W.layers[static_cast<size_t>(range.start)].hc_attn);
+            schedule_mhc_attn(W.layers[static_cast<size_t>(range.start)].hc_attn,
+                              layer_uses_moe_hsaco(range.start));
         }
     }
     timer.mark(StageTag::Embed);
+
+    // Per-step dedup caches across the 8 index-source layers {2,8,14,20,24,28,32,36}:
+    //   - P.batch_block_table only depends on (P.block_table, ar.step_req_slots, copy_cols) -> 1 gather vs 8!
+    //   - dense_topk_pack only depends on (cur_positions, cur_tok_req_slot, P.block_table, comp_bs, ratio) -> 2 vs 8!
+    int gathered_bt_cols       = 0;
+    int dense_topk_valid_ratio = 0;
+    int dense_topk_valid_bs    = 0;
 
     // 2. Stage-Owned Target Transformer Layers [range.start .. range.end)
     for (int l = range.start; l < range.end; ++l) {
@@ -3382,8 +3470,10 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
             cur_positions    = ar.step_positions    + tok_off;
             cur_tok_req_slot = ar.step_tok_req_slot + tok_off;
             if (cur_vis_map) cur_vis_map += tok_off;
-            T_cur            = kSwaWindow;
-            trimmed_at_l20   = true;
+            T_cur                  = kSwaWindow;
+            trimmed_at_l20         = true;
+            dense_topk_valid_ratio = 0;
+            dense_topk_valid_bs    = 0;
 
             // Rebuild ragged indices for the trimmed 128 tokens inside L20's already-populated full pref_swa_kv!
             sybila_mla_swa_ring_meta(
@@ -3431,11 +3521,17 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
 
             if (comp_max_len <= kSparseTopK) {
                 // 100% bit-exact dense bypass when compressed context <= 512!
-                sybila_mla_dense_topk_pack(
-                    sc.topk_ragged, sc.topk_indptr, sc.topk_lens,
-                    cur_positions, nullptr, cur_tok_req_slot, P.block_table,
-                    P.max_blocks_per_req, comp_bs, ratio, T_cur, kSparseTopK, stream);
+                if (dense_topk_valid_ratio != ratio || dense_topk_valid_bs != comp_bs) {
+                    sybila_mla_dense_topk_pack(
+                        sc.topk_ragged, sc.topk_indptr, sc.topk_lens,
+                        cur_positions, nullptr, cur_tok_req_slot, P.block_table,
+                        P.max_blocks_per_req, comp_bs, ratio, T_cur, kSparseTopK, stream);
+                    dense_topk_valid_ratio = ratio;
+                    dense_topk_valid_bs    = comp_bs;
+                }
             } else {
+                dense_topk_valid_ratio = 0;
+                dense_topk_valid_bs    = 0;
                 const int kv_owner_rank = ctx.global_rank(stage_of_dsv41_layer(kKvSourceLayers[c_kv_si], pp), tp_rank);
                 const auto& owner_kv    = pools_[static_cast<size_t>(kv_owner_rank)];
 
@@ -3496,9 +3592,12 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                     // Decode / verify (100% HIPGraph-safe, handles arbitrary ar.step_req_slots!)
                     const int eff_nn    = (args.qlen_uniform > 0) ? args.qlen_uniform : T_cur;
                     const int copy_cols = std::min(P.max_blocks_per_req, (comp_max_len + comp_bs - 1) / comp_bs + 2);
-                    sybila_mla_gather_batch_bt(
-                        P.block_table, ar.step_req_slots, P.batch_block_table,
-                        args.num_reqs, P.max_blocks_per_req, copy_cols, stream);
+                    if (copy_cols > gathered_bt_cols) {
+                        sybila_mla_gather_batch_bt(
+                            P.block_table, ar.step_req_slots, P.batch_block_table,
+                            args.num_reqs, P.max_blocks_per_req, copy_cols, stream);
+                        gathered_bt_cols = copy_cols;
+                    }
                     run_idx_window(0, T_cur, eff_nn, P.batch_block_table, sc.topk_ragged, sc.topk_indptr);
                 } else {
                     // Eager prefill (single request at args.single_prefill_req_slot): chunk cleanly to fit 32 MiB!
@@ -3620,33 +3719,71 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         }
         timer.mark(StageTag::Attn);
 
-        // 2f. Seam 1: Fused xGMI AR + mHC Post + Collapse (using hc_attn's pre_mix) + ffn_norm -> hc_ffn prenorm!
+        // 2f. Seam 1: Join overlapped hc_attn (+ moe_out_f32 pre-zero) -> Fused xGMI AR + mHC Post + Collapse + ffn_norm
+        join_mhc();
         sybila_xgmi_ar_mhc_combine_norm(
             xp, sc.x_sub_out, /*in_is_f32=*/0, nullptr,
             res_cur, sc.mhc_post_mix, sc.mhc_comb_mix, sc.mhc_pre_mix, L.ffn_norm,
             res_nxt, sc.x_norm, nullptr, 0,
             T_cur, kHiddenSize, kRmsEps, sq, stream);
         std::swap(res_cur, res_nxt);
-        run_mhc_prenorm(L.hc_ffn);
+
+        // 2g. Track-A-v2 CU-Masked Overlap:
+        //   - Fork L.hc_ffn onto mhc_dec_streams[rank] (reads res_cur, writes sc.mhc_*)
+        //   - Fork Shared Expert (sh_w13 + sh_w2, when no LoRA on down_proj & no rocBLAS fallback)
+        //     onto aux_dec_streams[rank] (reads sc.x_norm, writes sc.hsaco_splitk_f32/fsk_done_cnt & sc.sh_*)
+        //   - Run Router + Routed MoE concurrently on stream (reads sc.x_norm, writes sc.router_partial_f32/dedup/moe_*)
+        const bool has_hc_ffn   = (L.hc_ffn.fn != nullptr && L.hc_ffn.base != nullptr && L.hc_ffn.scale != nullptr);
+        const bool fork_mhc_ffn = cu_overlap && has_hc_ffn;
+        const bool sh_has_lora  = (args.lora && args.lora->active && args.lora->has_module(l, LoraTarget::kDownProj));
+        const int  sh_max_t     = (L.sh_w13.layout_nt > 0 && L.sh_w2.layout_nt > 0) ? 128 : 32;
+        const bool fork_sh      = cu_overlap && !sh_has_lora && (T_cur <= sh_max_t);
+
+        if (fork_mhc_ffn || fork_sh) {
+            hipEvent_t fev = ctx.aux_fork_ev_ring[rank][fork_ev_idx++ & 63];
+            (void)hipEventRecord(fev, stream);
+            if (fork_mhc_ffn) {
+                (void)hipStreamWaitEvent(mhc_stream, fev, 0);
+                run_mhc_prenorm(L.hc_ffn, mhc_stream);
+                mhc_join_slot = join_ev_idx++ & 63;
+                (void)hipEventRecord(ctx.aux_join_ev_ring[rank][mhc_join_slot], mhc_stream);
+                mhc_pending = true;
+            }
+            if (fork_sh) {
+                (void)hipStreamWaitEvent(aux_stream, fev, 0);
+                run_mxfp8_sh_w13_swiglu(ctx, rank, sc.x_norm, L.sh_w13, sc.sh_act, T_cur, sh_inter_l, aux_stream);
+                run_mxfp8_linear(ctx, rank, sc.sh_act, L.sh_w2, sc.sh_out, T_cur, aux_stream);
+                aux_join_slot = join_ev_idx++ & 63;
+                (void)hipEventRecord(ctx.aux_join_ev_ring[rank][aux_join_slot], aux_stream);
+                aux_pending = true;
+            }
+        }
+        if (!fork_mhc_ffn) {
+            run_mhc_prenorm(L.hc_ffn, stream);
+        }
         timer.mark(StageTag::MhcAr);
 
-        // 2g. Shared Expert (MXFP8 + fused SwiGLU .hsaco on decode!)
-        run_mxfp8_sh_w13_swiglu(ctx, rank, sc.x_norm, L.sh_w13, sc.sh_act, T_cur, sh_inter_l, stream);
-        run_mxfp8_linear(ctx, rank, sc.sh_act, L.sh_w2, sc.sh_out, T_cur, stream);
-        if (args.lora && args.lora->active) {
-            args.lora->apply(l, LoraTarget::kDownProj, sc.sh_act, sh_inter_l, 0,
-                             sc.sh_out, kHiddenSize, 0, T_cur, sh_inter_l, kHiddenSize, false, stream);
+        if (!fork_sh) {
+            run_mxfp8_sh_w13_swiglu(ctx, rank, sc.x_norm, L.sh_w13, sc.sh_act, T_cur, sh_inter_l, stream);
+            run_mxfp8_linear(ctx, rank, sc.sh_act, L.sh_w2, sc.sh_out, T_cur, stream);
+            if (sh_has_lora) {
+                args.lora->apply(l, LoraTarget::kDownProj, sc.sh_act, sh_inter_l, 0,
+                                 sc.sh_out, kHiddenSize, 0, T_cur, sh_inter_l, kHiddenSize, false, stream);
+            }
         }
 
         // 2h. 384-Expert MXFP4 Routed MoE (Level-3 gfx90a .hsaco on pure-TP 288-slices, else full-inter EP / generic!)
         const bool use_vl_bias = (cur_vis_map != nullptr && L.router_bias_vl != nullptr);
-        if (!ep_active && L.experts_prepacked && W.use_gfx90a_hsaco && W.hsaco.registry && W.fp4_lut) {
+        const bool prezeroed   = moe_out_prezeroed;
+        moe_out_prezeroed      = false;
+        if (layer_uses_moe_hsaco(l)) {
             run_mxfp4_moe_hsaco(
                 ctx, rank, sc.x_norm, L.router_w, L.router_w_p16, L.router_bias,
                 L.w13_fp4, L.w13_scale, L.w2_fp4, L.w2_scale,
                 T_cur, kNumExperts, kTopKExperts, moe_inter_l / 288, stream,
                 use_vl_bias ? L.router_bias_vl : nullptr,
-                use_vl_bias ? cur_vis_map : nullptr);
+                use_vl_bias ? cur_vis_map : nullptr,
+                prezeroed);
         } else {
             run_mxfp4_moe_generic(
                 ctx, rank, sc.x_norm, L.router_w, L.router_w_p16, L.router_bias,
@@ -3657,7 +3794,9 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         }
         timer.mark(StageTag::Moe);
 
-        // 2i. Seam 2: Fused xGMI AR (MoE + Shared) + mHC Post + Optional Engram / Aux Capture / Next Attn Norm
+        // 2i. Seam 2: Join overlapped Shared Expert & hc_ffn strictly BEFORE Fused xGMI AR + mHC Post
+        join_aux();
+        join_mhc();
         const int aux_slot = aux_capture_slot_after_layer(l);
         const bool next_is_engram = (!is_stage_tail) && engram_loaded_ && (engram_index(l + 1) >= 0);
 
@@ -3713,7 +3852,8 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                 res_nxt, sc.x_norm, nullptr, 0,
                 T_cur, kHiddenSize, kRmsEps, nullptr, stream);
             std::swap(res_cur, res_nxt);
-            run_mhc_prenorm(W.layers[static_cast<size_t>(l + 1)].hc_attn);
+            schedule_mhc_attn(W.layers[static_cast<size_t>(l + 1)].hc_attn,
+                              layer_uses_moe_hsaco(l + 1));
         } else {
             const void* next_norm = (!is_stage_tail)
                 ? W.layers[static_cast<size_t>(l + 1)].attn_norm
@@ -3732,7 +3872,8 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                 T_cur, kHiddenSize, kRmsEps, sq, stream);
             std::swap(res_cur, res_nxt);
             if (!is_stage_tail) {
-                run_mhc_prenorm(W.layers[static_cast<size_t>(l + 1)].hc_attn);
+                schedule_mhc_attn(W.layers[static_cast<size_t>(l + 1)].hc_attn,
+                                  layer_uses_moe_hsaco(l + 1));
             }
         }
         timer.mark(StageTag::MhcAr);
@@ -3783,6 +3924,15 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
          !args.is_prefill && ctx.main_dec_streams[rank])
             ? ctx.main_dec_streams[rank]
             : ctx.main_streams[rank];
+    const hipStream_t mhc_stream = ctx.mhc_dec_streams[rank];
+    const hipStream_t aux_stream = ctx.aux_dec_streams[rank];
+    const bool cu_overlap =
+        ctx.cfg.enable_track_a_cumask && ctx.track_a_streams_ready &&
+        !args.is_prefill && !dsv41_cu_overlap_disabled() &&
+        ctx.main_dec_streams[rank] != nullptr &&
+        mhc_stream != nullptr && aux_stream != nullptr &&
+        ctx.aux_fork_ev_ring[rank][0] != nullptr &&
+        ctx.aux_join_ev_ring[rank][0] != nullptr;
 
     const int B            = args.num_reqs;
     const int K            = args.select_mtp_k;
@@ -3865,6 +4015,7 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
             } else {
                 sybila_dequant_mxfp8_packed_to_bf16(W.dspark_ctx_wkv3.w, W.dspark_ctx_wkv3.scale,
                                                     sc.dequant_w_buf, 1536, kHiddenSize, 2, stream);
+                ctx.rocblas[rank].set_stream(stream);
                 ctx.rocblas[rank].gemm_bf16_nt(sc.x_norm, sc.dequant_w_buf, sc.q_full_buf,
                                                T_ctx, 1536, kHiddenSize, /*out_f32=*/true);
                 ctx_part = static_cast<const float*>(sc.q_full_buf);
@@ -3901,13 +4052,61 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
     // 4. Draft Entry: Embed [anchor, NOISE...] -> AR -> mHC broadcast + L40 attn_norm + L40 hc_attn
     void* res_cur = sc.residual_4h_a;
     void* res_nxt = sc.residual_4h_b;
-    auto run_mhc_q = [&](const MhcWeights& hc) {
+    // Start DSpark's 6 forks / 9 joins maximally separated from Target's ring tail across all PP topologies.
+    int  fork_ev_idx       = 48;
+    int  join_ev_idx       = 0;
+    bool mhc_pending       = false;
+    int  mhc_join_slot     = 0;
+    bool aux_pending       = false;
+    int  aux_join_slot     = 0;
+    bool moe_out_prezeroed = false;
+
+    auto run_mhc_q = [&](const MhcWeights& hc, hipStream_t dst_stream) {
         if (hc.fn != nullptr && hc.base != nullptr && hc.scale != nullptr) {
             sybila_mhc_prenorm_sinkhorn(
                 res_cur, hc.fn, hc.scale, hc.base,
                 sc.mhc_partial, sc.mhc_done_cnt,
                 sc.mhc_pre_mix, sc.mhc_post_mix, sc.mhc_comb_mix,
-                T_q, kMhcTotalDim, /*g_sp=*/40, kRmsEps, kHcEps, kHcEps, 2.0f, kSinkhornIters, stream);
+                T_q, kMhcTotalDim, /*g_sp=*/40, kRmsEps, kHcEps, kHcEps, 2.0f, kSinkhornIters, dst_stream);
+        }
+    };
+    auto draft_uses_moe_hsaco = [&](int draft_l) noexcept -> bool {
+        const auto& DL = W.draft_layers[static_cast<size_t>(draft_l)];
+        return !ep_active && DL.experts_prepacked && W.use_gfx90a_hsaco && W.hsaco.registry && W.fp4_lut;
+    };
+    auto schedule_mhc_attn_q = [&](const MhcWeights& hc, bool prezero_moe_out) {
+        moe_out_prezeroed = false;
+        const bool has_hc = (hc.fn != nullptr && hc.base != nullptr && hc.scale != nullptr);
+        if (cu_overlap && (has_hc || prezero_moe_out)) {
+            hipEvent_t fev = ctx.aux_fork_ev_ring[rank][fork_ev_idx++ & 63];
+            (void)hipEventRecord(fev, stream);
+            (void)hipStreamWaitEvent(mhc_stream, fev, 0);
+            if (has_hc) {
+                run_mhc_q(hc, mhc_stream);
+            }
+            if (prezero_moe_out) {
+                (void)hipMemsetAsync(sc.moe_out_f32, 0,
+                                     static_cast<size_t>(T_q) * kHiddenSize * sizeof(float),
+                                     mhc_stream);
+                moe_out_prezeroed = true;
+            }
+            mhc_join_slot = join_ev_idx++ & 63;
+            (void)hipEventRecord(ctx.aux_join_ev_ring[rank][mhc_join_slot], mhc_stream);
+            mhc_pending = true;
+        } else if (has_hc) {
+            run_mhc_q(hc, stream);
+        }
+    };
+    auto join_mhc_q = [&]() {
+        if (mhc_pending) {
+            (void)hipStreamWaitEvent(stream, ctx.aux_join_ev_ring[rank][mhc_join_slot], 0);
+            mhc_pending = false;
+        }
+    };
+    auto join_aux_q = [&]() {
+        if (aux_pending) {
+            (void)hipStreamWaitEvent(stream, ctx.aux_join_ev_ring[rank][aux_join_slot], 0);
+            aux_pending = false;
         }
     };
 
@@ -3918,7 +4117,7 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
     sybila_mhc_broadcast_and_rmsnorm(
         sc.x_norm, W.draft_layers[0].attn_norm, res_cur, sc.x_norm,
         sc.mhc_pre_mix, T_q, kHiddenSize, kRmsEps, stream);
-    run_mhc_q(W.draft_layers[0].hc_attn);
+    schedule_mhc_attn_q(W.draft_layers[0].hc_attn, draft_uses_moe_hsaco(0));
 
     // 5. 3 DSpark SWA + mHC + 128-Expert MXFP4 MoE Layers (L40, L41, L42)
     const int swa_num_rows = P.max_reqs * ring_slots;
@@ -3979,25 +4178,56 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
         run_grouped_wo_a(ctx, rank, sc.attn_out_buf, D.wo_a, D.wo_a_groups, sc.o_lora_buf, T_q, stream);
         run_mxfp8_linear(ctx, rank, sc.o_lora_buf,   D.wo_b, sc.x_sub_out,  T_q, stream);
 
-        // Seam 1: AR + mHC + ffn_norm -> hc_ffn prenorm
+        // Seam 1: Join overlapped hc_attn (+ moe_out_f32 pre-zero) -> AR + mHC + ffn_norm
+        join_mhc_q();
         sybila_xgmi_ar_mhc_combine_norm(
             xp, sc.x_sub_out, 0, nullptr,
             res_cur, sc.mhc_post_mix, sc.mhc_comb_mix, sc.mhc_pre_mix, D.ffn_norm,
             res_nxt, sc.x_norm, nullptr, 0,
             T_q, kHiddenSize, kRmsEps, sq, stream);
         std::swap(res_cur, res_nxt);
-        run_mhc_q(D.hc_ffn);
 
-        // Shared Expert (MXFP8 + fused SwiGLU .hsaco on decode!)
-        run_mxfp8_sh_w13_swiglu(ctx, rank, sc.x_norm, D.sh_w13, sc.sh_act, T_q, sh_inter_l, stream);
-        run_mxfp8_linear(ctx, rank, sc.sh_act, D.sh_w2, sc.sh_out, T_q, stream);
+        // Track-A-v2 CU-masked overlap: fork D.hc_ffn onto mhc_stream & Shared Expert onto aux_stream
+        const bool has_hc_ffn   = (D.hc_ffn.fn != nullptr && D.hc_ffn.base != nullptr && D.hc_ffn.scale != nullptr);
+        const bool fork_mhc_ffn = cu_overlap && has_hc_ffn;
+        const int  sh_max_t     = (D.sh_w13.layout_nt > 0 && D.sh_w2.layout_nt > 0) ? 128 : 32;
+        const bool fork_sh      = cu_overlap && (T_q <= sh_max_t);
+        if (fork_mhc_ffn || fork_sh) {
+            hipEvent_t fev = ctx.aux_fork_ev_ring[rank][fork_ev_idx++ & 63];
+            (void)hipEventRecord(fev, stream);
+            if (fork_mhc_ffn) {
+                (void)hipStreamWaitEvent(mhc_stream, fev, 0);
+                run_mhc_q(D.hc_ffn, mhc_stream);
+                mhc_join_slot = join_ev_idx++ & 63;
+                (void)hipEventRecord(ctx.aux_join_ev_ring[rank][mhc_join_slot], mhc_stream);
+                mhc_pending = true;
+            }
+            if (fork_sh) {
+                (void)hipStreamWaitEvent(aux_stream, fev, 0);
+                run_mxfp8_sh_w13_swiglu(ctx, rank, sc.x_norm, D.sh_w13, sc.sh_act, T_q, sh_inter_l, aux_stream);
+                run_mxfp8_linear(ctx, rank, sc.sh_act, D.sh_w2, sc.sh_out, T_q, aux_stream);
+                aux_join_slot = join_ev_idx++ & 63;
+                (void)hipEventRecord(ctx.aux_join_ev_ring[rank][aux_join_slot], aux_stream);
+                aux_pending = true;
+            }
+        }
+        if (!fork_mhc_ffn) {
+            run_mhc_q(D.hc_ffn, stream);
+        }
+        if (!fork_sh) {
+            run_mxfp8_sh_w13_swiglu(ctx, rank, sc.x_norm, D.sh_w13, sc.sh_act, T_q, sh_inter_l, stream);
+            run_mxfp8_linear(ctx, rank, sc.sh_act, D.sh_w2, sc.sh_out, T_q, stream);
+        }
 
         // 128-Expert MXFP4 Routed MoE (Level-3 gfx90a .hsaco on pure-TP 288-slices, else full-inter EP / generic!)
-        if (!ep_active && D.experts_prepacked && W.use_gfx90a_hsaco && W.hsaco.registry && W.fp4_lut) {
+        const bool prezeroed = moe_out_prezeroed;
+        moe_out_prezeroed    = false;
+        if (draft_uses_moe_hsaco(dl)) {
             run_mxfp4_moe_hsaco(
                 ctx, rank, sc.x_norm, D.router_w, D.router_w_p16, D.router_bias,
                 D.w13_fp4, D.w13_scale, D.w2_fp4, D.w2_scale,
-                T_q, kDraftExperts, kDraftTopK, moe_inter_l / 288, stream);
+                T_q, kDraftExperts, kDraftTopK, moe_inter_l / 288, stream,
+                nullptr, nullptr, prezeroed);
         } else {
             run_mxfp4_moe_generic(
                 ctx, rank, sc.x_norm, D.router_w, D.router_w_p16, D.router_bias,
@@ -4005,7 +4235,9 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
                 T_q, kDraftExperts, kDraftTopK, moe_inter_l, ep_active, stream);
         }
 
-        // Seam 2: AR + mHC + next draft attn_norm (or mtp.2.norm on dl == 2)
+        // Seam 2: Join overlapped Shared Expert & hc_ffn strictly BEFORE AR + mHC + next draft attn_norm
+        join_aux_q();
+        join_mhc_q();
         const void* next_norm = (dl + 1 < kNumDraftLayers)
             ? W.draft_layers[static_cast<size_t>(dl + 1)].attn_norm
             : (W.mtp_out_norm ? W.mtp_out_norm : W.final_norm_w);
@@ -4016,7 +4248,8 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
             T_q, kHiddenSize, kRmsEps, sq, stream);
         std::swap(res_cur, res_nxt);
         if (dl + 1 < kNumDraftLayers) {
-            run_mhc_q(W.draft_layers[static_cast<size_t>(dl + 1)].hc_attn);
+            schedule_mhc_attn_q(W.draft_layers[static_cast<size_t>(dl + 1)].hc_attn,
+                                draft_uses_moe_hsaco(dl + 1));
         }
     }
 

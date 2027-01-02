@@ -893,7 +893,7 @@ void moe_mxfp4_dedup_w2_reduce_mfma16_gfx90a_kernel(
 // Public Tier-2 gfx90a Entry Points (4 ops)
 // ============================================================================
 
-void sybila_dsv41_router_gemm_topk_fused(
+void sybila_dsv41_router_gemm_topk_fused_hip_192cta(
     const void*    x_bf16,
     const void*    gate_w_bf16,
     const float*   bias_text_f32,

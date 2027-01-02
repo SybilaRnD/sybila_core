@@ -61,6 +61,11 @@ const char* sybila_kernel_active_backend(void);
 // Returns detected GPU architecture family name from hipDeviceProp_t::gcnArchName.
 const char* sybila_kernel_detected_arch(void);
 
+// Preloads per-device arch microkernels (e.g. gfx90a Tier-2 .hsaco modules & LUTs)
+// on the currently active HIP device so first decode & hipGraph capture incur zero
+// lazy hipModuleLoad stalls or capture-time fallbacks. Idempotent and thread-safe.
+void sybila_kernel_warmup_device(void);
+
 // ----------------------------------------------------------------------------
 // Section 1: C ABI Descriptor & Enum Types
 // ----------------------------------------------------------------------------

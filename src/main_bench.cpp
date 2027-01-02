@@ -65,6 +65,7 @@ struct CliOpts {
     bool idx_fp8             = true;
     bool enable_short_bypass = true;
     bool use_mxfp8_decode    = true;
+    bool quant_lm_head_mxfp8 = false;
     bool profile_stages      = false;
     bool verbose             = false;
     bool stop_on_eos         = true;
@@ -115,6 +116,8 @@ void print_usage(const char* prog) {
         "  --idx-bf16                Use BF16 indexer cache instead of FP8\n"
         "  --no-short-bypass         Disable short-context dense bypass (aliases: --no-dsa-bypass, --no-qsa-bypass)\n"
         "  --no-mxfp8-decode         Disable MXFP8 decode GEMM & draft-only lm_head\n"
+        "  --quant-lm-head-mxfp8     Opt-in online BF16->MXFP8 lm_head quantization (50%% VRAM, ~2x speed)\n"
+        "  --quant-lm-head <mxfp8|bf16> Select lm_head quantization mode (default: bf16)\n"
         "  --no-ple / --no-ple-host  Disable or GPU-place Qwen4 PLE table\n"
         "  --no-engram / --no-hsaco  Disable DSV4.1 Engram / HSACO fast path\n"
         "  --no-stop-eos             Ignore EOS stop tokens (alias: --no-eos)\n"
@@ -173,6 +176,7 @@ void apply_preset_to_bench_opts(const sybila::PresetConfig& p, CliOpts& o) {
     if (p.idx_fp8)               o.idx_fp8               = *p.idx_fp8;
     if (p.enable_short_bypass)   o.enable_short_bypass   = *p.enable_short_bypass;
     if (p.use_mxfp8_decode)      o.use_mxfp8_decode      = *p.use_mxfp8_decode;
+    if (p.quant_lm_head_mxfp8)   o.quant_lm_head_mxfp8   = *p.quant_lm_head_mxfp8;
     if (p.verbose)               o.verbose               = *p.verbose;
 }
 
@@ -289,6 +293,18 @@ bool parse_args(int argc, char** argv, CliOpts& o, int visible_dev_count, size_t
         else if (a == "--idx-bf16") { o.idx_fp8 = false; }
         else if (a == "--no-short-bypass" || a == "--no-dsa-bypass" || a == "--no-qsa-bypass") { o.enable_short_bypass = false; }
         else if (a == "--no-mxfp8-decode") { o.use_mxfp8_decode = false; }
+        else if (a == "--quant-lm-head-mxfp8") { o.quant_lm_head_mxfp8 = true; }
+        else if (a == "--no-quant-lm-head-mxfp8") { o.quant_lm_head_mxfp8 = false; }
+        else if (a == "--quant-lm-head") {
+            auto* v = need("--quant-lm-head"); if (!v) return false;
+            const std::string ql = sybila::server::to_lower_ascii(v);
+            if (ql == "mxfp8") o.quant_lm_head_mxfp8 = true;
+            else if (ql == "bf16") o.quant_lm_head_mxfp8 = false;
+            else {
+                std::fprintf(stderr, "ERROR: --quant-lm-head must be 'mxfp8' or 'bf16'\n");
+                return false;
+            }
+        }
         else if (a == "--no-ple") { o.load_ple = false; }
         else if (a == "--no-ple-host") { o.ple_on_host = false; }
         else if (a == "--ple-host") { o.ple_on_host = true; }
@@ -442,6 +458,7 @@ int main(int argc, char** argv) {
     cfg.kv_quant              = opt.kv_quant;
     cfg.idx_fp8               = opt.idx_fp8;
     cfg.use_mxfp8_decode      = opt.use_mxfp8_decode;
+    cfg.quant_lm_head_mxfp8   = opt.quant_lm_head_mxfp8;
     cfg.enable_short_bypass   = opt.enable_short_bypass;
     cfg.enable_hipgraph       = opt.enable_hipgraph && !opt.profile_stages;
     cfg.enable_dual_stream    = opt.enable_dual_stream;

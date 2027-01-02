@@ -16,9 +16,27 @@
 #include <thread>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 namespace sybila {
 
 namespace {
+
+inline void cpu_pause_sched() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+inline size_t align_up_64(size_t n) noexcept {
+    return (n + 63ULL) & ~63ULL;
+}
 
 inline uint64_t next_sched_seed() noexcept {
     static std::atomic<uint64_t> s{0x535942494C415343ULL};
@@ -197,10 +215,196 @@ struct SybilaEngine::SchedulerImpl {
         }
     };
 
+    // Pre-allocated pinned host staging buffers (0 per-step heap alloc, 100% async DMA,
+    // double-buffered decode slices so back-to-back steps / PP micro-batches never race!)
+    struct DecodeStageBuf {
+        int32_t* rslots     = nullptr; // [max_reqs]
+        int32_t* ids        = nullptr; // [max_dec_toks]
+        int64_t* pos        = nullptr; // [max_dec_toks]
+        int64_t* kv         = nullptr; // [max_dec_toks]
+        int32_t* treq       = nullptr; // [max_dec_toks]
+        int64_t* deltas     = nullptr; // [max_dec_toks]
+        int64_t* mtp_deltas = nullptr; // [max_reqs]
+        int32_t* lora       = nullptr; // [max_dec_toks]
+    };
+
+    struct PinnedStepStaging {
+        void*                raw_pinned = nullptr;
+        std::vector<uint8_t> fallback_mem;
+        bool                 is_pinned  = false;
+        int                  max_reqs   = 0;
+        int                  max_dec    = 0;
+        int                  pf_cap     = 0;
+
+        DecodeStageBuf dec[2];
+        uint64_t*      zero64           = nullptr; // [1] immutable 0ULL for async dev_ring_seq reset
+        int32_t*       dec_drafts       = nullptr; // [max_reqs * kMaxSpecK]
+        float*         dec_chosen_lp    = nullptr; // [max_dec]
+        int32_t*       dec_top_ids      = nullptr; // [max_dec * max_top_logprobs]
+        float*         dec_top_vals     = nullptr; // [max_dec * max_top_logprobs]
+
+        // Per-slot pinned scalars (indexed by slot_id; race-free across async prefill->decode handoff)
+        int32_t*       slot_cslot       = nullptr; // [max_reqs]
+        int32_t*       slot_seqlen      = nullptr; // [max_reqs]
+
+        // Prefill chunk pinned staging
+        int32_t*       pf_ids            = nullptr; // [pf_cap]
+        int64_t*       pf_pos            = nullptr; // [pf_cap]
+        int64_t*       pf_kv             = nullptr; // [pf_cap]
+        int32_t*       pf_treq           = nullptr; // [pf_cap]
+        int64_t*       pf_deltas         = nullptr; // [pf_cap]
+        int32_t*       pf_lora           = nullptr; // [pf_cap]
+        int32_t*       pf_qsl            = nullptr; // [2]
+        int32_t*       pf_slot_id        = nullptr; // [1]
+        int32_t*       pf_next_cslot     = nullptr; // [1]
+        int32_t*       pf_cur_seq_len    = nullptr; // [1]
+        int64_t*       pf_bridge_pos     = nullptr; // [1]
+        int64_t*       pf_bridge_kv      = nullptr; // [1]
+        int32_t*       pf_tok0           = nullptr; // [1]
+        float*         pf_tok0_lp        = nullptr; // [1]
+        int32_t*       pf_tok0_top_ids   = nullptr; // [max_top_logprobs]
+        float*         pf_tok0_top_vals  = nullptr; // [max_top_logprobs]
+        int64_t*       pf_seed_pos       = nullptr; // [1]
+        int64_t*       pf_seed_kv        = nullptr; // [1]
+        int64_t*       pf_rope_delta     = nullptr; // [1]
+        float*         pf_prompt_lp      = nullptr; // [max_dec]
+        int32_t*       pf_prompt_top_ids = nullptr; // [max_dec * max_top_logprobs]
+        float*         pf_prompt_top_vals = nullptr; // [max_dec * max_top_logprobs]
+
+        void init(int dev_id, int reqs_cap, int dec_toks_cap, int pf_toks_cap) {
+            destroy();
+            max_reqs = std::max(1, reqs_cap);
+            max_dec  = std::max(1, dec_toks_cap);
+            pf_cap   = std::max(1, pf_toks_cap);
+            const size_t n_reqs = static_cast<size_t>(max_reqs);
+            const size_t n_dec  = static_cast<size_t>(max_dec);
+            const size_t n_pf   = static_cast<size_t>(pf_cap);
+            const size_t n_top  = static_cast<size_t>(GpuContext::max_top_logprobs);
+
+            size_t off = 0;
+            auto plan = [&](size_t bytes) -> size_t {
+                const size_t cur = align_up_64(off);
+                off = cur + align_up_64(bytes);
+                return cur;
+            };
+
+            size_t o_dec_rslots[2], o_dec_ids[2], o_dec_pos[2], o_dec_kv[2],
+                   o_dec_treq[2], o_dec_deltas[2], o_dec_mtp_deltas[2], o_dec_lora[2];
+            for (int b = 0; b < 2; ++b) {
+                o_dec_rslots[b]     = plan(n_reqs * sizeof(int32_t));
+                o_dec_ids[b]        = plan(n_dec  * sizeof(int32_t));
+                o_dec_pos[b]        = plan(n_dec  * sizeof(int64_t));
+                o_dec_kv[b]         = plan(n_dec  * sizeof(int64_t));
+                o_dec_treq[b]       = plan(n_dec  * sizeof(int32_t));
+                o_dec_deltas[b]     = plan(n_dec  * sizeof(int64_t));
+                o_dec_mtp_deltas[b] = plan(n_reqs * sizeof(int64_t));
+                o_dec_lora[b]       = plan(n_dec  * sizeof(int32_t));
+            }
+            const size_t o_zero64        = plan(sizeof(uint64_t));
+            const size_t o_dec_drafts    = plan(n_reqs * static_cast<size_t>(kMaxSpecK) * sizeof(int32_t));
+            const size_t o_dec_chosen_lp = plan(n_dec * sizeof(float));
+            const size_t o_dec_top_ids   = plan(n_dec * n_top * sizeof(int32_t));
+            const size_t o_dec_top_vals  = plan(n_dec * n_top * sizeof(float));
+            const size_t o_slot_cslot    = plan(n_reqs * sizeof(int32_t));
+            const size_t o_slot_seqlen   = plan(n_reqs * sizeof(int32_t));
+
+            const size_t o_pf_ids            = plan(n_pf * sizeof(int32_t));
+            const size_t o_pf_pos            = plan(n_pf * sizeof(int64_t));
+            const size_t o_pf_kv             = plan(n_pf * sizeof(int64_t));
+            const size_t o_pf_treq           = plan(n_pf * sizeof(int32_t));
+            const size_t o_pf_deltas         = plan(n_pf * sizeof(int64_t));
+            const size_t o_pf_lora           = plan(n_pf * sizeof(int32_t));
+            const size_t o_pf_qsl            = plan(2ULL * sizeof(int32_t));
+            const size_t o_pf_slot_id        = plan(sizeof(int32_t));
+            const size_t o_pf_next_cslot     = plan(sizeof(int32_t));
+            const size_t o_pf_cur_seq_len    = plan(sizeof(int32_t));
+            const size_t o_pf_bridge_pos     = plan(sizeof(int64_t));
+            const size_t o_pf_bridge_kv      = plan(sizeof(int64_t));
+            const size_t o_pf_tok0           = plan(sizeof(int32_t));
+            const size_t o_pf_tok0_lp        = plan(sizeof(float));
+            const size_t o_pf_tok0_top_ids   = plan(n_top * sizeof(int32_t));
+            const size_t o_pf_tok0_top_vals  = plan(n_top * sizeof(float));
+            const size_t o_pf_seed_pos       = plan(sizeof(int64_t));
+            const size_t o_pf_seed_kv        = plan(sizeof(int64_t));
+            const size_t o_pf_rope_delta     = plan(sizeof(int64_t));
+            const size_t o_pf_prompt_lp      = plan(n_dec * sizeof(float));
+            const size_t o_pf_prompt_top_ids = plan(n_dec * n_top * sizeof(int32_t));
+            const size_t o_pf_prompt_top_vals = plan(n_dec * n_top * sizeof(float));
+
+            uint8_t* base = nullptr;
+            (void)hipSetDevice(dev_id);
+            if (hipHostMalloc(&raw_pinned, off, hipHostMallocDefault) == hipSuccess && raw_pinned) {
+                is_pinned = true;
+                base = static_cast<uint8_t*>(raw_pinned);
+            } else {
+                raw_pinned = nullptr;
+                is_pinned  = false;
+                fallback_mem.assign(off + 64ULL, 0u);
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(fallback_mem.data());
+                const uintptr_t aligned = (addr + 63ULL) & ~static_cast<uintptr_t>(63ULL);
+                base = reinterpret_cast<uint8_t*>(aligned);
+            }
+            std::memset(base, 0, off);
+
+            auto at = [&](size_t o) -> void* { return base + o; };
+            for (int b = 0; b < 2; ++b) {
+                dec[b].rslots     = static_cast<int32_t*>(at(o_dec_rslots[b]));
+                dec[b].ids        = static_cast<int32_t*>(at(o_dec_ids[b]));
+                dec[b].pos        = static_cast<int64_t*>(at(o_dec_pos[b]));
+                dec[b].kv         = static_cast<int64_t*>(at(o_dec_kv[b]));
+                dec[b].treq       = static_cast<int32_t*>(at(o_dec_treq[b]));
+                dec[b].deltas     = static_cast<int64_t*>(at(o_dec_deltas[b]));
+                dec[b].mtp_deltas = static_cast<int64_t*>(at(o_dec_mtp_deltas[b]));
+                dec[b].lora       = static_cast<int32_t*>(at(o_dec_lora[b]));
+            }
+            zero64             = static_cast<uint64_t*>(at(o_zero64));
+            *zero64            = 0ULL;
+            dec_drafts         = static_cast<int32_t*>(at(o_dec_drafts));
+            dec_chosen_lp      = static_cast<float*>(at(o_dec_chosen_lp));
+            dec_top_ids        = static_cast<int32_t*>(at(o_dec_top_ids));
+            dec_top_vals       = static_cast<float*>(at(o_dec_top_vals));
+            slot_cslot         = static_cast<int32_t*>(at(o_slot_cslot));
+            slot_seqlen        = static_cast<int32_t*>(at(o_slot_seqlen));
+
+            pf_ids             = static_cast<int32_t*>(at(o_pf_ids));
+            pf_pos             = static_cast<int64_t*>(at(o_pf_pos));
+            pf_kv              = static_cast<int64_t*>(at(o_pf_kv));
+            pf_treq            = static_cast<int32_t*>(at(o_pf_treq));
+            pf_deltas          = static_cast<int64_t*>(at(o_pf_deltas));
+            pf_lora            = static_cast<int32_t*>(at(o_pf_lora));
+            pf_qsl             = static_cast<int32_t*>(at(o_pf_qsl));
+            pf_slot_id         = static_cast<int32_t*>(at(o_pf_slot_id));
+            pf_next_cslot      = static_cast<int32_t*>(at(o_pf_next_cslot));
+            pf_cur_seq_len     = static_cast<int32_t*>(at(o_pf_cur_seq_len));
+            pf_bridge_pos      = static_cast<int64_t*>(at(o_pf_bridge_pos));
+            pf_bridge_kv       = static_cast<int64_t*>(at(o_pf_bridge_kv));
+            pf_tok0            = static_cast<int32_t*>(at(o_pf_tok0));
+            pf_tok0_lp         = static_cast<float*>(at(o_pf_tok0_lp));
+            pf_tok0_top_ids    = static_cast<int32_t*>(at(o_pf_tok0_top_ids));
+            pf_tok0_top_vals   = static_cast<float*>(at(o_pf_tok0_top_vals));
+            pf_seed_pos        = static_cast<int64_t*>(at(o_pf_seed_pos));
+            pf_seed_kv         = static_cast<int64_t*>(at(o_pf_seed_kv));
+            pf_rope_delta      = static_cast<int64_t*>(at(o_pf_rope_delta));
+            pf_prompt_lp       = static_cast<float*>(at(o_pf_prompt_lp));
+            pf_prompt_top_ids  = static_cast<int32_t*>(at(o_pf_prompt_top_ids));
+            pf_prompt_top_vals = static_cast<float*>(at(o_pf_prompt_top_vals));
+        }
+
+        void destroy() {
+            if (is_pinned && raw_pinned) {
+                (void)hipHostFree(raw_pinned);
+            }
+            raw_pinned = nullptr;
+            is_pinned  = false;
+            fallback_mem.clear();
+        }
+    };
+
     SybilaEngine&           eng;
     std::mutex              mu;
     std::condition_variable cv;
     std::deque<PendingJob>  waiting;
+    std::atomic<size_t>     waiting_count{0};
     std::vector<ActiveSlot> slots;
     std::atomic<bool>       running{false};
     std::atomic<bool>       stop_req{false};
@@ -209,6 +413,42 @@ struct SybilaEngine::SchedulerImpl {
     int                     mm_rr_cursor = 0; // Round-robin multimodal prefill cursor (Audit Q10!)
     uint64_t                next_submit_seq = 1ULL;
     uint64_t                next_admit_seq  = 1ULL;
+
+    // Pinned host staging + reusable scratch vectors (0 per-step heap alloc on hot decode loop!)
+    PinnedStepStaging                          staging_;
+    int                                        dec_stage_idx_ = 0;
+    std::vector<int>                           dec_slots_buf_;
+    std::vector<int>                           pf_slots_buf_;
+    std::vector<int>                           mm_slots_buf_;
+    std::vector<ActiveDecodeSlotInfo>          d_infos_buf_;
+    std::vector<grammar::BatchSlotSpecInput>   g_inputs_buf_;
+    std::vector<scheduler_policy::WaitingJobMeta> waiting_metas_buf_;
+    std::vector<scheduler_policy::ActiveSlotMeta> preempt_metas_buf_;
+    std::vector<int>                           ngram_proposed_buf_;
+    std::vector<std::array<int32_t, kMaxSpecK>> ngram_drafts_buf_;
+    std::vector<int>                           pre_mapped_toks_buf_;
+
+    // Track-A cross-stream GPU-side ordering events (0 host sync when Track-A active; unused when off!)
+    hipEvent_t main_to_dec_ev_[kMaxTp] = {};
+    hipEvent_t dec_to_main_ev_[kMaxTp] = {};
+    bool       track_a_events_created_ = false;
+    bool       main_stream_dirty_      = false;
+    bool       dec_stream_dirty_       = false;
+
+    // GPU-resident decode step metadata cache (skips redundant H2D uploads & D2H draft syncs!)
+    bool                  gpu_step_meta_ready_ = false;
+    std::vector<int>      gpu_meta_slots_;
+    std::vector<uint64_t> gpu_meta_admit_seqs_;
+    std::vector<int>      gpu_meta_mapped_toks_;
+    int                   gpu_meta_k_          = 0;
+    bool                  gpu_meta_mrope_      = false;
+    bool                  gpu_meta_lora_       = false;
+    uint64_t              gpu_ring_seq_        = 0ULL;
+
+    bool                  gpu_drafts_valid_    = false;
+    std::vector<int>      gpu_draft_slots_;
+    std::vector<uint64_t> gpu_draft_admit_seqs_;
+    int                   gpu_draft_k_         = 0;
 
     // Telemetry counters
     std::atomic<uint64_t> total_requests{0};
@@ -222,13 +462,173 @@ struct SybilaEngine::SchedulerImpl {
     std::atomic<uint64_t> step_count{0};
 
     explicit SchedulerImpl(SybilaEngine& e) : eng(e) {
-        slots.resize(static_cast<size_t>(eng.ctx_.cfg.max_batch_size));
-        for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
+        const int max_reqs = std::max(1, eng.ctx_.cfg.max_batch_size);
+        slots.resize(static_cast<size_t>(max_reqs));
+        for (int i = 0; i < max_reqs; ++i) {
             slots[static_cast<size_t>(i)].reset(i);
+        }
+
+        const int root = eng.ctx_.last_stage_root();
+        const int max_dec = std::max(max_reqs * (kMaxSpecK + 1), eng.ctx_.arena[root].max_dec_toks);
+        const int max_pf  = std::max(max_dec, eng.ctx_.arena[0].max_toks);
+        staging_.init(eng.ctx_.cfg.device_ids[static_cast<size_t>(root)], max_reqs, max_dec, max_pf);
+
+        dec_slots_buf_.reserve(static_cast<size_t>(max_reqs));
+        pf_slots_buf_.reserve(static_cast<size_t>(max_reqs));
+        mm_slots_buf_.reserve(static_cast<size_t>(max_reqs));
+        d_infos_buf_.reserve(static_cast<size_t>(max_reqs));
+        g_inputs_buf_.reserve(static_cast<size_t>(max_reqs));
+        waiting_metas_buf_.reserve(64);
+        preempt_metas_buf_.reserve(static_cast<size_t>(max_reqs));
+        ngram_proposed_buf_.reserve(static_cast<size_t>(max_reqs));
+        ngram_drafts_buf_.reserve(static_cast<size_t>(max_reqs));
+        pre_mapped_toks_buf_.reserve(static_cast<size_t>(max_reqs));
+        gpu_meta_slots_.reserve(static_cast<size_t>(max_reqs));
+        gpu_meta_admit_seqs_.reserve(static_cast<size_t>(max_reqs));
+        gpu_meta_mapped_toks_.assign(static_cast<size_t>(max_reqs), 0);
+        gpu_draft_slots_.reserve(static_cast<size_t>(max_reqs));
+        gpu_draft_admit_seqs_.reserve(static_cast<size_t>(max_reqs));
+
+        if (eng.ctx_.track_a_streams_ready) {
+            eng.ctx_.parallel_for_ranks([&](int rank) {
+                (void)hipEventCreateWithFlags(&main_to_dec_ev_[rank], hipEventDisableTiming);
+                (void)hipEventCreateWithFlags(&dec_to_main_ev_[rank], hipEventDisableTiming);
+            });
+            track_a_events_created_ = true;
         }
     }
 
-    ~SchedulerImpl() { stop(); }
+    ~SchedulerImpl() {
+        stop();
+        if (track_a_events_created_) {
+            eng.ctx_.parallel_for_ranks([&](int rank) {
+                if (main_to_dec_ev_[rank]) {
+                    (void)hipEventDestroy(main_to_dec_ev_[rank]);
+                    main_to_dec_ev_[rank] = nullptr;
+                }
+                if (dec_to_main_ev_[rank]) {
+                    (void)hipEventDestroy(dec_to_main_ev_[rank]);
+                    dec_to_main_ev_[rank] = nullptr;
+                }
+            });
+            track_a_events_created_ = false;
+        }
+        staging_.destroy();
+    }
+
+    void reset_gpu_decode_tracking() noexcept {
+        gpu_step_meta_ready_ = false;
+        gpu_drafts_valid_    = false;
+        gpu_ring_seq_        = 0ULL;
+        main_stream_dirty_   = false;
+        dec_stream_dirty_    = false;
+    }
+
+    // Pure GPU-side cross-stream barriers when Track-A CU-masked decode streams are active (0 host sync!).
+    void gpu_order_dec_after_main() {
+        if (!track_a_events_created_ ||
+            !(eng.ctx_.cfg.enable_track_a_cumask && eng.ctx_.track_a_streams_ready)) {
+            return;
+        }
+        eng.ctx_.parallel_for_ranks([&](int rank) {
+            const hipStream_t m_st = eng.ctx_.main_streams[rank];
+            const hipStream_t d_st = eng.ctx_.decode_stream(rank, true);
+            if (m_st && d_st && m_st != d_st && main_to_dec_ev_[rank]) {
+                (void)hipEventRecord(main_to_dec_ev_[rank], m_st);
+                (void)hipStreamWaitEvent(d_st, main_to_dec_ev_[rank], 0);
+            }
+        });
+    }
+
+    void gpu_order_main_after_dec() {
+        if (!track_a_events_created_ ||
+            !(eng.ctx_.cfg.enable_track_a_cumask && eng.ctx_.track_a_streams_ready)) {
+            return;
+        }
+        eng.ctx_.parallel_for_ranks([&](int rank) {
+            const hipStream_t m_st = eng.ctx_.main_streams[rank];
+            const hipStream_t d_st = eng.ctx_.decode_stream(rank, true);
+            if (m_st && d_st && m_st != d_st && dec_to_main_ev_[rank]) {
+                (void)hipEventRecord(dec_to_main_ev_[rank], d_st);
+                (void)hipStreamWaitEvent(m_st, dec_to_main_ev_[rank], 0);
+            }
+        });
+    }
+
+    void sync_upload_block_tables(bool& bt_dirty) {
+        if (!bt_dirty) return;
+        if (dec_stream_dirty_) {
+            gpu_order_main_after_dec();
+            dec_stream_dirty_ = false;
+        }
+        eng.upload_block_tables();
+        bt_dirty = false;
+        main_stream_dirty_ = true;
+    }
+
+    // Lazily read back GPU-resident `draft_tokens` into host `ActiveSlot::pending_drafts` ONLY when
+    // batch composition changes, prefill/preemption clobbers arena, or CPU grammar needs them!
+    void flush_pending_gpu_drafts_to_host() {
+        if (!gpu_drafts_valid_) return;
+        gpu_drafts_valid_ = false;
+        if (gpu_draft_k_ <= 0 || gpu_draft_slots_.empty()) return;
+
+        bool any_alive = false;
+        const size_t n_prev = gpu_draft_slots_.size();
+        for (size_t r = 0; r < n_prev; ++r) {
+            const int sid = gpu_draft_slots_[r];
+            if (sid >= 0 && sid < static_cast<int>(slots.size())) {
+                const auto& sl = slots[static_cast<size_t>(sid)];
+                if (sl.state == SlotState::kDecode && sl.admit_seq == gpu_draft_admit_seqs_[r]) {
+                    any_alive = true;
+                    break;
+                }
+            }
+        }
+        if (!any_alive) return;
+
+        const int root = eng.ctx_.last_stage_root();
+        const bool use_dec_st = eng.ctx_.cfg.enable_track_a_cumask && eng.ctx_.track_a_streams_ready;
+        const hipStream_t dec_st0 = eng.ctx_.decode_stream(root, use_dec_st);
+        const size_t count = n_prev * static_cast<size_t>(gpu_draft_k_);
+        (void)hipSetDevice(eng.ctx_.cfg.device_ids[static_cast<size_t>(root)]);
+        (void)hipMemcpyAsync(staging_.dec_drafts, eng.ctx_.arena[root].draft_tokens,
+                             count * sizeof(int32_t), hipMemcpyDeviceToHost, dec_st0);
+        (void)hipStreamSynchronize(dec_st0);
+
+        for (size_t r = 0; r < n_prev; ++r) {
+            const int sid = gpu_draft_slots_[r];
+            if (sid < 0 || sid >= static_cast<int>(slots.size())) continue;
+            auto& sl = slots[static_cast<size_t>(sid)];
+            if (sl.state == SlotState::kDecode && sl.admit_seq == gpu_draft_admit_seqs_[r]) {
+                for (int dk = 0; dk < gpu_draft_k_; ++dk) {
+                    sl.pending_drafts[dk] =
+                        staging_.dec_drafts[r * static_cast<size_t>(gpu_draft_k_) + static_cast<size_t>(dk)];
+                }
+                sl.drafts_ready       = true;
+                sl.num_pending_drafts = gpu_draft_k_;
+            }
+        }
+    }
+
+    void invalidate_gpu_decode_cache(bool sync_drafts) {
+        if (sync_drafts) {
+            flush_pending_gpu_drafts_to_host();
+        } else {
+            gpu_drafts_valid_ = false;
+        }
+        gpu_step_meta_ready_ = false;
+    }
+
+    bool batch_identity_matches(const std::vector<int>& dec_slots) const noexcept {
+        if (dec_slots.size() != gpu_meta_slots_.size()) return false;
+        for (size_t r = 0; r < dec_slots.size(); ++r) {
+            const int sid = dec_slots[r];
+            if (sid != gpu_meta_slots_[r]) return false;
+            if (slots[static_cast<size_t>(sid)].admit_seq != gpu_meta_admit_seqs_[r]) return false;
+        }
+        return true;
+    }
 
     bool is_running() const noexcept {
         return running.load(std::memory_order_acquire);
@@ -237,6 +637,7 @@ struct SybilaEngine::SchedulerImpl {
     void start() {
         bool expected = false;
         if (!running.compare_exchange_strong(expected, true)) return;
+        reset_gpu_decode_tracking();
         stop_req.store(false, std::memory_order_release);
         drain_req.store(false, std::memory_order_release);
         worker = std::thread(&SchedulerImpl::loop, this);
@@ -273,6 +674,7 @@ struct SybilaEngine::SchedulerImpl {
         for (auto it = sl.deferred_siblings.rbegin(); it != sl.deferred_siblings.rend(); ++it) {
             waiting.push_front(std::move(*it));
         }
+        waiting_count.store(waiting.size(), std::memory_order_release);
         sl.deferred_siblings.clear();
         cv.notify_all();
     }
@@ -287,6 +689,7 @@ struct SybilaEngine::SchedulerImpl {
         cv.notify_all();
         if (worker.joinable()) worker.join();
         running.store(false, std::memory_order_release);
+        reset_gpu_decode_tracking();
 
         // Drain any unstarted waiting jobs cleanly on shutdown
         std::lock_guard<std::mutex> lk(mu);
@@ -295,6 +698,7 @@ struct SybilaEngine::SchedulerImpl {
             waiting.pop_front();
             cancel_pending_job(j, FinishReason::kAborted);
         }
+        waiting_count.store(0, std::memory_order_release);
     }
 
     void drain_and_stop() {
@@ -307,6 +711,7 @@ struct SybilaEngine::SchedulerImpl {
         if (worker.joinable()) worker.join();
         running.store(false, std::memory_order_release);
         drain_req.store(false, std::memory_order_release);
+        reset_gpu_decode_tracking();
     }
 
     static bool emit_token_cb(const ActiveSlot& sl, int32_t tok, const TokenLogprobInfo* lp) {
@@ -354,6 +759,7 @@ struct SybilaEngine::SchedulerImpl {
                 job.count_prompt_tokens   = true;
                 job.report_request_finish = true;
                 waiting.push_back(std::move(job));
+                waiting_count.store(waiting.size(), std::memory_order_release);
                 total_requests.fetch_add(1, std::memory_order_relaxed);
                 eng.metrics_reg_.inc_request_started(0);
             }
@@ -423,6 +829,7 @@ struct SybilaEngine::SchedulerImpl {
                 sj.submit_seq = next_submit_seq++;
             }
             waiting.push_back(std::move(root_job));
+            waiting_count.store(waiting.size(), std::memory_order_release);
             total_requests.fetch_add(1, std::memory_order_relaxed);
             eng.metrics_reg_.inc_request_started(0);
         }
@@ -555,6 +962,13 @@ struct SybilaEngine::SchedulerImpl {
         return false;
     }
 
+    bool has_active_prefill_slots() const noexcept {
+        for (const auto& sl : slots) {
+            if (sl.state == SlotState::kPrefill) return true;
+        }
+        return false;
+    }
+
     // Attempt to trigger grammar Jump-Forward immediately after accepting a token on `sl`.
     // Returns true if Jump-Forward either finished the slot OR transitioned it to kPrefill continue!
     bool maybe_trigger_jump_forward(ActiveSlot& sl, bool& bt_dirty) {
@@ -609,7 +1023,9 @@ struct SybilaEngine::SchedulerImpl {
             sl.res.output_logprobs.resize(1);
         }
         if (sl.sampling.has_penalties()) {
+            gpu_order_main_after_dec();
             eng.commit_tokens_to_penalties(sl.slot_id, verified);
+            main_stream_dirty_ = true;
         }
         if (ngram_spec_active()) {
             eng.ngram_drafter_.append_tokens(sl.slot_id, verified.data(), M);
@@ -659,8 +1075,7 @@ struct SybilaEngine::SchedulerImpl {
     // Preempt the lowest-priority (tie-broken by most recently admitted) OTHER active slot
     // to free KV blocks for `requester_slot`. Returns victim slot_id >= 0, or -1 if none.
     int preempt_victim_for(int requester_slot, bool& bt_dirty) {
-        std::vector<scheduler_policy::ActiveSlotMeta> metas;
-        metas.reserve(slots.size());
+        preempt_metas_buf_.clear();
         for (const auto& s : slots) {
             if (s.state == SlotState::kFree) continue;
             scheduler_policy::ActiveSlotMeta m;
@@ -668,10 +1083,13 @@ struct SybilaEngine::SchedulerImpl {
             m.priority  = s.priority;
             m.is_decode = (s.state == SlotState::kDecode);
             m.admit_seq = s.admit_seq;
-            metas.push_back(m);
+            preempt_metas_buf_.push_back(m);
         }
-        const int victim_id = scheduler_policy::select_preemption_victim(metas, requester_slot);
+        const int victim_id = scheduler_policy::select_preemption_victim(preempt_metas_buf_, requester_slot);
         if (victim_id < 0) return -1;
+
+        // Flush GPU-resident drafts of surviving decode slots BEFORE synchronizing/preempting!
+        invalidate_gpu_decode_cache(/*sync_drafts=*/true);
 
         auto& v = slots[static_cast<size_t>(victim_id)];
 
@@ -682,6 +1100,7 @@ struct SybilaEngine::SchedulerImpl {
                 (void)hipStreamSynchronize(eng.ctx_.main_dec_streams[rank]);
             }
         });
+        dec_stream_dirty_ = false;
 
         // Build full recompute token sequence [orig_prompt || already_generated] BEFORE freeing!
         static const std::vector<int32_t> kEmptyToks;
@@ -796,11 +1215,16 @@ struct SybilaEngine::SchedulerImpl {
         {
             std::lock_guard<std::mutex> lk(mu);
             waiting.push_front(std::move(pj));
+            waiting_count.store(waiting.size(), std::memory_order_release);
         }
+        main_stream_dirty_ = true;
         return victim_id;
     }
 
     void admit_waiting_jobs(bool& bt_dirty) {
+        // Zero-lock fast exit on steady-state decode when waiting queue is empty!
+        if (waiting_count.load(std::memory_order_acquire) == 0) return;
+
         const int K = eng.ctx_.cfg.spec_k;
         const auto& caps = eng.arch_->capabilities();
 
@@ -820,11 +1244,13 @@ struct SybilaEngine::SchedulerImpl {
             double wait_sec = 0.0;
             {
                 std::lock_guard<std::mutex> lk(mu);
-                if (waiting.empty()) break;
+                if (waiting.empty()) {
+                    waiting_count.store(0, std::memory_order_release);
+                    break;
+                }
 
                 const auto now = std::chrono::steady_clock::now();
-                std::vector<scheduler_policy::WaitingJobMeta> metas;
-                metas.reserve(waiting.size());
+                waiting_metas_buf_.clear();
                 for (const auto& wj : waiting) {
                     scheduler_policy::WaitingJobMeta m;
                     m.base_priority = wj.req.priority;
@@ -832,9 +1258,9 @@ struct SybilaEngine::SchedulerImpl {
                     m.wait_seconds  = std::chrono::duration<double>(now - wj.t_submit).count();
                     m.is_preempted  = wj.is_preempted;
                     m.submit_seq    = wj.submit_seq;
-                    metas.push_back(m);
+                    waiting_metas_buf_.push_back(m);
                 }
-                const size_t pick_idx = scheduler_policy::pick_next_waiting_index(metas);
+                const size_t pick_idx = scheduler_policy::pick_next_waiting_index(waiting_metas_buf_);
                 const auto& cand      = waiting[pick_idx];
                 const auto& cand_req  = cand.req;
                 const int P = std::max(1, std::min(static_cast<int>(cand_req.prompt.size()),
@@ -847,6 +1273,7 @@ struct SybilaEngine::SchedulerImpl {
                     if (cand_lora_uid == 0ULL) {
                         PendingJob bad = std::move(waiting[pick_idx]);
                         waiting.erase(waiting.begin() + static_cast<std::ptrdiff_t>(pick_idx));
+                        waiting_count.store(waiting.size(), std::memory_order_release);
                         cancel_pending_job(bad, FinishReason::kError);
                         continue;
                     }
@@ -877,6 +1304,7 @@ struct SybilaEngine::SchedulerImpl {
                     if (count_active_slots() == 0) {
                         PendingJob bad = std::move(waiting[pick_idx]);
                         waiting.erase(waiting.begin() + static_cast<std::ptrdiff_t>(pick_idx));
+                        waiting_count.store(waiting.size(), std::memory_order_release);
                         cancel_pending_job(bad, FinishReason::kError);
                         continue;
                     }
@@ -884,9 +1312,10 @@ struct SybilaEngine::SchedulerImpl {
                     break;
                 }
 
-                wait_sec = metas[pick_idx].wait_seconds;
+                wait_sec = waiting_metas_buf_[pick_idx].wait_seconds;
                 job = std::move(waiting[pick_idx]);
                 waiting.erase(waiting.begin() + static_cast<std::ptrdiff_t>(pick_idx));
+                waiting_count.store(waiting.size(), std::memory_order_release);
                 have_job = true;
             }
             if (!have_job) break;
@@ -1094,12 +1523,19 @@ struct SybilaEngine::SchedulerImpl {
             if (sl.sampling.has_penalties()) {
                 eng.populate_prompt_seen_bits(free_slot, sl.orig_prompt);
                 if (sl.is_resumed_preemption && !sl.res.output_tokens.empty() && !sl.res.output_tokens[0].empty()) {
+                    // commit_tokens_to_penalties writes ar.step_req_slots on root -> flush decode cache first!
+                    invalidate_gpu_decode_cache(/*sync_drafts=*/true);
+                    if (dec_stream_dirty_) {
+                        gpu_order_main_after_dec();
+                        dec_stream_dirty_ = false;
+                    }
                     eng.commit_tokens_to_penalties(free_slot, sl.res.output_tokens[0]);
                 }
             }
             eng.upload_slot_sampling_desc(free_slot, sl.sampling, sl.effective_seed, sl.rng_step);
             eng.upload_slot_logit_bias(free_slot, sl.sampling.logit_bias);
             eng.reset_slot_bitmask(free_slot, /*use_dec_stream=*/false);
+            main_stream_dirty_ = true;
 
             // Reset / seed Adaptive Sliding-K & Prompt Lookup N-gram drafter for this slot
             if (eng.ctx_.cfg.enable_sliding_k) {
@@ -1115,29 +1551,34 @@ struct SybilaEngine::SchedulerImpl {
 
     // Run 1 chunk of prefill (or Jump-Forward continue chunk) for one slot
     void step_one_prefill(bool& bt_dirty) {
-        std::vector<int> pf_slots;
-        std::vector<int> mm_slots;
+        pf_slots_buf_.clear();
+        mm_slots_buf_.clear();
         for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
             if (slots[static_cast<size_t>(i)].state == SlotState::kPrefill) {
-                pf_slots.push_back(i);
+                pf_slots_buf_.push_back(i);
                 if (slots[static_cast<size_t>(i)].is_mm && !slots[static_cast<size_t>(i)].is_jf_continue) {
-                    mm_slots.push_back(i);
+                    mm_slots_buf_.push_back(i);
                 }
             }
         }
-        if (pf_slots.empty()) return;
+        if (pf_slots_buf_.empty()) return;
 
-        int chosen = pf_slots[0];
-        if (!mm_slots.empty()) {
-            chosen = mm_slots[static_cast<size_t>(mm_rr_cursor % static_cast<int>(mm_slots.size()))];
+        // Prefill overwrites shared arena step_* and potentially draft_tokens -> flush pending
+        // GPU drafts cleanly and order main_streams after any prior Track-A decode stream!
+        invalidate_gpu_decode_cache(/*sync_drafts=*/true);
+        if (dec_stream_dirty_) {
+            gpu_order_main_after_dec();
+            dec_stream_dirty_ = false;
+        }
+
+        int chosen = pf_slots_buf_[0];
+        if (!mm_slots_buf_.empty()) {
+            chosen = mm_slots_buf_[static_cast<size_t>(mm_rr_cursor % static_cast<int>(mm_slots_buf_.size()))];
             mm_rr_cursor = (mm_rr_cursor + 1) & 0x7FFFFFFF;
         }
 
         auto& sl = slots[static_cast<size_t>(chosen)];
-        if (bt_dirty) {
-            eng.upload_block_tables();
-            bt_dirty = false;
-        }
+        sync_upload_block_tables(bt_dirty);
 
         const int root   = eng.ctx_.last_stage_root();
         const int last_s = eng.ctx_.pp_size - 1;
@@ -1153,10 +1594,10 @@ struct SybilaEngine::SchedulerImpl {
         int eff_chunk_size = eng.ctx_.cfg.prefill_chunk_size;
         if (any_decoding && eng.ctx_.cfg.adaptive_prefill_chunk) {
             // Sarathi dimensionless TBT-calibrated token budget (0 overhead when !any_decoding!)
-            std::vector<ActiveDecodeSlotInfo> d_infos;
+            d_infos_buf_.clear();
             for (const auto& s : slots) {
                 if (s.state == SlotState::kDecode) {
-                    d_infos.push_back(ActiveDecodeSlotInfo{
+                    d_infos_buf_.push_back(ActiveDecodeSlotInfo{
                         s.slot_id, s.cur_seq_len,
                         (s.drafts_ready ? (s.num_pending_drafts + 1) : 1), s.priority
                     });
@@ -1182,7 +1623,7 @@ struct SybilaEngine::SchedulerImpl {
             rcaps.max_dec_toks             = eng.ctx_.arena[root].max_dec_toks;
 
             const MixedStepPlan mplan = eng.mixed_planner_.plan(
-                d_infos.data(), static_cast<int>(d_infos.size()), &p_info, 1, rcaps);
+                d_infos_buf_.data(), static_cast<int>(d_infos_buf_.size()), &p_info, 1, rcaps);
             if (mplan.prefill_chunk_len > 0) {
                 eff_chunk_size = mplan.prefill_chunk_len;
             }
@@ -1190,6 +1631,7 @@ struct SybilaEngine::SchedulerImpl {
             eff_chunk_size = scheduler_policy::compute_adaptive_prefill_chunk(
                 eng.ctx_.cfg.prefill_chunk_size, eng.ctx_.cfg.adaptive_prefill_chunk, any_decoding);
         }
+        eff_chunk_size = std::min(eff_chunk_size, staging_.pf_cap);
         if (want_prompt_lp) {
             // Cap <= min(511, max_dec_toks - 1) so full_logits_f32 fits all chunk rows + 1 backup row
             // AND DSV4.1 never triggers DecoderReplay L20 trimming (T > 768)!
@@ -1247,32 +1689,35 @@ struct SybilaEngine::SchedulerImpl {
             eng.update_slot_bitmask(sl.slot_id, sl.matcher, *sl.vocab_index, /*use_dec_stream=*/false);
         }
 
-        std::vector<int64_t> h_pos(static_cast<size_t>(clen));
-        std::vector<int64_t> h_kv(static_cast<size_t>(clen));
-        std::vector<int32_t> h_treq(static_cast<size_t>(clen), sl.slot_id);
-        std::vector<int64_t> h_deltas;
-        if (is_jf && sl.has_mrope) {
-            h_deltas.assign(static_cast<size_t>(clen), sl.rope_delta);
-        }
-        int32_t h_qsl[2] = {0, clen};
+        // Pack chunk metadata into pre-allocated pinned staging (zero heap alloc, 100% async DMA!)
+        std::memcpy(staging_.pf_ids, src_toks_ptr, static_cast<size_t>(clen) * sizeof(int32_t));
         for (int i = 0; i < clen; ++i) {
-            h_pos[static_cast<size_t>(i)] = static_cast<int64_t>(kv_start_pos + i);
-            h_kv[static_cast<size_t>(i)]  = eng.kv_pool_.phys_kv_slot(sl.slot_id, kv_start_pos + i);
+            staging_.pf_pos[i]  = static_cast<int64_t>(kv_start_pos + i);
+            staging_.pf_kv[i]   = eng.kv_pool_.phys_kv_slot(sl.slot_id, kv_start_pos + i);
+            staging_.pf_treq[i] = sl.slot_id;
         }
+        if (is_jf && sl.has_mrope) {
+            for (int i = 0; i < clen; ++i) staging_.pf_deltas[i] = sl.rope_delta;
+        }
+        staging_.pf_qsl[0] = 0;
+        staging_.pf_qsl[1] = clen;
+        *staging_.pf_slot_id = sl.slot_id;
 
         const int     pf_mode    = (kv_start_pos == 0) ? 1 : 2;
         // Exact match with gdp.hip / gdn.hip: dst_slot = (pf_mode == 1) ? 0 : ((base_slot == 0) ? 1 : 0)!
         const int32_t next_cslot = (pf_mode == 1) ? 0 : ((sl.committed_slot == 0) ? 1 : 0);
-        const int64_t bridge_pos = static_cast<int64_t>(kv_start_pos - 1);
-        const int64_t bridge_kv  = (kv_start_pos > 0) ? eng.kv_pool_.phys_kv_slot(sl.slot_id, kv_start_pos - 1) : -1;
+        *staging_.pf_next_cslot  = next_cslot;
+        *staging_.pf_cur_seq_len = sl.cur_seq_len;
+        *staging_.pf_bridge_pos  = static_cast<int64_t>(kv_start_pos - 1);
+        *staging_.pf_bridge_kv   =
+            (kv_start_pos > 0) ? eng.kv_pool_.phys_kv_slot(sl.slot_id, kv_start_pos - 1) : -1;
 
         const bool use_mm_chunk    = (!is_jf && sl.is_mm);
         const bool use_mrope_chunk = (!is_jf && sl.has_mrope);
         const bool use_delta_chunk = (is_jf && sl.has_mrope);
         const bool use_lora_chunk  = (sl.lora_slot_id >= 0);
-        std::vector<int32_t> h_lora_slots;
         if (use_lora_chunk) {
-            h_lora_slots.assign(static_cast<size_t>(clen), sl.lora_slot_id);
+            for (int i = 0; i < clen; ++i) staging_.pf_lora[i] = sl.lora_slot_id;
         }
         const int  top_k_lp        = std::clamp(sl.sampling.top_logprobs, 0, GpuContext::max_top_logprobs);
         const int  n_prompt_rows   = want_prompt_lp ? (is_last ? (clen - 1) : clen) : 0;
@@ -1280,16 +1725,18 @@ struct SybilaEngine::SchedulerImpl {
         auto upload_pf_meta = [&](int rank) {
             auto& ar = eng.ctx_.arena[rank];
             const hipStream_t st = eng.ctx_.main_streams[rank];
-            (void)hipMemcpyAsync(ar.step_input_ids, src_toks_ptr,
+            (void)hipMemcpyAsync(ar.step_input_ids, staging_.pf_ids,
                                  static_cast<size_t>(clen) * sizeof(int32_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_positions, h_pos.data(),
+            (void)hipMemcpyAsync(ar.step_positions, staging_.pf_pos,
                                  static_cast<size_t>(clen) * sizeof(int64_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_kv_slots, h_kv.data(),
+            (void)hipMemcpyAsync(ar.step_kv_slots, staging_.pf_kv,
                                  static_cast<size_t>(clen) * sizeof(int64_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_tok_req_slot, h_treq.data(),
+            (void)hipMemcpyAsync(ar.step_tok_req_slot, staging_.pf_treq,
                                  static_cast<size_t>(clen) * sizeof(int32_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_req_slots, &sl.slot_id, sizeof(int32_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_q_start_loc, h_qsl, 2 * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(ar.step_req_slots, staging_.pf_slot_id,
+                                 sizeof(int32_t), hipMemcpyHostToDevice, st);
+            (void)hipMemcpyAsync(ar.step_q_start_loc, staging_.pf_qsl,
+                                 2 * sizeof(int32_t), hipMemcpyHostToDevice, st);
             if (use_mm_chunk) {
                 (void)hipMemcpyAsync(ar.vis_embeds, sl.mm.visual_embeds_bf16.data(),
                                      sl.mm.visual_embeds_bf16.size() * sizeof(uint16_t),
@@ -1303,11 +1750,11 @@ struct SybilaEngine::SchedulerImpl {
                                          hipMemcpyHostToDevice, st);
                 }
             } else if (use_delta_chunk) {
-                (void)hipMemcpyAsync(ar.step_rope_delta_dev, h_deltas.data(),
+                (void)hipMemcpyAsync(ar.step_rope_delta_dev, staging_.pf_deltas,
                                      static_cast<size_t>(clen) * sizeof(int64_t), hipMemcpyHostToDevice, st);
             }
             if (use_lora_chunk) {
-                eng.lora_mgr_.upload_step_token_slots(rank, h_lora_slots.data(), clen, st);
+                eng.lora_mgr_.upload_step_token_slots(rank, staging_.pf_lora, clen, st);
             }
         };
 
@@ -1401,7 +1848,7 @@ struct SybilaEngine::SchedulerImpl {
             if (do_dspark) {
                 if (is_last) {
                     (void)hipMemcpyAsync(eng.arch_->req_seq_lens_dev(rank) + sl.slot_id,
-                                         &sl.cur_seq_len, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                                         staging_.pf_cur_seq_len, sizeof(int32_t), hipMemcpyHostToDevice, st);
                 }
                 MtpForwardArgs dargs{};
                 dargs.num_reqs                = 1;
@@ -1428,11 +1875,11 @@ struct SybilaEngine::SchedulerImpl {
                     static_cast<const uint8_t*>(ar.prefill_prev_h) +
                     static_cast<size_t>(sl.slot_id) * static_cast<size_t>(state_dim) * sizeof(uint16_t);
                 if (kv_start_pos > 0) {
-                    (void)hipMemcpyAsync(ar.mtp_ext_ids, src_toks_ptr,
+                    (void)hipMemcpyAsync(ar.mtp_ext_ids, staging_.pf_ids,
                                          sizeof(int32_t), hipMemcpyHostToDevice, st);
-                    (void)hipMemcpyAsync(ar.mtp_ext_pos, &bridge_pos,
+                    (void)hipMemcpyAsync(ar.mtp_ext_pos, staging_.pf_bridge_pos,
                                          sizeof(int64_t), hipMemcpyHostToDevice, st);
-                    (void)hipMemcpyAsync(ar.mtp_ext_kv_slots, &bridge_kv,
+                    (void)hipMemcpyAsync(ar.mtp_ext_kv_slots, staging_.pf_bridge_kv,
                                          sizeof(int64_t), hipMemcpyHostToDevice, st);
                     if (use_mm_chunk) {
                         (void)hipMemcpyAsync(ar.vis_map, sl.mm.vis_map.data() + src_off,
@@ -1463,7 +1910,7 @@ struct SybilaEngine::SchedulerImpl {
                 }
                 if (clen > 1) {
                     const int mtp_cnt = clen - 1;
-                    (void)hipMemcpyAsync(ar.mtp_ext_ids, src_toks_ptr + 1,
+                    (void)hipMemcpyAsync(ar.mtp_ext_ids, staging_.pf_ids + 1,
                                          static_cast<size_t>(mtp_cnt) * sizeof(int32_t),
                                          hipMemcpyHostToDevice, st);
                     if (use_mm_chunk) {
@@ -1508,8 +1955,8 @@ struct SybilaEngine::SchedulerImpl {
         };
 
         if (eng.arch_->needs_host_step_prep()) {
-            eng.arch_->prepare_host_step(eng.ctx_, src_toks_ptr,
-                                         h_pos.data(), h_treq.data(), clen, /*use_dec_streams=*/false);
+            eng.arch_->prepare_host_step(eng.ctx_, staging_.pf_ids,
+                                         staging_.pf_pos, staging_.pf_treq, clen, /*use_dec_streams=*/false);
         }
 
         const bool run_lm_this_chunk = want_prompt_lp || is_last;
@@ -1547,7 +1994,7 @@ struct SybilaEngine::SchedulerImpl {
                 run_pf_last_stage_tail(rank);
 
                 (void)hipMemcpyAsync(eng.arch_->committed_slot_dev(rank) + sl.slot_id,
-                                     &next_cslot, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                                     staging_.pf_next_cslot, sizeof(int32_t), hipMemcpyHostToDevice, st);
             });
         } else {
             eng.ctx_.parallel_for_ranks(upload_pf_meta);
@@ -1582,7 +2029,7 @@ struct SybilaEngine::SchedulerImpl {
 
                     if (is_last_st) run_pf_last_stage_tail(rank);
                     (void)hipMemcpyAsync(eng.arch_->committed_slot_dev(rank) + sl.slot_id,
-                                         &next_cslot, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                                         staging_.pf_next_cslot, sizeof(int32_t), hipMemcpyHostToDevice, st);
                 });
                 if (!is_last_st) {
                     (void)eng.ctx_.handoff_stage_activation(s, s + 1, clen, false, false);
@@ -1597,25 +2044,21 @@ struct SybilaEngine::SchedulerImpl {
                                       sl.is_mm ? &sl.mm : nullptr, sl.hit_entry_idx, sl.lora_uid);
         }
 
-        // Read back prompt_logprobs computed on this chunk (if requested)
+        // Read back prompt_logprobs computed on this chunk (if requested, via pinned staging!)
         auto readback_prompt_lp = [&]() {
             if (!want_prompt_lp || n_prompt_rows <= 0) return;
             auto& ar_r = eng.ctx_.arena[root];
             if (!ar_r.chosen_logprobs_dev) return;
-            std::vector<float> h_plp(static_cast<size_t>(n_prompt_rows), 0.0f);
-            std::vector<int32_t> h_tids;
-            std::vector<float> h_tvals;
             (void)hipSetDevice(eng.ctx_.cfg.device_ids[static_cast<size_t>(root)]);
-            (void)hipMemcpyAsync(h_plp.data(), ar_r.chosen_logprobs_dev,
+            (void)hipMemcpyAsync(staging_.pf_prompt_lp, ar_r.chosen_logprobs_dev,
                                  static_cast<size_t>(n_prompt_rows) * sizeof(float),
                                  hipMemcpyDeviceToHost, eng.ctx_.main_streams[root]);
-            if (top_k_lp > 0 && ar_r.top_logprob_ids_dev && ar_r.top_logprob_vals_dev) {
+            const bool copy_top = (top_k_lp > 0 && ar_r.top_logprob_ids_dev && ar_r.top_logprob_vals_dev);
+            if (copy_top) {
                 const size_t tn = static_cast<size_t>(n_prompt_rows) * static_cast<size_t>(top_k_lp);
-                h_tids.resize(tn, -1);
-                h_tvals.resize(tn, 0.0f);
-                (void)hipMemcpyAsync(h_tids.data(), ar_r.top_logprob_ids_dev,
+                (void)hipMemcpyAsync(staging_.pf_prompt_top_ids, ar_r.top_logprob_ids_dev,
                                      tn * sizeof(int32_t), hipMemcpyDeviceToHost, eng.ctx_.main_streams[root]);
-                (void)hipMemcpyAsync(h_tvals.data(), ar_r.top_logprob_vals_dev,
+                (void)hipMemcpyAsync(staging_.pf_prompt_top_vals, ar_r.top_logprob_vals_dev,
                                      tn * sizeof(float), hipMemcpyDeviceToHost, eng.ctx_.main_streams[root]);
             }
             (void)hipStreamSynchronize(eng.ctx_.main_streams[root]);
@@ -1624,16 +2067,15 @@ struct SybilaEngine::SchedulerImpl {
                 if (p_idx >= sl.res.prompt_token_logprobs.size()) break;
                 auto& info = sl.res.prompt_token_logprobs[p_idx];
                 info.token_id = sl.prompt[p_idx];
-                info.logprob  = h_plp[static_cast<size_t>(i)];
+                info.logprob  = staging_.pf_prompt_lp[i];
                 info.top_logprobs.clear();
-                if (top_k_lp > 0) {
+                if (copy_top) {
                     info.top_logprobs.reserve(static_cast<size_t>(top_k_lp));
                     for (int k = 0; k < top_k_lp; ++k) {
-                        const int32_t tid = h_tids[static_cast<size_t>(i) * static_cast<size_t>(top_k_lp) + static_cast<size_t>(k)];
+                        const size_t off = static_cast<size_t>(i) * static_cast<size_t>(top_k_lp) + static_cast<size_t>(k);
+                        const int32_t tid = staging_.pf_prompt_top_ids[off];
                         if (tid >= 0) {
-                            info.top_logprobs.push_back(TopLogprobEntry{
-                                tid, h_tvals[static_cast<size_t>(i) * static_cast<size_t>(top_k_lp) + static_cast<size_t>(k)]
-                            });
+                            info.top_logprobs.push_back(TopLogprobEntry{tid, staging_.pf_prompt_top_vals[off]});
                         }
                     }
                 }
@@ -1651,30 +2093,31 @@ struct SybilaEngine::SchedulerImpl {
             eng.ctx_.parallel_for_ranks([&](int rank) {
                 (void)hipStreamSynchronize(eng.ctx_.main_streams[rank]);
             });
+            main_stream_dirty_ = false;
             return;
         }
 
         // Prefill (or Jump-Forward continue) finished: read next token (+ optional logprobs) from root!
-        int32_t tok0 = 0;
-        float tok0_lp = 0.0f;
-        std::vector<int32_t> tok0_top_ids;
-        std::vector<float>   tok0_top_vals;
+        *staging_.pf_tok0    = 0;
+        *staging_.pf_tok0_lp = 0.0f;
+        const bool copy_tok0_top = (sl.sampling.logprobs && top_k_lp > 0 &&
+                                    eng.ctx_.arena[root].chosen_logprobs_dev != nullptr &&
+                                    eng.ctx_.arena[root].top_logprob_ids_dev != nullptr &&
+                                    eng.ctx_.arena[root].top_logprob_vals_dev != nullptr);
         (void)hipSetDevice(eng.ctx_.cfg.device_ids[static_cast<size_t>(root)]);
-        (void)hipMemcpyAsync(&tok0, eng.ctx_.arena[root].pred_tokens, sizeof(int32_t),
+        (void)hipMemcpyAsync(staging_.pf_tok0, eng.ctx_.arena[root].pred_tokens, sizeof(int32_t),
                              hipMemcpyDeviceToHost, eng.ctx_.main_streams[root]);
         if (sl.sampling.logprobs && eng.ctx_.arena[root].chosen_logprobs_dev != nullptr) {
             const int lp_off = n_prompt_rows;
-            (void)hipMemcpyAsync(&tok0_lp, eng.ctx_.arena[root].chosen_logprobs_dev + lp_off,
+            (void)hipMemcpyAsync(staging_.pf_tok0_lp, eng.ctx_.arena[root].chosen_logprobs_dev + lp_off,
                                  sizeof(float), hipMemcpyDeviceToHost, eng.ctx_.main_streams[root]);
-            if (top_k_lp > 0 && eng.ctx_.arena[root].top_logprob_ids_dev && eng.ctx_.arena[root].top_logprob_vals_dev) {
-                tok0_top_ids.resize(static_cast<size_t>(top_k_lp), -1);
-                tok0_top_vals.resize(static_cast<size_t>(top_k_lp), 0.0f);
-                (void)hipMemcpyAsync(tok0_top_ids.data(),
+            if (copy_tok0_top) {
+                (void)hipMemcpyAsync(staging_.pf_tok0_top_ids,
                                      eng.ctx_.arena[root].top_logprob_ids_dev +
                                          static_cast<size_t>(lp_off) * static_cast<size_t>(top_k_lp),
                                      static_cast<size_t>(top_k_lp) * sizeof(int32_t),
                                      hipMemcpyDeviceToHost, eng.ctx_.main_streams[root]);
-                (void)hipMemcpyAsync(tok0_top_vals.data(),
+                (void)hipMemcpyAsync(staging_.pf_tok0_top_vals,
                                      eng.ctx_.arena[root].top_logprob_vals_dev +
                                          static_cast<size_t>(lp_off) * static_cast<size_t>(top_k_lp),
                                      static_cast<size_t>(top_k_lp) * sizeof(float),
@@ -1685,6 +2128,8 @@ struct SybilaEngine::SchedulerImpl {
         eng.ctx_.parallel_for_ranks([&](int rank) {
             (void)hipStreamSynchronize(eng.ctx_.main_streams[rank]);
         });
+        const int32_t tok0  = *staging_.pf_tok0;
+        const float tok0_lp = *staging_.pf_tok0_lp;
 
         const auto now = std::chrono::steady_clock::now();
         if (!sl.first_token_emitted) {
@@ -1725,13 +2170,13 @@ struct SybilaEngine::SchedulerImpl {
             TokenLogprobInfo info;
             info.token_id = tok0;
             info.logprob  = tok0_lp;
-            if (top_k_lp > 0) {
+            if (copy_tok0_top) {
                 info.top_logprobs.reserve(static_cast<size_t>(top_k_lp));
                 for (int k = 0; k < top_k_lp; ++k) {
-                    if (tok0_top_ids[static_cast<size_t>(k)] >= 0) {
+                    if (staging_.pf_tok0_top_ids[k] >= 0) {
                         info.top_logprobs.push_back(TopLogprobEntry{
-                            tok0_top_ids[static_cast<size_t>(k)],
-                            tok0_top_vals[static_cast<size_t>(k)]
+                            staging_.pf_tok0_top_ids[k],
+                            staging_.pf_tok0_top_vals[k]
                         });
                     }
                 }
@@ -1755,13 +2200,16 @@ struct SybilaEngine::SchedulerImpl {
         }
 
         // Preserve final ping-pong committed_slot and upload req_seq_lens on ALL ranks before kDecode/JF!
+        staging_.slot_cslot[sl.slot_id]  = sl.committed_slot;
+        staging_.slot_seqlen[sl.slot_id] = sl.cur_seq_len;
         eng.ctx_.parallel_for_ranks([&](int rank) {
             const hipStream_t st = eng.ctx_.main_streams[rank];
             (void)hipMemcpyAsync(eng.arch_->committed_slot_dev(rank) + sl.slot_id,
-                                 &sl.committed_slot, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                                 staging_.slot_cslot + sl.slot_id, sizeof(int32_t), hipMemcpyHostToDevice, st);
             (void)hipMemcpyAsync(eng.arch_->req_seq_lens_dev(rank) + sl.slot_id,
-                                 &sl.cur_seq_len, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                                 staging_.slot_seqlen + sl.slot_id, sizeof(int32_t), hipMemcpyHostToDevice, st);
         });
+        main_stream_dirty_ = true;
 
         // Advance GrammarMatcher & check for deterministic Jump-Forward!
         if (sl.has_grammar && sl.vocab_index != nullptr) {
@@ -1773,18 +2221,21 @@ struct SybilaEngine::SchedulerImpl {
 
         // Seed initial K MTP draft tokens at position cur_seq_len - 1 on last_stage!
         if (do_mtp) {
-            const int     last_p   = std::max(0, sl.cur_seq_len - 1);
-            const int64_t seed_pos = static_cast<int64_t>(last_p);
-            const int64_t seed_kv  = eng.kv_pool_.phys_kv_slot(sl.slot_id, last_p);
+            const int     last_p    = std::max(0, sl.cur_seq_len - 1);
+            *staging_.pf_slot_id    = sl.slot_id;
+            *staging_.pf_tok0       = tok0;
+            *staging_.pf_seed_pos   = static_cast<int64_t>(last_p);
+            *staging_.pf_seed_kv    = eng.kv_pool_.phys_kv_slot(sl.slot_id, last_p);
+            *staging_.pf_rope_delta = sl.rope_delta;
 
             eng.ctx_.parallel_for_stage(last_s, [&](int rank) {
                 auto& ar = eng.ctx_.arena[rank];
                 const hipStream_t st = eng.ctx_.main_streams[rank];
                 const bool is_root   = (rank == root);
-                (void)hipMemcpyAsync(ar.step_req_slots, &sl.slot_id, sizeof(int32_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.mtp_cur_ids, &tok0, sizeof(int32_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.mtp_cur_pos, &seed_pos, sizeof(int64_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.mtp_cur_kv_slots, &seed_kv, sizeof(int64_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_req_slots, staging_.pf_slot_id, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.mtp_cur_ids, staging_.pf_tok0, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.mtp_cur_pos, staging_.pf_seed_pos, sizeof(int64_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.mtp_cur_kv_slots, staging_.pf_seed_kv, sizeof(int64_t), hipMemcpyHostToDevice, st);
                 const uint8_t* prev_h_s =
                     static_cast<const uint8_t*>(ar.prefill_prev_h) +
                     static_cast<size_t>(sl.slot_id) * static_cast<size_t>(state_dim) * sizeof(uint16_t);
@@ -1795,9 +2246,9 @@ struct SybilaEngine::SchedulerImpl {
                     (void)hipMemcpyAsync(ar.step_mrope_pos_3d,
                                          sl.mm.mrope_pos_3d.data() + static_cast<size_t>(last_p) * 3ULL,
                                          3ULL * sizeof(int64_t), hipMemcpyHostToDevice, st);
-                    (void)hipMemcpyAsync(ar.step_rope_delta_dev, &sl.rope_delta, sizeof(int64_t),
+                    (void)hipMemcpyAsync(ar.step_rope_delta_dev, staging_.pf_rope_delta, sizeof(int64_t),
                                          hipMemcpyHostToDevice, st);
-                    (void)hipMemcpyAsync(ar.mtp_rope_delta_dev, &sl.rope_delta, sizeof(int64_t),
+                    (void)hipMemcpyAsync(ar.mtp_rope_delta_dev, staging_.pf_rope_delta, sizeof(int64_t),
                                          hipMemcpyHostToDevice, st);
                 }
 
@@ -1876,21 +2327,25 @@ struct SybilaEngine::SchedulerImpl {
         sl.state = SlotState::kDecode;
         if (do_mtp || do_dspark) {
             (void)hipSetDevice(eng.ctx_.cfg.device_ids[static_cast<size_t>(root)]);
-            (void)hipMemcpyAsync(sl.pending_drafts, eng.ctx_.arena[root].draft_tokens,
+            (void)hipMemcpyAsync(staging_.dec_drafts, eng.ctx_.arena[root].draft_tokens,
                                  static_cast<size_t>(K) * sizeof(int32_t),
                                  hipMemcpyDeviceToHost, eng.ctx_.main_streams[root]);
             (void)hipStreamSynchronize(eng.ctx_.main_streams[root]);
+            std::memcpy(sl.pending_drafts, staging_.dec_drafts, static_cast<size_t>(K) * sizeof(int32_t));
             sl.drafts_ready       = true;
             sl.num_pending_drafts = K;
         } else {
             sl.drafts_ready       = false;
             sl.num_pending_drafts = 0;
         }
+        main_stream_dirty_ = true;
     }
 
-    // Run 1 decode batch step across all kDecode slots (supports grammar, logprobs, bias, Sliding-K, N-gram, preemption!)
+    // Run 1 decode batch step (or multi-step GPU burst!) across all kDecode slots
+    // (supports pinned staging, unchanged-metadata skip, grammar, logprobs, bias, Sliding-K, N-gram, preemption!)
     void step_decode_batch(bool& bt_dirty) {
-        std::vector<int> dec_slots;
+        auto& dec_slots = dec_slots_buf_;
+        dec_slots.clear();
         for (int i = 0; i < static_cast<int>(slots.size()); ++i) {
             if (slots[static_cast<size_t>(i)].state == SlotState::kDecode) {
                 dec_slots.push_back(i);
@@ -1937,11 +2392,6 @@ struct SybilaEngine::SchedulerImpl {
         }
         if (dec_slots.empty()) return;
 
-        if (bt_dirty) {
-            eng.upload_block_tables();
-            bt_dirty = false;
-        }
-
         // Gather batch properties after preemption filtering
         const int B = static_cast<int>(dec_slots.size());
         bool any_full_logits = false;
@@ -1983,8 +2433,10 @@ struct SybilaEngine::SchedulerImpl {
         int  verify_k  = 0;
         int  draft_k   = 0;
         bool use_ngram = false;
-        std::vector<int> ngram_proposed_per_slot;
-        std::vector<std::array<int32_t, kMaxSpecK>> ngram_drafts;
+        auto& ngram_proposed_per_slot = ngram_proposed_buf_;
+        auto& ngram_drafts            = ngram_drafts_buf_;
+        ngram_proposed_per_slot.clear();
+        ngram_drafts.clear();
 
         const bool has_model_spec =
             eng.arch_->is_spec_loaded() && (eng.ctx_.cfg.spec_k > 0);
@@ -2046,26 +2498,35 @@ struct SybilaEngine::SchedulerImpl {
         const bool use_dec_st = eng.ctx_.cfg.enable_track_a_cumask && eng.ctx_.track_a_streams_ready;
         bool use_per_row_bm   = false;
         if (any_grammar) {
-            std::vector<grammar::BatchSlotSpecInput> g_inputs(static_cast<size_t>(B));
+            if (!use_ngram) {
+                flush_pending_gpu_drafts_to_host();
+            }
+            if (main_stream_dirty_) {
+                gpu_order_dec_after_main();
+                main_stream_dirty_ = false;
+            }
+            g_inputs_buf_.resize(static_cast<size_t>(B));
             for (int r = 0; r < B; ++r) {
                 const int sid = dec_slots[static_cast<size_t>(r)];
                 const auto& sl = slots[static_cast<size_t>(sid)];
-                g_inputs[static_cast<size_t>(r)].req_slot = sid;
+                auto& gi = g_inputs_buf_[static_cast<size_t>(r)];
+                gi = grammar::BatchSlotSpecInput{};
+                gi.req_slot = sid;
                 if (sl.has_grammar && sl.vocab_index != nullptr) {
-                    g_inputs[static_cast<size_t>(r)].matcher = &sl.matcher;
-                    g_inputs[static_cast<size_t>(r)].vocab   = sl.vocab_index;
+                    gi.matcher = &sl.matcher;
+                    gi.vocab   = sl.vocab_index;
                 }
                 if (use_ngram) {
-                    g_inputs[static_cast<size_t>(r)].pending_drafts     = ngram_drafts[static_cast<size_t>(r)].data();
-                    g_inputs[static_cast<size_t>(r)].num_pending_drafts = ngram_proposed_per_slot[static_cast<size_t>(r)];
+                    gi.pending_drafts     = ngram_drafts[static_cast<size_t>(r)].data();
+                    gi.num_pending_drafts = ngram_proposed_per_slot[static_cast<size_t>(r)];
                 } else {
-                    g_inputs[static_cast<size_t>(r)].pending_drafts     = sl.pending_drafts;
-                    g_inputs[static_cast<size_t>(r)].num_pending_drafts = sl.drafts_ready ? sl.num_pending_drafts : 0;
+                    gi.pending_drafts     = sl.pending_drafts;
+                    gi.num_pending_drafts = sl.drafts_ready ? sl.num_pending_drafts : 0;
                 }
             }
             grammar::BatchSpecGrammarPlan g_plan;
             grammar::SpecGrammarVerifier::plan_batch_verification(
-                g_inputs.data(), B, verify_k, g_plan, eng.ctx_.arena[root].bitmask_words);
+                g_inputs_buf_.data(), B, verify_k, g_plan, eng.ctx_.arena[root].bitmask_words);
             verify_k       = g_plan.batch_verify_k;
             use_per_row_bm = g_plan.use_per_row_bitmask;
             if (use_per_row_bm) {
@@ -2108,7 +2569,11 @@ struct SybilaEngine::SchedulerImpl {
                                        const int32_t* top_lp_ids_ptr,
                                        const float* top_lp_vals_ptr,
                                        int lp_top_k_stride,
-                                       const std::vector<int>* ng_proposed_ptr) {
+                                       const std::vector<int>* ng_proposed_ptr,
+                                       bool* deferred_finish_arr = nullptr,
+                                       FinishReason* deferred_reason_arr = nullptr,
+                                       bool defer_gpu_drafts = false,
+                                       bool* out_any_jf = nullptr) {
             const int32_t* r_nacc = eng.ctx_.arena[root].pinned_ring_nacc +
                                     slot_ring * static_cast<size_t>(eng.ctx_.cfg.max_batch_size);
             const int32_t* r_toks = eng.ctx_.arena[root].pinned_ring_toks +
@@ -2118,6 +2583,7 @@ struct SybilaEngine::SchedulerImpl {
             const auto now = std::chrono::steady_clock::now();
 
             for (int r = 0; r < nb; ++r) {
+                if (deferred_finish_arr && deferred_finish_arr[r]) continue;
                 const int sid = slot_ids[static_cast<size_t>(r)];
                 auto& sl = slots[static_cast<size_t>(sid)];
                 const int nacc = std::clamp(r_nacc[r], 1, verify_k + 1);
@@ -2147,9 +2613,10 @@ struct SybilaEngine::SchedulerImpl {
                         eng.metrics_reg_.record_spec_step(verify_k, accepted_drafts);
                     }
                     if (eng.ctx_.cfg.enable_sliding_k && has_model_spec && !any_grammar) {
-                        // Do not feed a K=0 seed/probe step (verify_k==0 && draft_k>0) as a K=0 miss!
+                        // Do not feed a K=0 seed/probe step (verify_k==0 && draft_k>0) as a K=0 miss,
+                        // and feed live GPU step_ms ONCE per batch step (r == 0) to prevent Bx inflation!
                         if (verify_k > 0 || draft_k == 0) {
-                            eng.sliding_k_.observe(sid, verify_k, accepted_drafts, step_ms);
+                            eng.sliding_k_.observe(sid, verify_k, accepted_drafts, (r == 0) ? step_ms : -1.0);
                         }
                     }
                 }
@@ -2212,7 +2679,12 @@ struct SybilaEngine::SchedulerImpl {
                 }
 
                 if (finished) {
-                    finish_slot(sl, fr);
+                    if (deferred_finish_arr && deferred_reason_arr) {
+                        deferred_finish_arr[r] = true;
+                        deferred_reason_arr[r] = fr;
+                    } else {
+                        finish_slot(sl, fr);
+                    }
                 } else {
                     sl.next_anchor = last_tok;
                     if (use_ngram_mode && emitted_cnt > 0) {
@@ -2224,15 +2696,24 @@ struct SybilaEngine::SchedulerImpl {
                         grammar::SpecGrammarVerifier::verify_and_advance_emitted(
                             sl.matcher, *sl.vocab_index, emitted_buf, emitted_cnt, &safe_cnt, &ev_res);
                         if (ev_res.ready_for_jump_forward && maybe_trigger_jump_forward(sl, bt_dirty)) {
+                            if (out_any_jf) *out_any_jf = true;
                             continue;
                         }
                     }
-                    if (!use_ngram && draft_k > 0 && drafts_ptr != nullptr) {
-                        for (int dk = 0; dk < draft_k; ++dk) {
-                            sl.pending_drafts[dk] = drafts_ptr[static_cast<size_t>(r * draft_k + dk)];
+                    if (!use_ngram && draft_k > 0) {
+                        if (drafts_ptr != nullptr) {
+                            for (int dk = 0; dk < draft_k; ++dk) {
+                                sl.pending_drafts[dk] = drafts_ptr[static_cast<size_t>(r * draft_k + dk)];
+                            }
+                            sl.drafts_ready       = true;
+                            sl.num_pending_drafts = draft_k;
+                        } else if (defer_gpu_drafts) {
+                            sl.drafts_ready       = true;
+                            sl.num_pending_drafts = draft_k;
+                        } else {
+                            sl.drafts_ready       = false;
+                            sl.num_pending_drafts = 0;
                         }
-                        sl.drafts_ready       = true;
-                        sl.num_pending_drafts = draft_k;
                     } else {
                         sl.drafts_ready       = false;
                         sl.num_pending_drafts = 0;
@@ -2253,20 +2734,24 @@ struct SybilaEngine::SchedulerImpl {
         // Hybrid PP x TP Wave-Pipelined Micro-Batch Decode (pp_size > 1)!
         // --------------------------------------------------------------------
         if (eng.ctx_.is_pp_enabled()) {
+            invalidate_gpu_decode_cache(/*sync_drafts=*/true);
+            sync_upload_block_tables(bt_dirty);
+            if (main_stream_dirty_) {
+                gpu_order_dec_after_main();
+                main_stream_dirty_ = false;
+            }
+
             const int pp     = eng.ctx_.pp_size;
             const int last_s = pp - 1;
             const int M      = (any_logprobs || any_grammar) ? 1 : std::min(pp, B);
 
+            auto& stg = staging_.dec[dec_stage_idx_];
+            dec_stage_idx_ ^= 1;
+
             struct MicroBatch {
-                std::vector<int>     slot_ids;
-                std::vector<int32_t> h_rslots;
-                std::vector<int32_t> h_ids;
-                std::vector<int64_t> h_pos;
-                std::vector<int64_t> h_kv;
-                std::vector<int32_t> h_treq;
-                std::vector<int64_t> h_deltas;
-                std::vector<int64_t> h_mtp_deltas;
-                std::vector<int32_t> h_lora;
+                std::vector<int> slot_ids;
+                int     req_off          = 0;
+                int     tok_off          = 0;
                 int     nb               = 0;
                 int     max_step_ctx     = 0;
                 int     sparse_mode      = 0;
@@ -2280,42 +2765,45 @@ struct SybilaEngine::SchedulerImpl {
                 const int s0 = (m * B) / M;
                 const int s1 = ((m + 1) * B) / M;
                 auto& mb = mbs[static_cast<size_t>(m)];
-                mb.nb = s1 - s0;
+                mb.nb      = s1 - s0;
+                mb.req_off = s0;
+                mb.tok_off = s0 * qlen;
                 mb.slot_ids.assign(dec_slots.begin() + s0, dec_slots.begin() + s1);
-                mb.h_rslots.resize(static_cast<size_t>(mb.nb));
-                mb.h_ids.assign(static_cast<size_t>(mb.nb * qlen), 0);
-                mb.h_pos.assign(static_cast<size_t>(mb.nb * qlen), 0);
-                mb.h_kv.assign(static_cast<size_t>(mb.nb * qlen), -1);
-                mb.h_treq.assign(static_cast<size_t>(mb.nb * qlen), 0);
-                mb.h_deltas.assign(static_cast<size_t>(mb.nb * qlen), 0);
-                mb.h_mtp_deltas.assign(static_cast<size_t>(mb.nb), 0);
+                int32_t* p_rslots = stg.rslots     + mb.req_off;
+                int32_t* p_ids    = stg.ids        + mb.tok_off;
+                int64_t* p_pos    = stg.pos        + mb.tok_off;
+                int64_t* p_kv     = stg.kv         + mb.tok_off;
+                int32_t* p_treq   = stg.treq       + mb.tok_off;
+                int64_t* p_deltas = stg.deltas     + mb.tok_off;
+                int64_t* p_mdelt  = stg.mtp_deltas + mb.req_off;
+                int32_t* p_lora   = stg.lora       + mb.tok_off;
+
                 int mb_max_c = 0;
                 for (int r = 0; r < mb.nb; ++r) {
                     const auto& sl = slots[static_cast<size_t>(mb.slot_ids[static_cast<size_t>(r)])];
-                    mb.h_rslots[static_cast<size_t>(r)] = sl.slot_id;
+                    p_rslots[r] = sl.slot_id;
                     if (sl.needs_full_logits()) mb.any_full_logits = true;
                     if (sl.has_logit_bias)      mb.any_bias        = true;
                     if (sl.lora_slot_id >= 0)   mb.any_lora        = true;
                     const int64_t r_delta = sl.has_mrope ? sl.rope_delta : 0;
                     if (sl.has_mrope) mb.any_mrope = true;
-                    mb.h_mtp_deltas[static_cast<size_t>(r)] = r_delta;
+                    p_mdelt[r] = r_delta;
                     if (sl.cur_seq_len > mb_max_c) mb_max_c = sl.cur_seq_len;
-                    mb.h_ids[static_cast<size_t>(r * qlen)] = sl.next_anchor;
+                    p_ids[r * qlen] = sl.next_anchor;
                     for (int dk = 0; dk < verify_k; ++dk) {
-                        mb.h_ids[static_cast<size_t>(r * qlen + 1 + dk)] = sl.pending_drafts[dk];
+                        p_ids[r * qlen + 1 + dk] = sl.pending_drafts[dk];
                     }
                     for (int j = 0; j < qlen; ++j) {
-                        mb.h_pos[static_cast<size_t>(r * qlen + j)]    = static_cast<int64_t>(sl.cur_seq_len + j);
-                        mb.h_kv[static_cast<size_t>(r * qlen + j)]     = eng.kv_pool_.phys_kv_slot(sl.slot_id, sl.cur_seq_len + j);
-                        mb.h_treq[static_cast<size_t>(r * qlen + j)]   = sl.slot_id;
-                        mb.h_deltas[static_cast<size_t>(r * qlen + j)] = r_delta;
+                        p_pos[r * qlen + j]    = static_cast<int64_t>(sl.cur_seq_len + j);
+                        p_kv[r * qlen + j]     = eng.kv_pool_.phys_kv_slot(sl.slot_id, sl.cur_seq_len + j);
+                        p_treq[r * qlen + j]   = sl.slot_id;
+                        p_deltas[r * qlen + j] = r_delta;
                     }
                 }
                 if (mb.any_lora) {
-                    mb.h_lora.assign(static_cast<size_t>(mb.nb * qlen), -1);
                     for (int r = 0; r < mb.nb; ++r) {
                         const int ls = slots[static_cast<size_t>(mb.slot_ids[static_cast<size_t>(r)])].lora_slot_id;
-                        for (int j = 0; j < qlen; ++j) mb.h_lora[static_cast<size_t>(r * qlen + j)] = ls;
+                        for (int j = 0; j < qlen; ++j) p_lora[r * qlen + j] = ls;
                     }
                 }
                 mb.max_step_ctx = compute_max_step_ctx(mb_max_c, verify_k);
@@ -2326,24 +2814,25 @@ struct SybilaEngine::SchedulerImpl {
             auto upload_mb_rank = [&](int rank, const MicroBatch& mb) {
                 auto& ar = eng.ctx_.arena[rank];
                 const hipStream_t st = eng.ctx_.decode_stream(rank, use_dec_st);
-                (void)hipMemcpyAsync(ar.step_req_slots, mb.h_rslots.data(),
-                                     mb.h_rslots.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.step_input_ids, mb.h_ids.data(),
-                                     mb.h_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.step_positions, mb.h_pos.data(),
-                                     mb.h_pos.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.step_kv_slots, mb.h_kv.data(),
-                                     mb.h_kv.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.step_tok_req_slot, mb.h_treq.data(),
-                                     mb.h_treq.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                const size_t n_toks = static_cast<size_t>(mb.nb * qlen);
+                (void)hipMemcpyAsync(ar.step_req_slots, stg.rslots + mb.req_off,
+                                     static_cast<size_t>(mb.nb) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_input_ids, stg.ids + mb.tok_off,
+                                     n_toks * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_positions, stg.pos + mb.tok_off,
+                                     n_toks * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_kv_slots, stg.kv + mb.tok_off,
+                                     n_toks * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_tok_req_slot, stg.treq + mb.tok_off,
+                                     n_toks * sizeof(int32_t), hipMemcpyHostToDevice, st);
                 if (mb.any_mrope) {
-                    (void)hipMemcpyAsync(ar.step_rope_delta_dev, mb.h_deltas.data(),
-                                         mb.h_deltas.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
-                    (void)hipMemcpyAsync(ar.mtp_rope_delta_dev, mb.h_mtp_deltas.data(),
-                                         mb.h_mtp_deltas.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                    (void)hipMemcpyAsync(ar.step_rope_delta_dev, stg.deltas + mb.tok_off,
+                                         n_toks * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                    (void)hipMemcpyAsync(ar.mtp_rope_delta_dev, stg.mtp_deltas + mb.req_off,
+                                         static_cast<size_t>(mb.nb) * sizeof(int64_t), hipMemcpyHostToDevice, st);
                 }
                 if (mb.any_lora) {
-                    eng.lora_mgr_.upload_step_token_slots(rank, mb.h_lora.data(), mb.nb * qlen, st);
+                    eng.lora_mgr_.upload_step_token_slots(rank, stg.lora + mb.tok_off, mb.nb * qlen, st);
                 }
             };
 
@@ -2360,15 +2849,16 @@ struct SybilaEngine::SchedulerImpl {
                         gk.sparse_mode      = mb.sparse_mode;
                         gk.use_rope_delta   = mb.any_mrope;
                         gk.stochastic_mode  = mb.any_full_logits;
-                        gk.track_a_cumask   = eng.ctx_.track_a_streams_ready;
+                        gk.track_a_cumask   = use_dec_st;
                         gk.pp_stage         = s;
                         gk.apply_logit_bias = mb.any_bias;
                         gk.skip_spec_draft  = false;
                         gk.has_lora         = mb.any_lora;
                         if (!eng.graphs_.get_exec_raw(gk, eng.ctx_.global_rank(s, 0))) {
                             if (eng.arch_->needs_host_step_prep()) {
-                                eng.arch_->prepare_host_step(eng.ctx_, mb.h_ids.data(), mb.h_pos.data(),
-                                                             mb.h_treq.data(), mb.nb * qlen, use_dec_st, s);
+                                eng.arch_->prepare_host_step(eng.ctx_, stg.ids + mb.tok_off,
+                                                             stg.pos + mb.tok_off, stg.treq + mb.tok_off,
+                                                             mb.nb * qlen, use_dec_st, s);
                             }
                             eng.ctx_.parallel_for_stage(s, [&](int rank) { upload_mb_rank(rank, mb); });
                             (void)eng.graphs_.ensure_captured(eng.ctx_, gk, [&](int rank) {
@@ -2380,13 +2870,12 @@ struct SybilaEngine::SchedulerImpl {
                 }
             }
 
-            const uint64_t zero64 = 0ULL;
             eng.ctx_.parallel_for_stage(last_s, [&](int rank) {
                 auto& ar = eng.ctx_.arena[rank];
                 const hipStream_t st = eng.ctx_.decode_stream(rank, use_dec_st);
-                (void)hipMemcpyAsync(ar.dev_ring_seq, &zero64, sizeof(uint64_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.dev_ring_seq, staging_.zero64, sizeof(uint64_t), hipMemcpyHostToDevice, st);
                 if (rank == root) {
-                    *ar.pinned_ring_seq  = 0ULL;
+                    __atomic_store_n(ar.pinned_ring_seq, 0ULL, __ATOMIC_RELEASE);
                     *ar.device_stop_flag = 0u;
                 }
             });
@@ -2402,8 +2891,9 @@ struct SybilaEngine::SchedulerImpl {
                         const int m = w - s;
                         if (m < 0 || m >= M) continue;
                         const auto& mb = mbs[static_cast<size_t>(m)];
-                        eng.arch_->prepare_host_step(eng.ctx_, mb.h_ids.data(), mb.h_pos.data(),
-                                                     mb.h_treq.data(), mb.nb * qlen, use_dec_st, s);
+                        eng.arch_->prepare_host_step(eng.ctx_, stg.ids + mb.tok_off,
+                                                     stg.pos + mb.tok_off, stg.treq + mb.tok_off,
+                                                     mb.nb * qlen, use_dec_st, s);
                     }
                 }
                 eng.ctx_.parallel_for_ranks([&](int rank) {
@@ -2423,7 +2913,7 @@ struct SybilaEngine::SchedulerImpl {
                         gk.sparse_mode      = mb.sparse_mode;
                         gk.use_rope_delta   = mb.any_mrope;
                         gk.stochastic_mode  = mb.any_full_logits;
-                        gk.track_a_cumask   = eng.ctx_.track_a_streams_ready;
+                        gk.track_a_cumask   = use_dec_st;
                         gk.pp_stage         = s;
                         gk.apply_logit_bias = mb.any_bias;
                         gk.skip_spec_draft  = false;
@@ -2460,32 +2950,35 @@ struct SybilaEngine::SchedulerImpl {
                         /*use_dec_streams=*/use_dec_st);
                 }
             }
+            dec_stream_dirty_ = true;
 
+            int pp_spins = 0;
             while (__atomic_load_n(eng.ctx_.arena[root].pinned_ring_seq, __ATOMIC_ACQUIRE) <
                    static_cast<uint64_t>(M)) {
-                std::this_thread::yield();
+                if (pp_spins < 64) { cpu_pause_sched(); ++pp_spins; }
+                else { std::this_thread::yield(); pp_spins = 0; }
             }
 
-            std::vector<float> h_chosen_lp;
-            std::vector<int32_t> h_top_ids;
-            std::vector<float> h_top_vals;
+            const float*   lp_chosen_ptr = nullptr;
+            const int32_t* lp_top_ids    = nullptr;
+            const float*   lp_top_vals   = nullptr;
             if (draft_k > 0 || any_logprobs) {
                 (void)hipSetDevice(eng.ctx_.cfg.device_ids[static_cast<size_t>(root)]);
                 const hipStream_t dec_st0 = eng.ctx_.decode_stream(root, use_dec_st);
                 if (any_logprobs && M == 1 && eng.ctx_.arena[root].chosen_logprobs_dev) {
                     const size_t nrows = static_cast<size_t>(B * qlen);
-                    h_chosen_lp.resize(nrows, 0.0f);
-                    (void)hipMemcpyAsync(h_chosen_lp.data(), eng.ctx_.arena[root].chosen_logprobs_dev,
+                    (void)hipMemcpyAsync(staging_.dec_chosen_lp, eng.ctx_.arena[root].chosen_logprobs_dev,
                                          nrows * sizeof(float), hipMemcpyDeviceToHost, dec_st0);
+                    lp_chosen_ptr = staging_.dec_chosen_lp;
                     if (max_top_k > 0 && eng.ctx_.arena[root].top_logprob_ids_dev &&
                         eng.ctx_.arena[root].top_logprob_vals_dev) {
                         const size_t tn = nrows * static_cast<size_t>(max_top_k);
-                        h_top_ids.resize(tn, -1);
-                        h_top_vals.resize(tn, 0.0f);
-                        (void)hipMemcpyAsync(h_top_ids.data(), eng.ctx_.arena[root].top_logprob_ids_dev,
+                        (void)hipMemcpyAsync(staging_.dec_top_ids, eng.ctx_.arena[root].top_logprob_ids_dev,
                                              tn * sizeof(int32_t), hipMemcpyDeviceToHost, dec_st0);
-                        (void)hipMemcpyAsync(h_top_vals.data(), eng.ctx_.arena[root].top_logprob_vals_dev,
+                        (void)hipMemcpyAsync(staging_.dec_top_vals, eng.ctx_.arena[root].top_logprob_vals_dev,
                                              tn * sizeof(float), hipMemcpyDeviceToHost, dec_st0);
+                        lp_top_ids  = staging_.dec_top_ids;
+                        lp_top_vals = staging_.dec_top_vals;
                     }
                 }
                 (void)hipStreamSynchronize(dec_st0);
@@ -2506,92 +2999,173 @@ struct SybilaEngine::SchedulerImpl {
                         : nullptr;
                 drain_batch_results(
                     mbs[static_cast<size_t>(m)].slot_ids, slot_ring, mb_drafts, ms,
-                    h_chosen_lp.empty() ? nullptr : h_chosen_lp.data(),
-                    h_top_ids.empty() ? nullptr : h_top_ids.data(),
-                    h_top_vals.empty() ? nullptr : h_top_vals.data(),
-                    max_top_k, nullptr);
+                    lp_chosen_ptr, lp_top_ids, lp_top_vals, max_top_k, nullptr);
             }
             return;
         }
 
         // --------------------------------------------------------------------
-        // Pure-TP Fast Path (pp_size == 1, Unified HIPGraph + Eager Grammar/Logprobs)
+        // Pure-TP Fast Path (pp_size == 1):
+        //   - Pre-allocated pinned double-buffered host staging (0 pageable DMA syncs!)
+        //   - Zero-upload GPU-resident step metadata reuse across steady-state decode steps!
+        //   - Zero-bubble multi-step burst replay (`burst_steps` = 1..kRingDepth) with
+        //     real-time streaming ring drain and zero per-step host syncs!
         // --------------------------------------------------------------------
-        std::vector<int32_t> h_rslots(static_cast<size_t>(B));
-        std::vector<int32_t> h_ids(static_cast<size_t>(B * qlen), 0);
-        std::vector<int64_t> h_pos(static_cast<size_t>(B * qlen), 0);
-        std::vector<int64_t> h_kv(static_cast<size_t>(B * qlen), -1);
-        std::vector<int32_t> h_treq(static_cast<size_t>(B * qlen), 0);
-        std::vector<int64_t> h_deltas(static_cast<size_t>(B * qlen), 0);
-        std::vector<int64_t> h_mtp_deltas(static_cast<size_t>(B), 0);
-        std::vector<int32_t> h_lora_slots;
-        if (any_lora) h_lora_slots.assign(static_cast<size_t>(B * qlen), -1);
-
-        for (int r = 0; r < B; ++r) {
-            const auto& sl = slots[static_cast<size_t>(dec_slots[static_cast<size_t>(r)])];
-            h_rslots[static_cast<size_t>(r)] = sl.slot_id;
-            const int64_t r_delta = sl.has_mrope ? sl.rope_delta : 0;
-            h_mtp_deltas[static_cast<size_t>(r)] = r_delta;
-            h_ids[static_cast<size_t>(r * qlen)] = sl.next_anchor;
-            if (use_ngram) {
-                const int got = ngram_proposed_per_slot[static_cast<size_t>(r)];
-                for (int dk = 0; dk < verify_k; ++dk) {
-                    h_ids[static_cast<size_t>(r * qlen + 1 + dk)] =
-                        (dk < got) ? ngram_drafts[static_cast<size_t>(r)][static_cast<size_t>(dk)] : 0;
-                }
-            } else {
-                for (int dk = 0; dk < verify_k; ++dk) {
-                    h_ids[static_cast<size_t>(r * qlen + 1 + dk)] = sl.pending_drafts[dk];
-                }
-            }
-            for (int j = 0; j < qlen; ++j) {
-                h_pos[static_cast<size_t>(r * qlen + j)]    = static_cast<int64_t>(sl.cur_seq_len + j);
-                h_kv[static_cast<size_t>(r * qlen + j)]     = eng.kv_pool_.phys_kv_slot(sl.slot_id, sl.cur_seq_len + j);
-                h_treq[static_cast<size_t>(r * qlen + j)]   = sl.slot_id;
-                h_deltas[static_cast<size_t>(r * qlen + j)] = r_delta;
-                if (any_lora) h_lora_slots[static_cast<size_t>(r * qlen + j)] = sl.lora_slot_id;
-            }
-        }
-
-        const uint64_t zero64 = 0ULL;
-        eng.ctx_.parallel_for_ranks([&](int rank) {
-            auto& ar = eng.ctx_.arena[rank];
-            const hipStream_t st = eng.ctx_.decode_stream(rank, use_dec_st);
-            (void)hipMemcpyAsync(ar.step_req_slots, h_rslots.data(),
-                                 h_rslots.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_input_ids, h_ids.data(),
-                                 h_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_positions, h_pos.data(),
-                                 h_pos.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_kv_slots, h_kv.data(),
-                                 h_kv.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_tok_req_slot, h_treq.data(),
-                                 h_treq.size() * sizeof(int32_t), hipMemcpyHostToDevice, st);
-            if (any_mrope) {
-                (void)hipMemcpyAsync(ar.step_rope_delta_dev, h_deltas.data(),
-                                     h_deltas.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.mtp_rope_delta_dev, h_mtp_deltas.data(),
-                                     h_mtp_deltas.size() * sizeof(int64_t), hipMemcpyHostToDevice, st);
-            }
-            if (any_lora) {
-                eng.lora_mgr_.upload_step_token_slots(rank, h_lora_slots.data(), B * qlen, st);
-            }
-            (void)hipMemcpyAsync(ar.dev_ring_seq, &zero64, sizeof(uint64_t), hipMemcpyHostToDevice, st);
-            if (rank == root) {
-                *ar.pinned_ring_seq  = 0ULL;
-                *ar.device_stop_flag = 0u;
-            }
-        });
-
-        if (eng.arch_->needs_host_step_prep()) {
-            eng.arch_->prepare_host_step(eng.ctx_, h_ids.data(), h_pos.data(),
-                                         h_treq.data(), B * qlen, use_dec_st);
-        }
-
-        const auto t0 = std::chrono::steady_clock::now();
         const int max_step_ctx = compute_max_step_ctx(max_c, verify_k);
         const int sparse_mode  = compute_sparse_mode(
             eng.arch_->capabilities(), eng.ctx_.cfg.enable_short_bypass, max_step_ctx);
+
+        // Compute safe multi-step burst depth when decode is steady-state & unobstructed
+        int burst_cap = 1;
+        const bool can_multi_burst =
+            (eng.ctx_.cfg.burst_steps > 1) &&
+            !eng.arch_->needs_host_step_prep() &&
+            !use_ngram &&
+            !any_grammar &&
+            !any_logprobs &&
+            (verify_k == draft_k) &&
+            !(eng.ctx_.cfg.enable_sliding_k && has_model_spec) &&
+            !has_active_prefill_slots() &&
+            (waiting_count.load(std::memory_order_acquire) == 0);
+
+        if (can_multi_burst) {
+            int min_rem_gen = eng.ctx_.cfg.max_seq_len;
+            int min_rem_kv  = eng.ctx_.cfg.max_seq_len;
+            for (int sid : dec_slots) {
+                const auto& sl = slots[static_cast<size_t>(sid)];
+                const int gen_so_far = static_cast<int>(sl.res.output_tokens[0].size());
+                min_rem_gen = std::min(min_rem_gen, std::max(0, sl.max_new_tokens - gen_so_far));
+                min_rem_kv  = std::min(min_rem_kv,  std::max(0, (eng.ctx_.cfg.max_seq_len - 1) - sl.cur_seq_len));
+            }
+            burst_cap = std::clamp(eng.ctx_.cfg.burst_steps, 1, kRingDepth);
+            burst_cap = std::min(burst_cap, std::max(1, min_rem_gen / qlen));
+            burst_cap = std::min(burst_cap, std::max(1, min_rem_kv / qlen));
+            if (sparse_mode == 1) {
+                const int dist_to_budget = eng.arch_->capabilities().sparse_budget - max_step_ctx;
+                burst_cap = std::min(burst_cap, std::max(1, dist_to_budget / qlen));
+            }
+            if (burst_cap > 1) {
+                // Ensure tight-KV headroom for the full burst WITHOUT preempting any active slot!
+                for (int sid : dec_slots) {
+                    const auto& sl = slots[static_cast<size_t>(sid)];
+                    const int target = compute_tight_kv_target_len(
+                        sl.cur_seq_len + (burst_cap - 1) * qlen, verify_k, eng.ctx_.cfg.max_seq_len);
+                    const int before = eng.kv_pool_.slot_mapped_blocks(sid);
+                    if (!eng.ensure_req_kv_capacity(sid, target, sl.hit_entry_idx)) {
+                        burst_cap = 1;
+                        break;
+                    }
+                    if (eng.kv_pool_.slot_mapped_blocks(sid) != before) bt_dirty = true;
+                }
+            }
+        }
+
+        // Upload updated block table (ordered GPU-side across Track-A streams, 0 host sync!)
+        sync_upload_block_tables(bt_dirty);
+
+        // Snapshot mapped KV token capacity BEFORE launching (proves prepare_next_step wrote valid kv_slots!)
+        const int kv_bs = eng.kv_pool_.block_size();
+        pre_mapped_toks_buf_.resize(static_cast<size_t>(B));
+        bool all_kv_pre_mapped = true;
+        for (int r = 0; r < B; ++r) {
+            const int sid = dec_slots[static_cast<size_t>(r)];
+            pre_mapped_toks_buf_[static_cast<size_t>(r)] = eng.kv_pool_.slot_mapped_blocks(sid) * kv_bs;
+            if (slots[static_cast<size_t>(sid)].cur_seq_len + qlen > gpu_meta_mapped_toks_[static_cast<size_t>(sid)]) {
+                all_kv_pre_mapped = false;
+            }
+        }
+
+        // Check whether GPU already holds exact step_input_ids / positions / kv_slots / tok_req_slot /
+        // req_slots / rope_delta / lora_slots from previous step's `prepare_next_step_and_publish`!
+        const bool can_reuse_gpu_step_meta =
+            gpu_step_meta_ready_ &&
+            !eng.arch_->needs_host_step_prep() &&
+            !use_ngram &&
+            !any_grammar &&
+            (verify_k == gpu_meta_k_) &&
+            (any_mrope == gpu_meta_mrope_) &&
+            (any_lora == gpu_meta_lora_) &&
+            all_kv_pre_mapped &&
+            batch_identity_matches(dec_slots);
+
+        if (main_stream_dirty_) {
+            gpu_order_dec_after_main();
+            main_stream_dirty_ = false;
+        }
+
+        if (!can_reuse_gpu_step_meta) {
+            if (!use_ngram) {
+                flush_pending_gpu_drafts_to_host();
+            }
+
+            auto& stg = staging_.dec[dec_stage_idx_];
+            dec_stage_idx_ ^= 1;
+
+            for (int r = 0; r < B; ++r) {
+                const auto& sl = slots[static_cast<size_t>(dec_slots[static_cast<size_t>(r)])];
+                stg.rslots[r] = sl.slot_id;
+                const int64_t r_delta = sl.has_mrope ? sl.rope_delta : 0;
+                stg.mtp_deltas[r] = r_delta;
+                stg.ids[r * qlen] = sl.next_anchor;
+                if (use_ngram) {
+                    const int got = ngram_proposed_per_slot[static_cast<size_t>(r)];
+                    for (int dk = 0; dk < verify_k; ++dk) {
+                        stg.ids[r * qlen + 1 + dk] =
+                            (dk < got) ? ngram_drafts[static_cast<size_t>(r)][static_cast<size_t>(dk)] : 0;
+                    }
+                } else {
+                    for (int dk = 0; dk < verify_k; ++dk) {
+                        stg.ids[r * qlen + 1 + dk] = sl.pending_drafts[dk];
+                    }
+                }
+                for (int j = 0; j < qlen; ++j) {
+                    stg.pos[r * qlen + j]    = static_cast<int64_t>(sl.cur_seq_len + j);
+                    stg.kv[r * qlen + j]     = eng.kv_pool_.phys_kv_slot(sl.slot_id, sl.cur_seq_len + j);
+                    stg.treq[r * qlen + j]   = sl.slot_id;
+                    stg.deltas[r * qlen + j] = r_delta;
+                    if (any_lora) stg.lora[r * qlen + j] = sl.lora_slot_id;
+                }
+            }
+
+            const size_t n_toks = static_cast<size_t>(B * qlen);
+            eng.ctx_.parallel_for_ranks([&](int rank) {
+                auto& ar = eng.ctx_.arena[rank];
+                const hipStream_t st = eng.ctx_.decode_stream(rank, use_dec_st);
+                (void)hipMemcpyAsync(ar.step_req_slots, stg.rslots,
+                                     static_cast<size_t>(B) * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_input_ids, stg.ids,
+                                     n_toks * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_positions, stg.pos,
+                                     n_toks * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_kv_slots, stg.kv,
+                                     n_toks * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_tok_req_slot, stg.treq,
+                                     n_toks * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                if (any_mrope) {
+                    (void)hipMemcpyAsync(ar.step_rope_delta_dev, stg.deltas,
+                                         n_toks * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                    (void)hipMemcpyAsync(ar.mtp_rope_delta_dev, stg.mtp_deltas,
+                                         static_cast<size_t>(B) * sizeof(int64_t), hipMemcpyHostToDevice, st);
+                }
+                if (any_lora) {
+                    eng.lora_mgr_.upload_step_token_slots(rank, stg.lora, B * qlen, st);
+                }
+                (void)hipMemcpyAsync(ar.dev_ring_seq, staging_.zero64,
+                                     sizeof(uint64_t), hipMemcpyHostToDevice, st);
+                if (rank == root) {
+                    __atomic_store_n(ar.pinned_ring_seq, 0ULL, __ATOMIC_RELEASE);
+                    *ar.device_stop_flag = 0u;
+                }
+            });
+            gpu_ring_seq_ = 0ULL;
+
+            if (eng.arch_->needs_host_step_prep()) {
+                eng.arch_->prepare_host_step(eng.ctx_, stg.ids, stg.pos,
+                                             stg.treq, B * qlen, use_dec_st);
+            }
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
 
         UnifiedGraphKey gkey{};
         gkey.num_reqs         = B;
@@ -2599,78 +3173,179 @@ struct SybilaEngine::SchedulerImpl {
         gkey.sparse_mode      = sparse_mode;
         gkey.use_rope_delta   = any_mrope;
         gkey.stochastic_mode  = any_full_logits;
-        gkey.track_a_cumask   = eng.ctx_.track_a_streams_ready;
+        gkey.track_a_cumask   = use_dec_st;
         gkey.pp_stage         = -1;
         gkey.apply_logit_bias = any_logit_bias;
         gkey.skip_spec_draft  = use_ngram;
         gkey.has_lora         = any_lora;
 
-        bool ran_graph = false;
-        if (allow_graph) {
-            ran_graph = eng.graphs_.launch_or_capture(eng.ctx_, gkey, [&](int rank) {
-                eng.run_decode_verify_step_rank(rank, B, verify_k, max_step_ctx,
-                                                any_full_logits, any_mrope, true, nullptr, &extras);
-            });
+        bool try_graph = allow_graph;
+        for (int step_b = 0; step_b < burst_cap; ++step_b) {
+            const int step_ctx = compute_max_step_ctx(max_c + step_b * qlen, verify_k);
+            bool ran_graph = false;
+            if (try_graph) {
+                ran_graph = eng.graphs_.launch_or_capture(eng.ctx_, gkey, [&](int rank) {
+                    eng.run_decode_verify_step_rank(rank, B, verify_k, step_ctx,
+                                                    any_full_logits, any_mrope, true, nullptr, &extras);
+                });
+                if (!ran_graph) try_graph = false;
+            }
+            if (!ran_graph) {
+                eng.ctx_.parallel_for_ranks([&](int rank) {
+                    eng.run_decode_verify_step_rank(rank, B, verify_k, step_ctx,
+                                                    any_full_logits, any_mrope, false, nullptr, &extras);
+                });
+            }
         }
-        if (!ran_graph) {
-            eng.ctx_.parallel_for_ranks([&](int rank) {
-                eng.run_decode_verify_step_rank(rank, B, verify_k, max_step_ctx,
-                                                any_full_logits, any_mrope, false, nullptr, &extras);
-            });
-        }
+        dec_stream_dirty_ = true;
 
-        while (__atomic_load_n(eng.ctx_.arena[root].pinned_ring_seq, __ATOMIC_ACQUIRE) < 1ULL) {
-            std::this_thread::yield();
-        }
-        const double ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t0).count();
-        last_step_ms.store(ms, std::memory_order_relaxed);
-        sum_step_ms.store(sum_step_ms.load(std::memory_order_relaxed) + ms, std::memory_order_relaxed);
-        step_count.fetch_add(1, std::memory_order_relaxed);
+        // Real-time streaming drain of all `burst_cap` steps from host-pinned 64-bit ring!
+        const uint64_t step_seq_base = gpu_ring_seq_;
+        const uint64_t target_seq    = step_seq_base + static_cast<uint64_t>(burst_cap);
+        bool         deferred_finish[kMaxBatchSize] = {};
+        FinishReason deferred_reason[kMaxBatchSize] = {};
+        bool         any_jf_triggered = false;
 
-        // Read back newly proposed drafts (if !use_ngram && draft_k > 0) and exact logprobs (if any_logprobs)
-        std::vector<int32_t> h_drafts;
-        std::vector<float>   h_chosen_lp;
-        std::vector<int32_t> h_top_ids;
-        std::vector<float>   h_top_vals;
-        if ((!use_ngram && draft_k > 0) || any_logprobs) {
+        if (any_logprobs) {
+            // burst_cap == 1 when any_logprobs == true; wait for step, copy logprobs (+ drafts) via pinned DMA
+            int spins = 0;
+            while (__atomic_load_n(eng.ctx_.arena[root].pinned_ring_seq, __ATOMIC_ACQUIRE) < target_seq) {
+                if (spins < 64) { cpu_pause_sched(); ++spins; }
+                else { std::this_thread::yield(); spins = 0; }
+            }
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            last_step_ms.store(ms, std::memory_order_relaxed);
+            sum_step_ms.store(sum_step_ms.load(std::memory_order_relaxed) + ms, std::memory_order_relaxed);
+            step_count.fetch_add(1, std::memory_order_relaxed);
+
             (void)hipSetDevice(eng.ctx_.cfg.device_ids[static_cast<size_t>(root)]);
             const hipStream_t dec_st0 = eng.ctx_.decode_stream(root, use_dec_st);
+            const int32_t* drafts_ptr    = nullptr;
+            const float*   lp_chosen_ptr = nullptr;
+            const int32_t* lp_top_ids    = nullptr;
+            const float*   lp_top_vals   = nullptr;
             if (!use_ngram && draft_k > 0) {
-                h_drafts.resize(static_cast<size_t>(B * draft_k));
-                (void)hipMemcpyAsync(h_drafts.data(), eng.ctx_.arena[root].draft_tokens,
-                                     h_drafts.size() * sizeof(int32_t), hipMemcpyDeviceToHost,
-                                     dec_st0);
+                (void)hipMemcpyAsync(staging_.dec_drafts, eng.ctx_.arena[root].draft_tokens,
+                                     static_cast<size_t>(B * draft_k) * sizeof(int32_t),
+                                     hipMemcpyDeviceToHost, dec_st0);
+                drafts_ptr = staging_.dec_drafts;
             }
-            if (any_logprobs && eng.ctx_.arena[root].chosen_logprobs_dev) {
+            if (eng.ctx_.arena[root].chosen_logprobs_dev) {
                 const size_t nrows = static_cast<size_t>(B * qlen);
-                h_chosen_lp.resize(nrows, 0.0f);
-                (void)hipMemcpyAsync(h_chosen_lp.data(), eng.ctx_.arena[root].chosen_logprobs_dev,
+                (void)hipMemcpyAsync(staging_.dec_chosen_lp, eng.ctx_.arena[root].chosen_logprobs_dev,
                                      nrows * sizeof(float), hipMemcpyDeviceToHost, dec_st0);
+                lp_chosen_ptr = staging_.dec_chosen_lp;
                 if (max_top_k > 0 && eng.ctx_.arena[root].top_logprob_ids_dev &&
                     eng.ctx_.arena[root].top_logprob_vals_dev) {
                     const size_t tn = nrows * static_cast<size_t>(max_top_k);
-                    h_top_ids.resize(tn, -1);
-                    h_top_vals.resize(tn, 0.0f);
-                    (void)hipMemcpyAsync(h_top_ids.data(), eng.ctx_.arena[root].top_logprob_ids_dev,
+                    (void)hipMemcpyAsync(staging_.dec_top_ids, eng.ctx_.arena[root].top_logprob_ids_dev,
                                          tn * sizeof(int32_t), hipMemcpyDeviceToHost, dec_st0);
-                    (void)hipMemcpyAsync(h_top_vals.data(), eng.ctx_.arena[root].top_logprob_vals_dev,
+                    (void)hipMemcpyAsync(staging_.dec_top_vals, eng.ctx_.arena[root].top_logprob_vals_dev,
                                          tn * sizeof(float), hipMemcpyDeviceToHost, dec_st0);
+                    lp_top_ids  = staging_.dec_top_ids;
+                    lp_top_vals = staging_.dec_top_vals;
                 }
             }
             (void)hipStreamSynchronize(dec_st0);
+
+            const size_t slot_ring =
+                static_cast<size_t>((step_seq_base + 1ULL) & (static_cast<uint64_t>(kRingDepth) - 1ULL));
+            drain_batch_results(
+                dec_slots, slot_ring, drafts_ptr, ms,
+                lp_chosen_ptr, lp_top_ids, lp_top_vals, max_top_k,
+                use_ngram ? &ngram_proposed_per_slot : nullptr,
+                deferred_finish, deferred_reason,
+                /*defer_gpu_drafts=*/false, &any_jf_triggered);
+            gpu_drafts_valid_ = false;
+        } else {
+            // Zero-sync streaming drain across all `burst_cap` steps (0 hipStreamSynchronize!)
+            uint64_t drained = 0ULL;
+            auto t_prev_step = t0;
+            int spins = 0;
+            while (drained < static_cast<uint64_t>(burst_cap)) {
+                const uint64_t avail =
+                    __atomic_load_n(eng.ctx_.arena[root].pinned_ring_seq, __ATOMIC_ACQUIRE);
+                if (avail <= step_seq_base + drained) {
+                    if (spins < 64) { cpu_pause_sched(); ++spins; }
+                    else { std::this_thread::yield(); spins = 0; }
+                    continue;
+                }
+                spins = 0;
+                const auto t_now_step = std::chrono::steady_clock::now();
+                const uint64_t batch_avail = std::min(avail - step_seq_base, static_cast<uint64_t>(burst_cap));
+                const double span_ms = std::chrono::duration<double, std::milli>(t_now_step - t_prev_step).count();
+                const double per_s_ms = span_ms / static_cast<double>(batch_avail - drained);
+                t_prev_step = t_now_step;
+
+                while (drained < batch_avail) {
+                    const size_t slot_ring =
+                        static_cast<size_t>((step_seq_base + drained + 1ULL) &
+                                            (static_cast<uint64_t>(kRingDepth) - 1ULL));
+                    drain_batch_results(
+                        dec_slots, slot_ring, /*drafts_ptr=*/nullptr, per_s_ms,
+                        nullptr, nullptr, nullptr, 0,
+                        use_ngram ? &ngram_proposed_per_slot : nullptr,
+                        deferred_finish, deferred_reason,
+                        /*defer_gpu_drafts=*/(!use_ngram && draft_k > 0),
+                        &any_jf_triggered);
+                    ++drained;
+                }
+            }
+
+            const double burst_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            const double avg_b_ms = burst_ms / static_cast<double>(burst_cap);
+            last_step_ms.store(avg_b_ms, std::memory_order_relaxed);
+            sum_step_ms.store(sum_step_ms.load(std::memory_order_relaxed) + burst_ms, std::memory_order_relaxed);
+            step_count.fetch_add(static_cast<uint64_t>(burst_cap), std::memory_order_relaxed);
+
+            // Keep newly proposed drafts on GPU (zero blocking D2H sync!); lazily flushed only if needed!
+            if (!use_ngram && draft_k > 0) {
+                gpu_drafts_valid_ = true;
+                gpu_draft_slots_.assign(dec_slots.begin(), dec_slots.end());
+                gpu_draft_admit_seqs_.resize(static_cast<size_t>(B));
+                for (int r = 0; r < B; ++r) {
+                    gpu_draft_admit_seqs_[static_cast<size_t>(r)] =
+                        slots[static_cast<size_t>(dec_slots[static_cast<size_t>(r)])].admit_seq;
+                }
+                gpu_draft_k_ = draft_k;
+            } else {
+                gpu_drafts_valid_ = false;
+            }
+        }
+        gpu_ring_seq_ = target_seq;
+
+        // Finalize any slots that finished during this burst ONLY AFTER all GPU burst steps retired!
+        bool any_finished = false;
+        for (int r = 0; r < B; ++r) {
+            if (deferred_finish[r]) {
+                any_finished = true;
+                finish_slot(slots[static_cast<size_t>(dec_slots[static_cast<size_t>(r)])], deferred_reason[r]);
+            }
         }
 
-        // dev_ring_seq was reset to 0 -> 1 step increments it to 1 and publishes to ring_slot = (1 & 63) = 1!
-        drain_batch_results(
-            dec_slots, /*slot_ring=*/1ULL,
-            (!use_ngram && draft_k > 0) ? h_drafts.data() : nullptr,
-            ms,
-            h_chosen_lp.empty() ? nullptr : h_chosen_lp.data(),
-            h_top_ids.empty() ? nullptr : h_top_ids.data(),
-            h_top_vals.empty() ? nullptr : h_top_vals.data(),
-            max_top_k,
-            use_ngram ? &ngram_proposed_per_slot : nullptr);
+        // Preserve GPU-resident step metadata cache for zero-upload next step whenever invariants hold!
+        if (!any_finished &&
+            !any_jf_triggered &&
+            !eng.arch_->needs_host_step_prep() &&
+            !use_ngram &&
+            !any_grammar &&
+            (verify_k == draft_k)) {
+            gpu_step_meta_ready_ = true;
+            gpu_meta_slots_.assign(dec_slots.begin(), dec_slots.end());
+            gpu_meta_admit_seqs_.resize(static_cast<size_t>(B));
+            for (int r = 0; r < B; ++r) {
+                const int sid = dec_slots[static_cast<size_t>(r)];
+                gpu_meta_admit_seqs_[static_cast<size_t>(r)] = slots[static_cast<size_t>(sid)].admit_seq;
+                gpu_meta_mapped_toks_[static_cast<size_t>(sid)] = pre_mapped_toks_buf_[static_cast<size_t>(r)];
+            }
+            gpu_meta_k_     = verify_k;
+            gpu_meta_mrope_ = any_mrope;
+            gpu_meta_lora_  = any_lora;
+        } else {
+            gpu_step_meta_ready_ = false;
+        }
     }
 
     void loop() {
