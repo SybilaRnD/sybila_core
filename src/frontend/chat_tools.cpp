@@ -3873,6 +3873,7 @@ std::unique_ptr<IChatToolCodec> IChatToolCodec::create(ModelFamily family) {
         case ModelFamily::kNemoChonk: return std::make_unique<MistralChatCodec>();
         case ModelFamily::kQwen4:     return std::make_unique<qwen4_detail::Qwen4ChatCodec>();
         case ModelFamily::kDsv41:     return std::make_unique<dsv41_detail::Dsv41ChatCodec>();
+        case ModelFamily::kGeneric:   return std::make_unique<qwen4_detail::Qwen4ChatCodec>();
         default:                      return std::make_unique<MistralChatCodec>();
     }
 }

@@ -14,13 +14,46 @@ namespace sybila {
 
 namespace {
 
-inline int64_t phys_kv_slot(const PagedKvPool& pool, int req_slot, int pos) noexcept {
-    const int bs = pool.block_size();
-    const int lb = pos / bs;
-    const int lo = pos % bs;
-    const int32_t pb = pool.block_at(req_slot, lb);
-    if (pb < 0) return -1;
-    return static_cast<int64_t>(pb) * static_cast<int64_t>(bs) + static_cast<int64_t>(lo);
+inline void apply_logits_bitmask_and_bias(const CommonScratchArena& ar,
+                                          bool apply_bitmask,
+                                          bool per_row_bitmask,
+                                          bool apply_bias,
+                                          int num_reqs,
+                                          int qlen,
+                                          int vocab_size,
+                                          hipStream_t stream) {
+    if (apply_bitmask && per_row_bitmask) {
+        // Zero-ABI-change per-row bitmask: req_slots=nullptr, num_reqs=num_tokens, rows_per_req=1!
+        sybila_apply_vocab_bitmask_and_bias(
+            ar.full_logits_f32,
+            ar.vocab_bitmask_dev,
+            ar.bitmask_words,
+            nullptr, nullptr, nullptr, 0,
+            nullptr,
+            num_reqs * qlen, 1, vocab_size, stream);
+        if (apply_bias) {
+            sybila_apply_vocab_bitmask_and_bias(
+                ar.full_logits_f32,
+                nullptr, 0,
+                ar.logit_bias_ids_dev, ar.logit_bias_vals_dev, ar.logit_bias_counts_dev,
+                GpuContext::max_logit_bias_per_req,
+                ar.step_req_slots, num_reqs, qlen, vocab_size, stream);
+        }
+    } else if (apply_bitmask || apply_bias) {
+        sybila_apply_vocab_bitmask_and_bias(
+            ar.full_logits_f32,
+            apply_bitmask ? ar.vocab_bitmask_dev : nullptr,
+            apply_bitmask ? ar.bitmask_words : 0,
+            apply_bias ? ar.logit_bias_ids_dev : nullptr,
+            apply_bias ? ar.logit_bias_vals_dev : nullptr,
+            apply_bias ? ar.logit_bias_counts_dev : nullptr,
+            GpuContext::max_logit_bias_per_req,
+            ar.step_req_slots,
+            num_reqs,
+            qlen,
+            vocab_size,
+            stream);
+    }
 }
 
 } // namespace
@@ -156,12 +189,57 @@ bool SybilaEngine::init(const EngineConfig& cfg_in) {
         ng_cfg.max_draft_k = std::clamp(ctx_.cfg.ngram_spec_k, 1, kMaxSpecK);
         ngram_drafter_.init(ng_cfg);
     }
+    {
+        MixedBatchConfig mb_cfg{};
+        mb_cfg.token_budget      = std::min(512, std::max(64, ctx_.cfg.prefill_chunk_size));
+        mb_cfg.min_prefill_chunk = 64;
+        mb_cfg.max_prefill_chunk = std::max(64, ctx_.cfg.prefill_chunk_size);
+        mb_cfg.enable_mixed_step = ctx_.cfg.adaptive_prefill_chunk;
+        mixed_planner_.configure(mb_cfg);
+    }
 
     if (ctx_.cfg.cpu_offload_bytes > 0 && bytes_per_blk > 0) {
         if (!shm_arc_.init(ctx_.cfg.cpu_offload_bytes, bytes_per_blk,
                            /*bounce_mb=*/32, /*num_bounce_bufs=*/4,
                            ctx_.cfg.device_ids[0])) {
             std::fprintf(stderr, "[sybila] WARNING: ShmArcOffload::init failed; continuing GPU-only\n");
+        }
+    }
+
+    // Initialize Dynamic Multi-LoRA manager + auto-discover --lora-dir + load explicit --lora entries
+    if (ctx_.cfg.max_loras > 0) {
+        const int lora_layers = std::max(ctx_.manifest.num_layers, ctx_.manifest.num_blocks);
+        int lora_kv_heads = 0;
+        if (ctx_.manifest.family == ModelFamily::kQwen4) {
+            lora_kv_heads = ctx_.manifest.qwen4.attn_kv_heads;
+        } else if (ctx_.manifest.family == ModelFamily::kNemoChonk) {
+            lora_kv_heads = ctx_.manifest.nemochonk.dsa_n_kv_heads;
+        } else if (ctx_.manifest.family == ModelFamily::kGeneric) {
+            lora_kv_heads = ctx_.manifest.generic.num_key_value_heads;
+        }
+        if (!lora_mgr_.init(&ctx_, lora_layers, ctx_.cfg.max_loras, ctx_.cfg.max_lora_rank,
+                            max_toks, lora_kv_heads)) {
+            std::fprintf(stderr, "[sybila] WARNING: LoraManager::init failed; continuing without dynamic LoRA\n");
+        } else {
+            if (!ctx_.cfg.lora_dir.empty()) {
+                for (const auto& [lname, lpath] : discover_lora_adapters(ctx_.cfg.lora_dir)) {
+                    std::string lerr;
+                    if (!lora_mgr_.load_adapter(lname, lpath, &lerr)) {
+                        std::fprintf(stderr, "[sybila] WARNING: Auto-discovered LoRA '%s' (%s) skipped: %s\n",
+                                     lname.c_str(), lpath.c_str(), lerr.c_str());
+                    }
+                }
+            }
+            for (const auto& [lname, lpath] : ctx_.cfg.initial_loras) {
+                std::string lerr;
+                if (!lora_mgr_.load_adapter(lname, lpath, &lerr)) {
+                    std::fprintf(stderr, "[sybila] ERROR: Failed loading --lora %s=%s: %s\n",
+                                 lname.c_str(), lpath.c_str(), lerr.c_str());
+                    shutdown();
+                    return false;
+                }
+            }
+            last_lora_graph_ver_ = lora_mgr_.topology_version();
         }
     }
 
@@ -195,6 +273,7 @@ void SybilaEngine::shutdown() {
     }
     if (initialized_) {
         graphs_.clear(ctx_);
+        lora_mgr_.shutdown();
         prefix_cache_.clear(&kv_pool_);
         shm_arc_.shutdown();
         if (arch_) {
@@ -343,6 +422,35 @@ void SybilaEngine::clear_prefix_cache() {
     prefix_cache_.clear(&kv_pool_);
 }
 
+bool SybilaEngine::load_lora(const std::string& name, const std::string& adapter_dir, std::string* err) {
+    if (!initialized_ || !lora_mgr_.is_initialized()) {
+        if (err) *err = "Dynamic LoRA is disabled (--max-loras 0) or engine not initialized";
+        return false;
+    }
+    if (sleep_level_.load(std::memory_order_acquire) != 0) {
+        if (err) *err = "Engine is sleeping; wake_up before loading LoRA";
+        return false;
+    }
+    return lora_mgr_.load_adapter(name, adapter_dir, err);
+}
+
+bool SybilaEngine::unload_lora(const std::string& name, std::string* err) {
+    if (!initialized_ || !lora_mgr_.is_initialized()) {
+        if (err) *err = "Dynamic LoRA is disabled or engine not initialized";
+        return false;
+    }
+    return lora_mgr_.unload_adapter(name, err);
+}
+
+bool SybilaEngine::has_lora(std::string_view name) const {
+    return lora_mgr_.is_initialized() && lora_mgr_.has_adapter(name);
+}
+
+std::vector<LoraAdapterInfo> SybilaEngine::list_loras() const {
+    if (!lora_mgr_.is_initialized()) return {};
+    return lora_mgr_.list_adapters();
+}
+
 // ============================================================================
 // KV Block Table Upload, Eviction & Penalty Helpers
 // ============================================================================
@@ -454,10 +562,7 @@ void SybilaEngine::reset_slot_bitmask(int req_slot, bool use_dec_stream) {
     std::memset(ar.vocab_bitmask_host + offset, 0xFF, nbytes);
 
     (void)hipSetDevice(ctx_.cfg.device_ids[static_cast<size_t>(root)]);
-    const hipStream_t st =
-        (use_dec_stream && ctx_.cfg.enable_track_a_cumask && ctx_.track_a_streams_ready && ctx_.main_dec_streams[root])
-            ? ctx_.main_dec_streams[root]
-            : ctx_.main_streams[root];
+    const hipStream_t st = ctx_.decode_stream(root, use_dec_stream);
     (void)hipMemcpyAsync(ar.vocab_bitmask_dev + offset, ar.vocab_bitmask_host + offset,
                          nbytes, hipMemcpyHostToDevice, st);
     if (static_cast<size_t>(req_slot) < slot_bitmask_dirty_.size()) {
@@ -486,14 +591,35 @@ void SybilaEngine::update_slot_bitmask(int req_slot,
     }
 
     (void)hipSetDevice(ctx_.cfg.device_ids[static_cast<size_t>(root)]);
-    const hipStream_t st =
-        (use_dec_stream && ctx_.cfg.enable_track_a_cumask && ctx_.track_a_streams_ready && ctx_.main_dec_streams[root])
-            ? ctx_.main_dec_streams[root]
-            : ctx_.main_streams[root];
+    const hipStream_t st = ctx_.decode_stream(root, use_dec_stream);
     (void)hipMemcpyAsync(ar.vocab_bitmask_dev + offset, host_row, nbytes,
                          hipMemcpyHostToDevice, st);
     if (static_cast<size_t>(req_slot) < slot_bitmask_dirty_.size()) {
         slot_bitmask_dirty_[static_cast<size_t>(req_slot)] = 1u;
+    }
+}
+
+void SybilaEngine::upload_per_row_bitmasks(const uint32_t* packed_bitmasks,
+                                           int total_rows,
+                                           bool use_dec_stream) {
+    const int root = ctx_.last_stage_root();
+    auto& ar       = ctx_.arena[root];
+    if (!packed_bitmasks || total_rows <= 0 || ar.bitmask_words <= 0) return;
+    if (!ar.vocab_bitmask_dev || !ar.vocab_bitmask_host) return;
+
+    const int max_rows = std::max(ar.max_reqs, ar.max_dec_toks);
+    const int rows = std::min(total_rows, max_rows);
+    const size_t nbytes = static_cast<size_t>(rows) * static_cast<size_t>(ar.bitmask_words) * sizeof(uint32_t);
+    std::memcpy(ar.vocab_bitmask_host, packed_bitmasks, nbytes);
+
+    (void)hipSetDevice(ctx_.cfg.device_ids[static_cast<size_t>(root)]);
+    const hipStream_t st = ctx_.decode_stream(root, use_dec_stream);
+    (void)hipMemcpyAsync(ar.vocab_bitmask_dev, ar.vocab_bitmask_host, nbytes,
+                         hipMemcpyHostToDevice, st);
+
+    const int mark_n = std::min(rows, static_cast<int>(slot_bitmask_dirty_.size()));
+    for (int i = 0; i < mark_n; ++i) {
+        slot_bitmask_dirty_[static_cast<size_t>(i)] = 1u;
     }
 }
 
@@ -582,7 +708,8 @@ void SybilaEngine::snapshot_prefix_entry(int req_slot,
                                          bool is_sys_anchor,
                                          const std::vector<int32_t>& prompt,
                                          const MultimodalInput* mm,
-                                         int pinned_entry_idx) {
+                                         int pinned_entry_idx,
+                                         uint64_t lora_uid) {
     if (prefix_cache_.capacity() <= 0 || prefix_len <= 0) return;
 
     const int bs = kv_pool_.block_size();
@@ -628,7 +755,7 @@ void SybilaEngine::snapshot_prefix_entry(int req_slot,
 
     const int eidx = prefix_cache_.insert(
         prompt, prefix_len, full_blocks, boundary_dst, is_sys_anchor,
-        kv_pool_, spans, fb_tag, &pc_slot, pinned_entry_idx, &was_existing);
+        kv_pool_, spans, fb_tag, &pc_slot, pinned_entry_idx, &was_existing, lora_uid);
     // If entry already existed, skip re-snapshot (prevents writing into unreferenced boundary_dst!)
     if (eidx < 0 || was_existing) return;
 
@@ -719,6 +846,11 @@ void SybilaEngine::run_decode_stage_rank(int rank,
     targs.pp_stage                = stage;
     targs.pp_in_dev               = (stage > 0) ? ar.pp_act_in : nullptr;
     targs.pp_out_dev              = (!is_last)  ? ar.pp_act_out : nullptr;
+    LoraRuntimeView lora_view{};
+    if (ex.has_lora) {
+        lora_view = lora_mgr_.runtime_view_for_rank(rank, true);
+    }
+    targs.lora                    = lora_view.active ? &lora_view : nullptr;
     targs.prof                    = prof;
 
     arch_->forward_target_rank(ctx_, rank, targs);
@@ -746,10 +878,7 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
     auto& ar = ctx_.arena[rank];
     const int  root    = ctx_.last_stage_root();
     const bool is_root = (rank == root);
-    const hipStream_t stream =
-        (ctx_.cfg.enable_track_a_cumask && ctx_.track_a_streams_ready && ctx_.main_dec_streams[rank])
-            ? ctx_.main_dec_streams[rank]
-            : ctx_.main_streams[rank];
+    const hipStream_t stream = ctx_.decode_stream(rank);
     const int qlen        = spec_k + 1;
     const int num_tokens  = num_reqs * qlen;
     const int bt_stride   = kv_pool_.max_blocks_per_req();
@@ -784,21 +913,8 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
         sybila_xgmi_barrier(&ctx_.xgmi_peers[rank], stream);
         if (is_root) {
             sybila_gather_logits_f32(&ctx_.logits_peers, ar.full_logits_f32, num_tokens, stream);
-            if (ex.apply_bitmask || ex.apply_bias) {
-                sybila_apply_vocab_bitmask_and_bias(
-                    ar.full_logits_f32,
-                    ex.apply_bitmask ? ar.vocab_bitmask_dev : nullptr,
-                    ex.apply_bitmask ? ar.bitmask_words : 0,
-                    ex.apply_bias ? ar.logit_bias_ids_dev : nullptr,
-                    ex.apply_bias ? ar.logit_bias_vals_dev : nullptr,
-                    ex.apply_bias ? ar.logit_bias_counts_dev : nullptr,
-                    GpuContext::max_logit_bias_per_req,
-                    ar.step_req_slots,
-                    num_reqs,
-                    qlen,
-                    vocab_size,
-                    stream);
-            }
+            apply_logits_bitmask_and_bias(ar, ex.apply_bitmask, ex.per_row_bitmask, ex.apply_bias,
+                                          num_reqs, qlen, vocab_size, stream);
             sybila_apply_penalties_and_filter_probs(
                 ar.full_logits_f32,
                 ar.sampling_argmax,
@@ -835,21 +951,8 @@ void SybilaEngine::run_decode_verify_tail_rank(int rank,
             // softmax probabilities in full_logits_f32 never corrupt log-softmax computation.
             if (ex.compute_logprobs && ar.chosen_logprobs_dev != nullptr) {
                 sybila_gather_logits_f32(&ctx_.logits_peers, ar.full_logits_f32, num_tokens, stream);
-                if (ex.apply_bitmask || ex.apply_bias) {
-                    sybila_apply_vocab_bitmask_and_bias(
-                        ar.full_logits_f32,
-                        ex.apply_bitmask ? ar.vocab_bitmask_dev : nullptr,
-                        ex.apply_bitmask ? ar.bitmask_words : 0,
-                        ex.apply_bias ? ar.logit_bias_ids_dev : nullptr,
-                        ex.apply_bias ? ar.logit_bias_vals_dev : nullptr,
-                        ex.apply_bias ? ar.logit_bias_counts_dev : nullptr,
-                        GpuContext::max_logit_bias_per_req,
-                        ar.step_req_slots,
-                        num_reqs,
-                        qlen,
-                        vocab_size,
-                        stream);
-                }
+                apply_logits_bitmask_and_bias(ar, ex.apply_bitmask, ex.per_row_bitmask, ex.apply_bias,
+                                              num_reqs, qlen, vocab_size, stream);
                 const int top_k_lp = std::clamp(ex.top_logprobs_k, 0, GpuContext::max_top_logprobs);
                 sybila_compute_token_logprobs(
                     ar.full_logits_f32,
@@ -1162,10 +1265,7 @@ void SybilaEngine::broadcast_stage_control_from_last(int num_tokens,
     ctx_.parallel_for_stage(last_s, [&](int src_rank) {
         const int tr      = ctx_.tp_rank_of(src_rank);
         const int src_dev = ctx_.cfg.device_ids[static_cast<size_t>(src_rank)];
-        const hipStream_t src_st =
-            (use_dec_streams && ctx_.track_a_streams_ready && ctx_.main_dec_streams[src_rank])
-                ? ctx_.main_dec_streams[src_rank]
-                : ctx_.main_streams[src_rank];
+        const hipStream_t src_st = ctx_.decode_stream(src_rank, use_dec_streams);
         const auto& sar = ctx_.arena[src_rank];
 
         for (int s = 0; s < last_s; ++s) {
@@ -1197,10 +1297,7 @@ void SybilaEngine::broadcast_stage_control_from_last(int num_tokens,
     ctx_.parallel_for_ranks([&](int dst_rank) {
         if (ctx_.stage_of(dst_rank) >= last_s) return;
         const int src_rank = ctx_.global_rank(last_s, ctx_.tp_rank_of(dst_rank));
-        const hipStream_t dst_st =
-            (use_dec_streams && ctx_.track_a_streams_ready && ctx_.main_dec_streams[dst_rank])
-                ? ctx_.main_dec_streams[dst_rank]
-                : ctx_.main_streams[dst_rank];
+        const hipStream_t dst_st = ctx_.decode_stream(dst_rank, use_dec_streams);
         (void)hipStreamWaitEvent(dst_st, ctx_.pp_handoff_ev[src_rank], 0);
     });
 }
@@ -1330,13 +1427,13 @@ GenerateResult SybilaEngine::generate_batch_impl(
             int32_t h_qsl[2] = {0, clen};
             for (int i = 0; i < clen; ++i) {
                 h_pos[static_cast<size_t>(i)] = static_cast<int64_t>(pos + i);
-                h_kv[static_cast<size_t>(i)]  = phys_kv_slot(kv_pool_, r, pos + i);
+                h_kv[static_cast<size_t>(i)]  = kv_pool_.phys_kv_slot(r, pos + i);
             }
 
             const int pf_mode = (pos == 0) ? 1 : 2;
             const int32_t next_cslot = (pf_mode == 1) ? 0 : (cslot ^ 1);
             const int64_t bridge_pos = static_cast<int64_t>(pos - 1);
-            const int64_t bridge_kv  = (pos > 0) ? phys_kv_slot(kv_pool_, r, pos - 1) : -1;
+            const int64_t bridge_kv  = (pos > 0) ? kv_pool_.phys_kv_slot(r, pos - 1) : -1;
 
             auto upload_pf_meta = [&](int rank) {
                 auto& ar = ctx_.arena[rank];
@@ -1626,7 +1723,7 @@ GenerateResult SybilaEngine::generate_batch_impl(
         }
         for (int j = 0; j <= K; ++j) {
             h_init_pos[static_cast<size_t>(r * (K + 1) + j)]    = static_cast<int64_t>(c + j);
-            h_init_kv[static_cast<size_t>(r * (K + 1) + j)]     = phys_kv_slot(kv_pool_, r, c + j);
+            h_init_kv[static_cast<size_t>(r * (K + 1) + j)]     = kv_pool_.phys_kv_slot(r, c + j);
             h_init_treq[static_cast<size_t>(r * (K + 1) + j)]   = r;
             h_init_deltas[static_cast<size_t>(r * (K + 1) + j)] = r_delta;
         }
@@ -1675,7 +1772,7 @@ GenerateResult SybilaEngine::generate_batch_impl(
         for (int r = 0; r < B; ++r) {
             const int last_p = std::max(0, cur_seq_lens[static_cast<size_t>(r)] - 1);
             cpos[static_cast<size_t>(r)] = static_cast<int64_t>(last_p);
-            ckv[static_cast<size_t>(r)]  = phys_kv_slot(kv_pool_, r, last_p);
+            ckv[static_cast<size_t>(r)]  = kv_pool_.phys_kv_slot(r, last_p);
         }
         ctx_.parallel_for_stage(last_s, [&](int rank) {
             auto& ar = ctx_.arena[rank];
@@ -1949,10 +2046,7 @@ GenerateResult SybilaEngine::generate_batch_impl(
         if (needs_host_prep) {
             if (K > 0) {
                 (void)hipSetDevice(ctx_.cfg.device_ids[static_cast<size_t>(root)]);
-                const hipStream_t dec_st0 =
-                    (use_dec_st && ctx_.main_dec_streams[root])
-                        ? ctx_.main_dec_streams[root]
-                        : ctx_.main_streams[root];
+                const hipStream_t dec_st0 = ctx_.decode_stream(root, use_dec_st);
                 (void)hipMemcpyAsync(h_step_drafts.data(), ctx_.arena[root].draft_tokens,
                                      static_cast<size_t>(B * K) * sizeof(int32_t),
                                      hipMemcpyDeviceToHost, dec_st0);
@@ -1975,10 +2069,7 @@ GenerateResult SybilaEngine::generate_batch_impl(
 
     // Drain any in-flight rank 1..TP-1 tail work cleanly before releasing active KV blocks!
     ctx_.parallel_for_ranks([&](int rank) {
-        const hipStream_t dec_st =
-            (ctx_.cfg.enable_track_a_cumask && ctx_.track_a_streams_ready && ctx_.main_dec_streams[rank])
-                ? ctx_.main_dec_streams[rank]
-                : ctx_.main_streams[rank];
+        const hipStream_t dec_st = ctx_.decode_stream(rank);
         (void)hipStreamSynchronize(dec_st);
     });
 

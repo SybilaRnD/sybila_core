@@ -3,6 +3,13 @@
 // Zero-overhead pluggable IModelArch implementation calling libsybila_kernels.so C ABI directly.
 
 #include "models/nemochonk/nemochonk_arch.hpp"
+#include "models/common/gemm_moe_helpers.hpp"
+#include "models/common/hip_mem.hpp"
+#include "models/common/kv_block_ops.hpp"
+#include "models/common/lora_helpers.hpp"
+#include "models/common/stage_timer.hpp"
+#include "sybila/detail/dtype_conv.hpp"
+#include "sybila/lora.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -31,16 +38,17 @@ constexpr int kDsaIdxBf16RowBytes    = 256;
 constexpr int kDsaIdxWkWeightsPadRows = 144; // 128 wk + 4 weights + 12 pad (16-row MFMA aligned)
 constexpr int kMxfp4BlockSize        = 32;
 
-inline size_t align_up(size_t n, size_t a) noexcept {
-    return (n + a - 1) & ~(a - 1);
-}
+using models_common::hip_free_ptr;
+using models_common::StageTag;
+using StageTimer = models_common::RankStageTimer<256>;
 
-template <typename T>
-void hip_free_ptr(T*& p) {
-    if (p != nullptr) {
-        (void)hipFree(p);
-        p = nullptr;
-    }
+inline void bf16_gemm(GpuContext& ctx, int rank,
+                      const void* A_bf16, const void* B_bf16, void* C_out,
+                      int M, int N, int K,
+                      bool out_is_f32, bool nt_weights,
+                      hipStream_t stream) noexcept
+{
+    models_common::bf16_gemm<32>(ctx, rank, A_bf16, B_bf16, C_out, M, N, K, out_is_f32, nt_weights, stream);
 }
 
 bool hip_malloc_zero(void** ptr, size_t bytes, const char* tag) {
@@ -102,56 +110,6 @@ bool upload_gpu_tracked(T*& dst, const void* src, size_t bytes, hipStream_t stre
         tracker->push_back(RecT::make(dst, bytes));
     }
     return true;
-}
-
-inline uint8_t f32_to_e4m3fn_rne_cpu(float x) {
-    uint32_t u = 0;
-    std::memcpy(&u, &x, sizeof(u));
-    const uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
-    const uint32_t abs_u = u & 0x7FFFFFFFu;
-    if (abs_u == 0u || abs_u > 0x7F800000u) return sign;
-    if (abs_u >= 0x43E00000u) return static_cast<uint8_t>(sign | 0x7Eu);
-    const int32_t e_biased = static_cast<int32_t>(abs_u >> 23) - 120;
-    if (e_biased >= 1) {
-        const uint32_t mant23 = abs_u & 0x007FFFFFu;
-        const uint32_t m3     = mant23 >> 20;
-        const uint32_t rem    = mant23 & 0x000FFFFFu;
-        uint32_t code = (static_cast<uint32_t>(e_biased) << 3) | m3;
-        if (rem > 0x00080000u || (rem == 0x00080000u && (code & 1u))) ++code;
-        if (code > 0x7Eu) code = 0x7Eu;
-        return static_cast<uint8_t>(sign | code);
-    }
-    const float scaled = std::fabs(x) * 512.0f;
-    const float fl = std::floor(scaled);
-    const float frac = scaled - fl;
-    int ki = static_cast<int>(fl);
-    if (frac > 0.5f || (frac == 0.5f && (ki & 1))) ++ki;
-    if (ki <= 0) return sign;
-    if (ki >= 8) return static_cast<uint8_t>(sign | 0x08u);
-    return static_cast<uint8_t>(sign | static_cast<uint8_t>(ki));
-}
-
-inline uint8_t f32_scale_to_ue8m0_cpu(float s) {
-    if (!std::isfinite(s) || s <= 0.0f) return 0u;
-    uint32_t u = 0;
-    std::memcpy(&u, &s, sizeof(u));
-    uint32_t exp = (u + 0x007FFFFFu) >> 23;
-    if (exp < 1u) return 1u;
-    if (exp > 254u) return 254u;
-    return static_cast<uint8_t>(exp);
-}
-
-inline float ue8m0_inv_f32_cpu(uint8_t s_u8) {
-    if (s_u8 == 0u) return 0.0f;
-    return std::ldexp(1.0f, 127 - static_cast<int>(s_u8));
-}
-
-inline uint16_t f32_to_bf16_rne_cpu(float f) {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
-    const uint32_t lsb = (u >> 16) & 1u;
-    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
 }
 
 std::string resolve_tok_embeddings_name(const SafetensorsIndex& ckpt) {
@@ -288,7 +246,7 @@ bool quantize_bf16_slice_to_mxfp8_gpu(
                         const float inv_s = ue8m0_inv_f32_cpu(s_u8);
                         const uint16_t* sb = src_row + static_cast<size_t>(b * 32);
                         for (int k = 0; k < 32; ++k) {
-                            db[k] = f32_to_e4m3fn_rne_cpu(bf16_to_f32_cpu(sb[k]) * inv_s);
+                            db[k] = f32_to_e4m3fn_rne_cpu<true>(bf16_to_f32_cpu(sb[k]) * inv_s);
                         }
                     }
                 }
@@ -415,82 +373,6 @@ inline int choose_dsa_splits(
     return std::max(1, std::min(want, cap));
 }
 
-inline void bf16_gemm(
-    GpuContext& ctx, int rank,
-    const void* A_bf16, const void* B_bf16, void* C_out,
-    int M, int N, int K,
-    bool out_is_f32, bool nt_weights,
-    hipStream_t stream)
-{
-    if (M <= 0 || N <= 0 || K <= 0) return;
-    if (M <= 32) {
-        sybila_gemm_bf16_small_m(
-            A_bf16, B_bf16, C_out, M, N, K,
-            out_is_f32 ? 1 : 0, nt_weights ? 1 : 0, stream);
-    } else {
-        ctx.rocblas[rank].set_stream(stream);
-        ctx.rocblas[rank].gemm_bf16_nt(A_bf16, B_bf16, C_out, M, N, K, out_is_f32);
-    }
-}
-
-enum class StageTag : int {
-    None = 0, Embed, Recurrent, Attn, DenseFfn, Moe, CommRes, LmHead
-};
-
-struct StageTimer {
-    static constexpr int kMaxMarks = 256;
-    hipStream_t stream = nullptr;
-    hipEvent_t  events[kMaxMarks] = {};
-    StageTag    tags[kMaxMarks] = {};
-    int         count = 0;
-    int         allocated = 0;
-    bool        active = false;
-
-    StageTimer(hipStream_t s, bool enable) : stream(s), active(enable) {
-        if (!active) return;
-        for (int i = 0; i < kMaxMarks; ++i) {
-            if (hipEventCreate(&events[i]) != hipSuccess) {
-                active = false;
-                break;
-            }
-            ++allocated;
-        }
-    }
-    ~StageTimer() {
-        for (int i = 0; i < allocated; ++i) {
-            if (events[i]) (void)hipEventDestroy(events[i]);
-        }
-    }
-    void mark(StageTag tag) {
-        if (!active || count >= allocated) return;
-        tags[count] = tag;
-        (void)hipEventRecord(events[count], stream);
-        ++count;
-    }
-    void finalize(StageProfile* prof) {
-        if (!active || prof == nullptr || count < 2) return;
-        (void)hipStreamSynchronize(stream);
-        float total_ms = 0.0f;
-        (void)hipEventElapsedTime(&total_ms, events[0], events[count - 1]);
-        prof->total_ms += static_cast<double>(total_ms);
-        for (int i = 0; i + 1 < count; ++i) {
-            float dt = 0.0f;
-            (void)hipEventElapsedTime(&dt, events[i], events[i + 1]);
-            const double d = static_cast<double>(dt);
-            switch (tags[i + 1]) {
-                case StageTag::Embed:     prof->embed_ms     += d; break;
-                case StageTag::Recurrent: prof->recurrent_ms += d; break;
-                case StageTag::Attn:      prof->attn_ms      += d; break;
-                case StageTag::DenseFfn:  prof->dense_ffn_ms += d; break;
-                case StageTag::Moe:       prof->moe_ms       += d; break;
-                case StageTag::CommRes:   prof->comm_res_ms  += d; break;
-                case StageTag::LmHead:    prof->lm_head_ms   += d; break;
-                case StageTag::None:      break;
-            }
-        }
-    }
-};
-
 struct MoeHostStaging {
     std::vector<uint8_t> w1, s1, w2, s2;
 };
@@ -605,7 +487,7 @@ size_t NemoChonkArch::estimate_non_kv_vram_bytes(const EngineConfig& cfg, const 
     return max_stage_vram;
 }
 
-void NemoChonkArch::carve_arch_arena(
+size_t NemoChonkArch::carve_arch_arena(
     const EngineConfig& cfg, const ModelManifest& m,
     void* base, int max_toks, int max_dec_toks,
     RankArchArena& out) const
@@ -629,13 +511,9 @@ void NemoChonkArch::carve_arch_arena(
     const int max_tiles     = std::max((max_toks * p.num_experts_per_tok + 31) / 32 + p.num_experts,
                                        max_dec_toks * p.num_experts_per_tok + p.num_experts);
 
-    uint8_t* ptr = static_cast<uint8_t*>(base);
-    size_t off = 0;
+    models_common::BumpArenaCarver carver(base, 256);
     auto carve = [&](auto*& field, size_t bytes) {
-        off = align_up(off, 256);
-        using T = std::remove_pointer_t<std::remove_reference_t<decltype(field)>>;
-        field = ptr ? reinterpret_cast<T*>(ptr + off) : nullptr;
-        off += bytes;
+        carver.carve(field, bytes, /*min_bytes=*/0);
     };
 
     carve(out.streams_a,           static_cast<size_t>(max_toks) * wide_H * 2ULL);
@@ -682,6 +560,7 @@ void NemoChonkArch::carve_arch_arena(
     carve(out.moe_tile_cnt,        static_cast<size_t>(max_tiles) * 4ULL);
     carve(out.moe_num_tiles,       sizeof(int32_t));
     carve(out.mtp_concat_local,    static_cast<size_t>(max_toks) * mtp_k_l * 2ULL);
+    return carver.offset;
 }
 
 size_t NemoChonkArch::extra_arena_bytes(
@@ -689,13 +568,7 @@ size_t NemoChonkArch::extra_arena_bytes(
     int max_toks, int max_dec_toks) const
 {
     RankArchArena dummy{};
-    // Run exact layout calculation against a non-null sentinel pointer to measure total bytes
-    uintptr_t base_addr = 0x100000ULL;
-    carve_arch_arena(cfg, m, reinterpret_cast<void*>(base_addr), max_toks, max_dec_toks, dummy);
-    const int tp = std::max(cfg.tp_size, 1);
-    const size_t tail = static_cast<size_t>(max_toks) * ((2 * m.hidden_size) / tp) * 2ULL;
-    const uintptr_t end_addr = reinterpret_cast<uintptr_t>(dummy.mtp_concat_local) + tail;
-    return align_up(static_cast<size_t>(end_addr - base_addr), 4096);
+    return align_up(carve_arch_arena(cfg, m, nullptr, max_toks, max_dec_toks, dummy), 4096);
 }
 
 // ============================================================================
@@ -869,9 +742,8 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
 
         hipStream_t st = ctx.main_streams[rank];
         RankWeights& rw = weights_[rank];
-        auto* trk = &weight_slots_[rank];
-        trk->clear();
-        std::vector<uint8_t>().swap(host_weight_slab_[rank]);
+        sleep_mgr_.clear_rank(rank);
+        auto* trk = &sleep_mgr_.slots[rank];
         MoeHostStaging moe_stg;
 
         auto load_wide_conn = [&](const std::string& pfx, WideResWeights& dst) -> bool {
@@ -949,7 +821,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                    load_bf16_tensor_gpu(ckpt, pfx + ".wo.weight", H, gdp_out_dim, 0, H, h_off * p.gdp_v_head_dim, z_l, &dst.o_proj, st, trk);
         };
 
-        auto load_dsa = [&](const std::string& pfx, DsaWeights& dst) -> bool {
+        auto load_dsa = [&](const std::string& pfx, int block_idx, DsaWeights& dst) -> bool {
             const int q_rows_l  = dsa_qh_l * p.dsa_head_dim;
             const int q_row_off = tp_rank * q_rows_l;
             std::vector<uint16_t> qkv(static_cast<size_t>(dsa_qkv_rows) * H, 0);
@@ -960,6 +832,11 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             }
             if (!upload_gpu_tracked(dst.qkv_proj, qkv.data(), qkv.size() * 2ULL, st, (pfx + ".qkv").c_str(), trk)) return false;
             if (!load_bf16_tensor_gpu(ckpt, pfx + ".wo.weight", H, p.dsa_n_heads * p.dsa_head_dim, 0, H, q_row_off, q_rows_l, &dst.o_proj, st, trk)) return false;
+            if (!models_common::merge_packed_qkv_o_lora_bf16(
+                    cfg.lora_merge_path, block_idx, tp_rank, tp_size_, p.dsa_n_kv_heads,
+                    dst.qkv_proj, q_rows_l, p.dsa_head_dim, H, dst.o_proj, q_rows_l, st)) {
+                return false;
+            }
 
             const std::string ip = pfx + ".indexer";
             if (!load_bf16_tensor_gpu(ckpt, ip + ".q_input_norm.weight", 1, H, 0, 1, 0, H, &dst.idx_q_input_norm_w, st, trk) ||
@@ -1107,7 +984,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                 load_ok.store(false);
                 return;
             }
-            if (sp.has_dsa && !load_dsa(ap + ".attention", bw.dsa)) {
+            if (sp.has_dsa && !load_dsa(ap + ".attention", b, bw.dsa)) {
                 load_ok.store(false);
                 return;
             }
@@ -1145,7 +1022,7 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
                                       cfg.use_mxfp8_decode ? &mtp.mtp_linear_mxfp8.weight : nullptr,
                                       cfg.use_mxfp8_decode ? &mtp.mtp_linear_mxfp8.weight_scale : nullptr) ||
                 !load_bf16_tensor_gpu(ckpt, "mtp_layers.0.attention_norm.weight", 1, H, 0, 1, 0, H, &mtp.attn_norm, st, trk) ||
-                !load_dsa("mtp_layers.0.attention", mtp.dsa) ||
+                !load_dsa("mtp_layers.0.attention", -1, mtp.dsa) ||
                 !load_bf16_tensor_gpu(ckpt, "mtp_layers.0.ffn_norm.weight", 1, H, 0, 1, 0, H, &mtp.ffn_norm, st, trk) ||
                 !load_moe("mtp_layers.0", /*has_wide_res=*/false, mtp.moe)) {
                 load_ok.store(false);
@@ -1160,9 +1037,9 @@ bool NemoChonkArch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         free_weights(ctx);
         return false;
     }
-    weights_loaded_ = true;
-    spec_loaded_    = weights_[ctx.last_stage_root()].mtp.loaded;
-    sleep_level_    = 0;
+    weights_loaded_        = true;
+    spec_loaded_           = weights_[ctx.last_stage_root()].mtp.loaded;
+    sleep_mgr_.sleep_level = 0;
     const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "[sybila][nemochonk] Loaded 40 blocks%s across PP=%d x TP=%d (EP=%d) in %.2fs (mxfp8=%d)\n",
                  spec_loaded_ ? " + MTP-3" : "", pp_size_, tp_size_, ep_size_, elapsed_s, cfg.use_mxfp8_decode ? 1 : 0);
@@ -1381,12 +1258,11 @@ void NemoChonkArch::free_weights(GpuContext& ctx) {
         hip_free_ptr(rw.mtp.final_norm);
         rw.mtp.loaded = false;
         rw = RankWeights{};
-        weight_slots_[rank].clear();
-        std::vector<uint8_t>().swap(host_weight_slab_[rank]);
+        sleep_mgr_.clear_rank(rank);
     }
-    weights_loaded_ = false;
-    spec_loaded_    = false;
-    sleep_level_    = 0;
+    weights_loaded_        = false;
+    spec_loaded_           = false;
+    sleep_mgr_.sleep_level = 0;
 }
 
 void NemoChonkArch::free_resources(GpuContext& ctx) {
@@ -1399,171 +1275,15 @@ void NemoChonkArch::free_resources(GpuContext& ctx) {
 }
 
 bool NemoChonkArch::sleep_weights(GpuContext& ctx, int level) {
-    if (level != 1 && level != 2) return false;
-    if (!weights_loaded_ && sleep_level_ == 0) return false;
-    if (total_ranks_ <= 0 || tp_size_ <= 0) return false;
-    if (sleep_level_ == level) return true;
-    if (sleep_level_ == 2 && level == 1) return false;
-
-    const auto t0 = std::chrono::steady_clock::now();
-
-    if (level == 2) {
-        ctx.parallel_for_ranks([&](int rank) {
-            (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
-            (void)hipDeviceSynchronize();
-        });
-        free_weights(ctx);
-        sleep_level_ = 2;
-        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "[sybila][nemochonk] Sleep L2 complete in %.2fs (0 VRAM, 0 host backup)\n", dt);
-        return true;
-    }
-
-    // Level 1: two-phase atomic GPU -> Host RAM backup + hipFree
-    std::atomic<bool> copy_ok{true};
-    std::atomic<size_t> total_bytes_all{0};
-    ctx.parallel_for_ranks([&](int rank) {
-        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
-        (void)hipDeviceSynchronize();
-        hipStream_t st = ctx.dma_streams[rank] ? ctx.dma_streams[rank] : ctx.main_streams[rank];
-
-        size_t total_b = 0;
-        for (const auto& rec : weight_slots_[rank]) {
-            if (rec.get(rec.slot) != nullptr) total_b += rec.bytes;
-        }
-        try {
-            host_weight_slab_[rank].resize(total_b);
-        } catch (const std::bad_alloc&) {
-            copy_ok.store(false, std::memory_order_release);
-            return;
-        }
-
-        size_t off = 0;
-        bool ok = true;
-        for (const auto& rec : weight_slots_[rank]) {
-            void* p = rec.get(rec.slot);
-            if (p == nullptr || rec.bytes == 0) continue;
-            if (hipMemcpyAsync(host_weight_slab_[rank].data() + off, p, rec.bytes,
-                               hipMemcpyDeviceToHost, st) != hipSuccess) {
-                ok = false;
-                break;
-            }
-            off += rec.bytes;
-        }
-        if (ok && hipStreamSynchronize(st) != hipSuccess) ok = false;
-        if (!ok) {
-            copy_ok.store(false, std::memory_order_release);
-            return;
-        }
-        total_bytes_all.fetch_add(total_b, std::memory_order_relaxed);
-    });
-
-    if (!copy_ok.load()) {
-        for (int r = 0; r < total_ranks_ && r < kMaxTp; ++r) {
-            std::vector<uint8_t>().swap(host_weight_slab_[r]);
-        }
-        return false;
-    }
-
-    ctx.parallel_for_ranks([&](int rank) {
-        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
-        for (const auto& rec : weight_slots_[rank]) {
-            void* p = rec.get(rec.slot);
-            if (p != nullptr) {
-                (void)hipFree(p);
-                rec.set(rec.slot, nullptr);
-            }
-        }
-    });
-
-    sleep_level_ = 1;
-    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[sybila][nemochonk] Sleep L1 complete in %.2fs (%.2f GiB offloaded to host RAM)\n",
-                 dt, static_cast<double>(total_bytes_all.load()) / (1024.0 * 1024.0 * 1024.0));
-    return true;
+    return sleep_mgr_.sleep(
+        ctx, "nemochonk", total_ranks_, tp_size_, weights_loaded_, level,
+        [this](GpuContext& c) { free_weights(c); });
 }
 
 bool NemoChonkArch::wake_weights(GpuContext& ctx, SafetensorsIndex* ckpt_for_l2) {
-    if (sleep_level_ == 0) return true;
-    const auto t0 = std::chrono::steady_clock::now();
-
-    if (sleep_level_ == 2) {
-        bool ok = false;
-        if (ckpt_for_l2 != nullptr) {
-            ok = load_weights(ctx, *ckpt_for_l2);
-        } else if (!ctx.cfg.model_dir.empty()) {
-            SafetensorsIndex tmp_ckpt;
-            std::string err;
-            if (tmp_ckpt.open(ctx.cfg.model_dir, &err)) {
-                ok = load_weights(ctx, tmp_ckpt);
-            }
-        }
-        if (!ok) {
-            sleep_level_ = 2;
-            return false;
-        }
-        sleep_level_ = 0;
-        return true;
-    }
-
-    // Level 1 wake: allocate GPU weight buffers & stream H2D in parallel (rollback-safe!)
-    std::atomic<bool> wake_ok{true};
-    std::atomic<size_t> total_bytes_all{0};
-    ctx.parallel_for_ranks([&](int rank) {
-        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
-        hipStream_t st = ctx.dma_streams[rank] ? ctx.dma_streams[rank] : ctx.main_streams[rank];
-        const auto& slab = host_weight_slab_[rank];
-        size_t off = 0;
-        bool ok = true;
-        for (const auto& rec : weight_slots_[rank]) {
-            if (rec.bytes == 0) continue;
-            if (off + rec.bytes > slab.size()) {
-                ok = false;
-                break;
-            }
-            void* p = nullptr;
-            if (hipMalloc(&p, rec.bytes) != hipSuccess || p == nullptr) {
-                ok = false;
-                break;
-            }
-            rec.set(rec.slot, p);
-            if (hipMemcpyAsync(p, slab.data() + off, rec.bytes,
-                               hipMemcpyHostToDevice, st) != hipSuccess) {
-                ok = false;
-                break;
-            }
-            off += rec.bytes;
-        }
-        if (ok && hipStreamSynchronize(st) != hipSuccess) ok = false;
-        if (!ok) {
-            wake_ok.store(false, std::memory_order_release);
-            return;
-        }
-        total_bytes_all.fetch_add(off, std::memory_order_relaxed);
-    });
-
-    if (!wake_ok.load()) {
-        ctx.parallel_for_ranks([&](int rank) {
-            (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
-            for (const auto& rec : weight_slots_[rank]) {
-                void* p = rec.get(rec.slot);
-                if (p != nullptr) {
-                    (void)hipFree(p);
-                    rec.set(rec.slot, nullptr);
-                }
-            }
-        });
-        return false;
-    }
-
-    for (int r = 0; r < total_ranks_ && r < kMaxTp; ++r) {
-        std::vector<uint8_t>().swap(host_weight_slab_[r]);
-    }
-    sleep_level_ = 0;
-    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[sybila][nemochonk] Wake L1 complete in %.2fs (%.2f GiB restored to GPU)\n",
-                 dt, static_cast<double>(total_bytes_all.load()) / (1024.0 * 1024.0 * 1024.0));
-    return true;
+    return sleep_mgr_.wake(
+        ctx, "nemochonk", total_ranks_, ckpt_for_l2,
+        [this](GpuContext& c, SafetensorsIndex& ckpt) { return load_weights(c, ckpt); });
 }
 
 int32_t* NemoChonkArch::block_table_dev(int rank) const { return states_[rank].block_table; }
@@ -1602,37 +1322,9 @@ void NemoChonkArch::copy_kv_block_rank(
     GpuContext& ctx, int rank, int32_t src_phys_block, int32_t dst_phys_block, hipStream_t stream)
 {
     (void)ctx;
-    auto& st = states_[rank];
-    if (src_phys_block < 0 || dst_phys_block < 0 || src_phys_block == dst_phys_block) return;
-    if (src_phys_block >= st.max_blocks || dst_phys_block >= st.max_blocks) return;
-
-    const size_t t_src = static_cast<size_t>(src_phys_block) * st.target_kv_blk_bytes;
-    const size_t t_dst = static_cast<size_t>(dst_phys_block) * st.target_kv_blk_bytes;
-    const size_t i_src = static_cast<size_t>(src_phys_block) * st.idx_blk_bytes;
-    const size_t i_dst = static_cast<size_t>(dst_phys_block) * st.idx_blk_bytes;
-
-    for (int d = 0; d < kNemoChonkNumDsaLayers; ++d) {
-        if (st.dsa_kv_cache[d] != nullptr) {
-            (void)hipMemcpyAsync(static_cast<uint8_t*>(st.dsa_kv_cache[d]) + t_dst,
-                                 static_cast<const uint8_t*>(st.dsa_kv_cache[d]) + t_src,
-                                 st.target_kv_blk_bytes, hipMemcpyDeviceToDevice, stream);
-        }
-        if (st.dsa_idx_k_cache[d] != nullptr) {
-            (void)hipMemcpyAsync(static_cast<uint8_t*>(st.dsa_idx_k_cache[d]) + i_dst,
-                                 static_cast<const uint8_t*>(st.dsa_idx_k_cache[d]) + i_src,
-                                 st.idx_blk_bytes, hipMemcpyDeviceToDevice, stream);
-        }
-    }
-    if (st.mtp_kv_cache != nullptr) {
-        (void)hipMemcpyAsync(static_cast<uint8_t*>(st.mtp_kv_cache) + static_cast<size_t>(dst_phys_block) * st.mtp_kv_blk_bytes,
-                             static_cast<const uint8_t*>(st.mtp_kv_cache) + static_cast<size_t>(src_phys_block) * st.mtp_kv_blk_bytes,
-                             st.mtp_kv_blk_bytes, hipMemcpyDeviceToDevice, stream);
-    }
-    if (st.mtp_idx_k_cache != nullptr) {
-        (void)hipMemcpyAsync(static_cast<uint8_t*>(st.mtp_idx_k_cache) + i_dst,
-                             static_cast<const uint8_t*>(st.mtp_idx_k_cache) + i_src,
-                             st.idx_blk_bytes, hipMemcpyDeviceToDevice, stream);
-    }
+    models_common::copy_kv_block_from_pools(
+        states_[rank].max_blocks, src_phys_block, dst_phys_block, stream,
+        [&](auto&& fn) { for_each_kv_pool(rank, fn); });
 }
 
 void NemoChonkArch::snapshot_prefix_slot_rank(
@@ -1725,31 +1417,9 @@ void NemoChonkArch::restore_prefix_slot_rank(
 void NemoChonkArch::get_block_offload_slices(
     int rank, int32_t phys_block, std::vector<void*>& ptrs, std::vector<size_t>& sizes) const
 {
-    ptrs.clear();
-    sizes.clear();
-    const auto& st = states_[rank];
-    if (phys_block < 0 || phys_block >= st.max_blocks) return;
-
-    const size_t t_off = static_cast<size_t>(phys_block) * st.target_kv_blk_bytes;
-    const size_t i_off = static_cast<size_t>(phys_block) * st.idx_blk_bytes;
-    for (int d = 0; d < kNemoChonkNumDsaLayers; ++d) {
-        if (st.dsa_kv_cache[d] != nullptr) {
-            ptrs.push_back(static_cast<uint8_t*>(st.dsa_kv_cache[d]) + t_off);
-            sizes.push_back(st.target_kv_blk_bytes);
-        }
-        if (st.dsa_idx_k_cache[d] != nullptr) {
-            ptrs.push_back(static_cast<uint8_t*>(st.dsa_idx_k_cache[d]) + i_off);
-            sizes.push_back(st.idx_blk_bytes);
-        }
-    }
-    if (st.mtp_kv_cache != nullptr) {
-        ptrs.push_back(static_cast<uint8_t*>(st.mtp_kv_cache) + static_cast<size_t>(phys_block) * st.mtp_kv_blk_bytes);
-        sizes.push_back(st.mtp_kv_blk_bytes);
-    }
-    if (st.mtp_idx_k_cache != nullptr) {
-        ptrs.push_back(static_cast<uint8_t*>(st.mtp_idx_k_cache) + i_off);
-        sizes.push_back(st.idx_blk_bytes);
-    }
+    models_common::collect_kv_offload_slices(
+        states_[rank].max_blocks, phys_block, ptrs, sizes,
+        [&](auto&& fn) { for_each_kv_pool(rank, fn); });
 }
 
 // ============================================================================
@@ -1806,21 +1476,21 @@ void NemoChonkArch::run_routed_moe_trunk(
     }
 
     // Phase 2.5 T <= 64 TOK_CA zero-atomic MXFP4 MoE cutoff (100% deterministic across B=1..16 K=3!)
-    if (ep_active) {
-        const ExpertRange er = ep_expert_range(p.num_experts, ep_size_, ctx.tp_rank_of(rank));
-        if (num_tokens <= 64) {
-            sybila_moe_plan_groups_ep(
-                ar.topk_ids, num_tokens, p.num_experts_per_tok,
-                er.start, er.count,
-                ar.ep_local_topk_ids,
-                nullptr, nullptr, nullptr,
-                nullptr, nullptr, nullptr, nullptr,
-                0, s);
+    const models_common::MoePlanBuffers plan{
+        ar.topk_ids, ar.ep_local_topk_ids,
+        ar.moe_exp_cnt, ar.moe_exp_off, ar.moe_sorted,
+        ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles,
+        ar.moe_latent_f32
+    };
+    models_common::dispatch_moe_ep_or_tp<64>(
+        plan, ep_active, num_tokens, p.moe_latent_dim, p.num_experts, ep_size_,
+        ctx.tp_rank_of(rank), p.num_experts_per_tok, s,
+        [&](const int32_t* active_ids) noexcept {
             sybila_moe_mxfp4_w1(
                 ar.moe_latent_in,
                 moe.experts_w1,
                 moe.experts_s1,
-                ar.ep_local_topk_ids,
+                active_ids,
                 ar.moe_inter,
                 num_tokens,
                 p.moe_latent_dim,
@@ -1833,7 +1503,7 @@ void NemoChonkArch::run_routed_moe_trunk(
                 ar.moe_inter,
                 moe.experts_w2,
                 moe.experts_s2,
-                ar.ep_local_topk_ids,
+                active_ids,
                 ar.topk_weights,
                 ar.moe_latent_f32,
                 num_tokens,
@@ -1841,18 +1511,8 @@ void NemoChonkArch::run_routed_moe_trunk(
                 inter_l,
                 p.num_experts_per_tok,
                 s);
-        } else {
-            (void)hipMemsetAsync(
-                ar.moe_latent_f32, 0,
-                static_cast<size_t>(num_tokens) * p.moe_latent_dim * sizeof(float), s);
-            sybila_moe_plan_groups_ep(
-                ar.topk_ids, num_tokens, p.num_experts_per_tok,
-                er.start, er.count,
-                ar.ep_local_topk_ids,
-                ar.moe_exp_cnt, ar.moe_exp_off, ar.moe_sorted,
-                ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles,
-                /*tile_m=*/32, s);
-            const int max_tiles = (num_tokens * p.num_experts_per_tok + 31) / 32 + er.count;
+        },
+        [&](int max_tiles) noexcept {
             sybila_moe_mxfp4_grouped_w1(
                 ar.moe_latent_in, moe.experts_w1, moe.experts_s1, ar.moe_sorted,
                 ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles, max_tiles,
@@ -1862,53 +1522,7 @@ void NemoChonkArch::run_routed_moe_trunk(
                 ar.moe_inter, moe.experts_w2, moe.experts_s2, ar.moe_sorted, ar.topk_weights,
                 ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles, max_tiles,
                 ar.moe_latent_f32, p.moe_latent_dim, inter_l, p.num_experts_per_tok, s);
-        }
-    } else if (num_tokens <= 64) {
-        sybila_moe_mxfp4_w1(
-            ar.moe_latent_in,
-            moe.experts_w1,
-            moe.experts_s1,
-            ar.topk_ids,
-            ar.moe_inter,
-            num_tokens,
-            p.moe_latent_dim,
-            inter_l,
-            p.num_experts_per_tok,
-            SYBILA_MOE_ACT_CLAMPED_RELU2,
-            p.clamp_relu2_scale,
-            s);
-        sybila_moe_mxfp4_w2_reduce(
-            ar.moe_inter,
-            moe.experts_w2,
-            moe.experts_s2,
-            ar.topk_ids,
-            ar.topk_weights,
-            ar.moe_latent_f32,
-            num_tokens,
-            p.moe_latent_dim,
-            inter_l,
-            p.num_experts_per_tok,
-            s);
-    } else {
-        (void)hipMemsetAsync(
-            ar.moe_latent_f32, 0,
-            static_cast<size_t>(num_tokens) * p.moe_latent_dim * sizeof(float), s);
-        sybila_moe_plan_groups(
-            ar.topk_ids, num_tokens, p.num_experts_per_tok, p.num_experts,
-            ar.moe_exp_cnt, ar.moe_exp_off, ar.moe_sorted,
-            ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles,
-            /*tile_m=*/32, s);
-        const int max_tiles = (num_tokens * p.num_experts_per_tok + 31) / 32 + p.num_experts;
-        sybila_moe_mxfp4_grouped_w1(
-            ar.moe_latent_in, moe.experts_w1, moe.experts_s1, ar.moe_sorted,
-            ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles, max_tiles,
-            ar.moe_inter, p.moe_latent_dim, inter_l, p.num_experts_per_tok,
-            SYBILA_MOE_ACT_CLAMPED_RELU2, p.clamp_relu2_scale, s);
-        sybila_moe_mxfp4_grouped_w2_reduce(
-            ar.moe_inter, moe.experts_w2, moe.experts_s2, ar.moe_sorted, ar.topk_weights,
-            ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles, max_tiles,
-            ar.moe_latent_f32, p.moe_latent_dim, inter_l, p.num_experts_per_tok, s);
-    }
+        });
 }
 
 void NemoChonkArch::run_routed_moe_up_proj(
@@ -1949,7 +1563,8 @@ void NemoChonkArch::run_dsa_sublayer(
     void* kv_cache, void* idx_k_cache, const void* x_in_bf16,
     const int64_t* positions_dev, const int64_t* kv_slots_dev,
     const int32_t* tok_req_slot_dev, int num_tokens, int max_ctx_len,
-    bool is_prefill, int kv_fp8, int idx_fp8, hipStream_t s)
+    bool is_prefill, int kv_fp8, int idx_fp8, hipStream_t s,
+    int layer_idx, const LoraRuntimeView* lora)
 {
     auto& ar = arch_arena_[rank];
     auto& ca = ctx.arena[rank];
@@ -1962,6 +1577,10 @@ void NemoChonkArch::run_dsa_sublayer(
     // 1. QKV projection + split Q & insert K/V into paged kv_cache
     bf16_gemm(ctx, rank, x_in_bf16, dsa.qkv_proj, ar.dsa_qkv,
               num_tokens, qkv_rows, m.hidden_size, false, true, s);
+    if (lora && lora->active && layer_idx >= 0) {
+        lora->apply_packed_qkv(layer_idx, x_in_bf16, ar.dsa_qkv, num_tokens, m.hidden_size,
+                               q_heads_l * p.dsa_head_dim, p.dsa_n_kv_heads * p.dsa_head_dim, s);
+    }
 
     sybila_dsa_kv_insert(
         ar.dsa_qkv, qkv_rows, kv_slots_dev, kv_cache, ar.dsa_q,
@@ -2018,6 +1637,10 @@ void NemoChonkArch::run_dsa_sublayer(
     // 4. RowParallel o_proj -> partial ar.sublayer_out [T, H]
     bf16_gemm(ctx, rank, ar.dsa_attn_out, dsa.o_proj, ar.sublayer_out,
               num_tokens, m.hidden_size, q_heads_l * p.dsa_head_dim, false, true, s);
+    if (lora && lora->active && layer_idx >= 0) {
+        lora->apply(layer_idx, LoraTarget::kOProj, ar.dsa_attn_out, q_heads_l * p.dsa_head_dim, 0,
+                    ar.sublayer_out, m.hidden_size, 0, num_tokens, q_heads_l * p.dsa_head_dim, m.hidden_size, false, s);
+    }
 }
 
 void NemoChonkArch::run_lm_head_rank(
@@ -2034,38 +1657,24 @@ void NemoChonkArch::run_lm_head_rank(
     const bool use_mxfp8_lm =
         is_draft_mtp && ctx.cfg.use_mxfp8_decode && w.lm_head_mxfp8.valid() && (lm_rows <= 16);
 
+    if (!use_mxfp8_lm) {
+        models_common::dispatch_lm_head_bf16(
+            ctx, rank, x_lm_bf16, w.lm_head, lm_rows, m.hidden_size,
+            vocab_l, tp_rank * vocab_l, output_full_logits, preds_out_dev, s);
+        return;
+    }
+
     if (!output_full_logits) {
-        if (use_mxfp8_lm) {
-            sybila_lm_head_mxfp8_greedy_argmax_f32(
-                x_lm_bf16, w.lm_head_mxfp8.weight, w.lm_head_mxfp8.weight_scale,
-                ca.lm_row_best, lm_rows, m.hidden_size, vocab_l, tp_rank * vocab_l, s);
-        } else {
-            sybila_lm_head_greedy_argmax_f32(
-                x_lm_bf16, w.lm_head, ca.lm_row_best,
-                lm_rows, m.hidden_size, vocab_l, tp_rank * vocab_l, s);
-        }
+        sybila_lm_head_mxfp8_greedy_argmax_f32(
+            x_lm_bf16, w.lm_head_mxfp8.weight, w.lm_head_mxfp8.weight_scale,
+            ca.lm_row_best, lm_rows, m.hidden_size, vocab_l, tp_rank * vocab_l, s);
         sybila_xgmi_argmax_reduce(
             &ctx.xgmi_peers[rank], ca.lm_row_best, preds_out_dev, lm_rows,
             ctx.xgmi[rank].seq_cnt, s);
     } else {
-        if (use_mxfp8_lm) {
-            sybila_lm_head_mxfp8_logits_f32(
-                x_lm_bf16, w.lm_head_mxfp8.weight, w.lm_head_mxfp8.weight_scale,
-                ca.local_logits_f32, lm_rows, m.hidden_size, vocab_l, s);
-        } else if (lm_rows <= 8) {
-            sybila_lm_head_logits_f32(
-                x_lm_bf16, w.lm_head, ca.local_logits_f32,
-                lm_rows, m.hidden_size, vocab_l, s);
-        } else if (lm_rows <= 32) {
-            sybila_gemm_bf16_small_m(
-                x_lm_bf16, w.lm_head, ca.local_logits_f32,
-                lm_rows, vocab_l, m.hidden_size, /*out_is_f32=*/1, /*nt_weights=*/1, s);
-        } else {
-            ctx.rocblas[rank].set_stream(s);
-            ctx.rocblas[rank].gemm_bf16_nt(
-                x_lm_bf16, w.lm_head, ca.local_logits_f32,
-                lm_rows, vocab_l, m.hidden_size, /*out_f32=*/true);
-        }
+        sybila_lm_head_mxfp8_logits_f32(
+            x_lm_bf16, w.lm_head_mxfp8.weight, w.lm_head_mxfp8.weight_scale,
+            ca.local_logits_f32, lm_rows, m.hidden_size, vocab_l, s);
     }
 }
 
@@ -2145,8 +1754,7 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
     const bool is_last  = ctx.is_last_stage(rank);
     const StageLayerRange range = layer_range_for_stage(kNemoChonkNumBlocks, std::max(ctx.pp_size, 1), stage);
 
-    StageTimer timer(s, args.prof != nullptr && rank == ctx.last_stage_root() && !args.graph_capture_mode);
-    timer.mark(StageTag::None);
+    StageTimer timer(args.prof != nullptr && rank == ctx.last_stage_root() && !args.graph_capture_mode, s);
 
     // 1. Stage Entry: Stage 0 embeds into 3x WideRes; stages 1..PP-1 consume pp_in zero-copy!
     void* pp_in  = (!is_first) ? ((args.pp_in_dev  != nullptr) ? args.pp_in_dev  : ca.pp_act_in)  : nullptr;
@@ -2260,7 +1868,8 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
             }
 
             // Phase 2.5 Fused T<=2 Gated RMSNorm + o_proj (for TP8/TP4/TP2: H_LOCAL in {3, 6, 12})
-            if (num_tokens <= 2 && (gdp_heads_l == 3 || gdp_heads_l == 6 || gdp_heads_l == 12)) {
+            const bool gdp_o_lora = (args.lora && args.lora->has_module(b, LoraTarget::kOProj));
+            if (!gdp_o_lora && num_tokens <= 2 && (gdp_heads_l == 3 || gdp_heads_l == 6 || gdp_heads_l == 12)) {
                 sybila_gdp_gated_rmsnorm_oproj_fused(
                     ar.gdp_core_out, ar.gdp_qkvz_ab, gdp_in_rows, gdp_z_offset,
                     blk.gdp.o_norm_w, blk.gdp.o_proj, ar.sublayer_out,
@@ -2271,6 +1880,10 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
                     blk.gdp.o_norm_w, ar.gdp_norm_out, num_tokens, gdp_heads_l, m.rms_norm_eps, s);
                 bf16_gemm(ctx, rank, ar.gdp_norm_out, blk.gdp.o_proj, ar.sublayer_out,
                           num_tokens, H, gdp_out_dim_l, false, true, s);
+                if (gdp_o_lora) {
+                    args.lora->apply(b, LoraTarget::kOProj, ar.gdp_norm_out, gdp_out_dim_l, 0,
+                                     ar.sublayer_out, H, 0, num_tokens, gdp_out_dim_l, H, false, s);
+                }
             }
             timer.mark(StageTag::Recurrent);
         } else {
@@ -2278,7 +1891,7 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
             run_dsa_sublayer(
                 ctx, rank, blk.dsa, st.dsa_kv_cache[d_ord], st.dsa_idx_k_cache[d_ord],
                 ar.sublayer_in, ca.step_positions, ca.step_kv_slots, ca.step_tok_req_slot,
-                num_tokens, args.max_ctx_len, is_prefill, kv_fp8, idx_fp8, s);
+                num_tokens, args.max_ctx_len, is_prefill, kv_fp8, idx_fp8, s, b, args.lora);
             timer.mark(StageTag::Attn);
         }
 
@@ -2318,10 +1931,24 @@ void NemoChonkArch::forward_target_rank(GpuContext& ctx, int rank, const TargetF
 
         // Phase B: Dense FFN or MoE Shared + K-sharded Up-Proj -> Single FFN xGMI AR #2
         if (spec.has_dense_ffn) {
-            mxfp8_or_bf16(ar.sublayer_in, blk.dense_ffn.w1, blk.dense_ffn.w1_mxfp8, ar.ffn_inter,
-                          num_tokens, dense_inter_l, H, /*fuse_relu2=*/true);
+            const bool ffn_w1_lora = (args.lora && args.lora->has_module(b, LoraTarget::kGateProj));
+            if (ffn_w1_lora) {
+                mxfp8_or_bf16(ar.sublayer_in, blk.dense_ffn.w1, blk.dense_ffn.w1_mxfp8, ar.ffn_inter,
+                              num_tokens, dense_inter_l, H, /*fuse_relu2=*/false);
+                args.lora->apply(b, LoraTarget::kGateProj, ar.sublayer_in, H, 0,
+                                 ar.ffn_inter, dense_inter_l, 0, num_tokens, H, dense_inter_l, false, s);
+                sybila_clamped_relu2_bf16(ar.ffn_inter, ar.ffn_inter,
+                                          static_cast<int64_t>(num_tokens) * dense_inter_l, p.clamp_relu2_scale, s);
+            } else {
+                mxfp8_or_bf16(ar.sublayer_in, blk.dense_ffn.w1, blk.dense_ffn.w1_mxfp8, ar.ffn_inter,
+                              num_tokens, dense_inter_l, H, /*fuse_relu2=*/true);
+            }
             mxfp8_or_bf16(ar.ffn_inter, blk.dense_ffn.w2, blk.dense_ffn.w2_mxfp8, ar.sublayer_out,
                           num_tokens, H, dense_inter_l, /*fuse_relu2=*/false);
+            if (args.lora && args.lora->active) {
+                args.lora->apply(b, LoraTarget::kDownProj, ar.ffn_inter, dense_inter_l, 0,
+                                 ar.sublayer_out, H, 0, num_tokens, dense_inter_l, H, false, s);
+            }
             timer.mark(StageTag::DenseFfn);
 
             sybila_xgmi_ar_wide_write_read_norm(

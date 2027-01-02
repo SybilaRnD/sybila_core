@@ -1,4 +1,7 @@
 #include "sybila/presets.hpp"
+#include "sybila/detail/proto_json.hpp"
+#include "sybila/lora.hpp"
+#include "tokenizer_common.hpp"
 #include "runtime/mini_json.hpp"
 
 #include <algorithm>
@@ -18,29 +21,11 @@ namespace sybila {
 namespace {
 
 using json::JsonValue;
-
-std::string to_lower_ascii(std::string_view s) {
-    std::string out(s.size(), '\0');
-    for (size_t i = 0; i < s.size(); ++i) {
-        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
-    }
-    return out;
-}
-
-std::string join_path(const std::string& dir, const std::string& rel) {
-    if (dir.empty()) return rel;
-    if (dir.back() == '/' || dir.back() == '\\') return dir + rel;
-    return dir + "/" + rel;
-}
+using proto_detail::to_lower_ascii;
+using tokenizer_detail::join_path;
 
 bool read_file_to_string(const std::string& path, std::string& out) {
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) return false;
-    const std::streamsize sz = ifs.tellg();
-    if (sz < 0 || sz > 4 * 1024 * 1024) return false;
-    out.resize(static_cast<size_t>(sz));
-    ifs.seekg(0, std::ios::beg);
-    return static_cast<bool>(ifs.read(out.data(), sz));
+    return tokenizer_detail::read_file_to_string(path, out, 4 * 1024 * 1024);
 }
 
 bool resolve_preset_impl(
@@ -138,6 +123,7 @@ bool parse_preset_json_impl(
 
     if (!read_int("tp", ov.tp_size) || !read_int("tp_size", ov.tp_size)) return false;
     if (!read_int("pp", ov.pp_size) || !read_int("pp_size", ov.pp_size)) return false;
+    if (!read_int("dp", ov.dp_size) || !read_int("dp_size", ov.dp_size)) return false;
     if (!read_int("ep", ov.ep_size) || !read_int("ep_size", ov.ep_size)) return false;
     if (!read_int("spec_k", ov.spec_k) || !read_int("mtp_k", ov.spec_k)) return false;
     if (!read_int("max_batch_size", ov.max_batch_size) || !read_int("max_batch", ov.max_batch_size)) return false;
@@ -217,6 +203,40 @@ bool parse_preset_json_impl(
     if (!read_int("default_top_k", ov.default_top_k)) return false;
     if (!read_float("default_min_p", ov.default_min_p)) return false;
 
+    if (!read_int("max_loras", ov.max_loras)) return false;
+    if (!read_int("max_lora_rank", ov.max_lora_rank)) return false;
+    if (!read_str("lora_dir", ov.lora_dir)) return false;
+    if (!read_str("lora_merge", ov.lora_merge_path) || !read_str("lora_merge_path", ov.lora_merge_path)) return false;
+    if (const auto* jl = root.get("loras"); jl && !jl->is_null()) {
+        std::vector<std::pair<std::string, std::string>> lvec;
+        if (jl->is_object()) {
+            for (const auto& [k, v] : jl->oval) {
+                if (!v.is_string() || v.sval.empty() || !is_valid_lora_name(k)) {
+                    if (err) *err = "Field 'loras' object entries must map valid adapter name -> non-empty path";
+                    return false;
+                }
+                lvec.emplace_back(k, v.sval);
+            }
+        } else if (jl->is_array()) {
+            for (const auto& item : jl->aval) {
+                if (!item.is_string()) {
+                    if (err) *err = "Field 'loras' array entries must be strings";
+                    return false;
+                }
+                std::string ln, lp, lerr;
+                if (!parse_lora_cli_spec(item.sval, ln, lp, &lerr)) {
+                    if (err) *err = lerr;
+                    return false;
+                }
+                lvec.emplace_back(std::move(ln), std::move(lp));
+            }
+        } else {
+            if (err) *err = "Field 'loras' must be an object {name: path} or array of 'name=path'";
+            return false;
+        }
+        ov.loras = std::move(lvec);
+    }
+
     if (ov.cpu_offload_gib && (!std::isfinite(*ov.cpu_offload_gib) || *ov.cpu_offload_gib < 0.0 || *ov.cpu_offload_gib > 1048576.0)) {
         if (err) *err = "Preset cpu_offload_gib must be finite and in [0, 1048576]";
         return false;
@@ -234,16 +254,20 @@ bool parse_preset_json_impl(
         return false;
     }
 
-    // Validate PP/TP/EP if specified
-    if (ov.tp_size && (*ov.tp_size != 1 && *ov.tp_size != 2 && *ov.tp_size != 4 && *ov.tp_size != 8)) {
+    // Validate PP/TP/DP/EP if specified
+    if (ov.tp_size && !is_valid_parallel_degree(*ov.tp_size)) {
         if (err) *err = "Preset tp_size must be 1, 2, 4, or 8";
         return false;
     }
-    if (ov.pp_size && (*ov.pp_size != 1 && *ov.pp_size != 2 && *ov.pp_size != 4 && *ov.pp_size != 8)) {
+    if (ov.pp_size && !is_valid_parallel_degree(*ov.pp_size)) {
         if (err) *err = "Preset pp_size must be 1, 2, 4, or 8";
         return false;
     }
-    if (ov.ep_size && (*ov.ep_size != 1 && *ov.ep_size != 2 && *ov.ep_size != 4 && *ov.ep_size != 8)) {
+    if (ov.dp_size && !is_valid_parallel_degree(*ov.dp_size)) {
+        if (err) *err = "Preset dp_size must be 1, 2, 4, or 8";
+        return false;
+    }
+    if (ov.ep_size && !is_valid_parallel_degree(*ov.ep_size)) {
         if (err) *err = "Preset ep_size must be 1, 2, 4, or 8";
         return false;
     }
@@ -257,9 +281,26 @@ bool parse_preset_json_impl(
     } else {
         out = std::move(ov);
     }
-    if (out.ep_size && *out.ep_size > 1 && out.tp_size && *out.ep_size != *out.tp_size) {
-        if (err) *err = "Preset ep_size (>1) must equal tp_size (Zero-All-to-All TP+EP, DP=1)";
-        return false;
+    {
+        const int dp = out.dp_size.value_or(1);
+        const int pp = out.pp_size.value_or(1);
+        const int tp = out.tp_size.value_or(1);
+        if (dp > 1 && pp > 1) {
+            if (err) *err = "Preset cannot combine dp_size > 1 with pp_size > 1";
+            return false;
+        }
+        if (dp > 1 && out.tp_size && (dp * tp > kMaxTp)) {
+            if (err) *err = "Preset dp_size * tp_size exceeds max 8 GPUs";
+            return false;
+        }
+        if (out.ep_size && *out.ep_size > 1 && out.tp_size) {
+            const int ep = *out.ep_size;
+            const bool ep_ok = (dp > 1) ? (ep == dp * tp || ep == dp) : (ep == tp);
+            if (!ep_ok) {
+                if (err) *err = "Preset ep_size (>1) must equal tp_size (DP=1) or dp_size*tp_size / dp_size (DP>1)";
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -435,6 +476,7 @@ void merge_preset_overlay(PresetConfig& base, const PresetConfig& ov) {
     take(base.port,                  ov.port);
     take(base.tp_size,               ov.tp_size);
     take(base.pp_size,               ov.pp_size);
+    take(base.dp_size,               ov.dp_size);
     take(base.ep_size,               ov.ep_size);
     take(base.devices,               ov.devices);
     take(base.spec_k,                ov.spec_k);
@@ -466,6 +508,11 @@ void merge_preset_overlay(PresetConfig& base, const PresetConfig& ov) {
     take(base.default_top_p,         ov.default_top_p);
     take(base.default_top_k,         ov.default_top_k);
     take(base.default_min_p,         ov.default_min_p);
+    take(base.max_loras,             ov.max_loras);
+    take(base.max_lora_rank,         ov.max_lora_rank);
+    take(base.lora_dir,              ov.lora_dir);
+    take(base.lora_merge_path,       ov.lora_merge_path);
+    take(base.loras,                 ov.loras);
 }
 
 void adapt_preset_for_family(
@@ -503,6 +550,9 @@ void adapt_preset_for_family(
             if (!preset.spec_k) preset.spec_k = 4;
             if (!preset.load_engram) preset.load_engram = true;
             if (!preset.enable_hsaco) preset.enable_hsaco = true;
+        } else if (family == ModelFamily::kGeneric) {
+            if (!preset.tp_size) preset.tp_size = floor_pow2_cap(avail, 2);
+            if (!preset.spec_k) preset.spec_k = 0;
         }
     } else if (nm == "multiagent") {
         if (family == ModelFamily::kNemoChonk) {
@@ -542,6 +592,10 @@ void adapt_preset_for_family(
             }
             if (!preset.spec_k) preset.spec_k = 4;
             if (!preset.load_engram) preset.load_engram = true;
+        } else if (family == ModelFamily::kGeneric) {
+            if (!preset.pp_size) preset.pp_size = 1;
+            if (!preset.tp_size) preset.tp_size = floor_pow2_cap(avail, 2);
+            if (!preset.spec_k) preset.spec_k = 0;
         }
     } else if (nm == "longctx") {
         if (family == ModelFamily::kQwen4) {
@@ -552,6 +606,8 @@ void adapt_preset_for_family(
         } else if (family == ModelFamily::kDsv41) {
             if (!preset.spec_k) preset.spec_k = 4;
             if (!preset.load_engram) preset.load_engram = true;
+        } else if (family == ModelFamily::kGeneric) {
+            if (!preset.spec_k) preset.spec_k = 0;
         }
     }
 }
@@ -643,7 +699,9 @@ std::string format_presets_table(const std::vector<PresetConfig>& presets) {
     for (const auto& p : presets) {
         char row[256];
         std::string pxt = "auto";
-        if (p.pp_size && p.tp_size) {
+        if (p.dp_size && *p.dp_size > 1) {
+            pxt = "D" + std::to_string(*p.dp_size) + "x" + std::to_string(p.tp_size.value_or(1));
+        } else if (p.pp_size && p.tp_size) {
             pxt = std::to_string(*p.pp_size) + "x" + std::to_string(*p.tp_size);
         } else if (p.pp_size) {
             pxt = std::to_string(*p.pp_size) + "x*";

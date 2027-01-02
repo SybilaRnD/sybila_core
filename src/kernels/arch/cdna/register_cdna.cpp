@@ -13,12 +13,49 @@ void register_cdna_ops(OpTable& t) noexcept {
     // Full domains implemented in arch/cdna/hip/
     SYBILA_OPS_COMM(SYBILA_BIND_CDNA_OP)
     SYBILA_OPS_MOE(SYBILA_BIND_CDNA_OP)
-    SYBILA_OPS_SAMPLING(SYBILA_BIND_CDNA_OP)
     SYBILA_OPS_GDP(SYBILA_BIND_CDNA_OP)
     SYBILA_OPS_DSA(SYBILA_BIND_CDNA_OP)
     SYBILA_OPS_GDN(SYBILA_BIND_CDNA_OP)
     SYBILA_OPS_QSA(SYBILA_BIND_CDNA_OP)
-    SYBILA_OPS_MLA(SYBILA_BIND_CDNA_OP)
+    SYBILA_OPS_STD(SYBILA_BIND_CDNA_OP)
+    SYBILA_OPS_LORA(SYBILA_BIND_CDNA_OP)
+
+    // Partial domain: sampling (std_logit_softcap_f32 inherits pure-HIP generic/)
+    SYBILA_BIND_OP(t, sampling, gather_selected_rows_bf16,               cdna);
+    SYBILA_BIND_OP(t, sampling, gather_logits_f32,                       cdna);
+    SYBILA_BIND_OP(t, sampling, apply_vocab_bitmask_and_bias,            cdna);
+    SYBILA_BIND_OP(t, sampling, compute_token_logprobs,                  cdna);
+    SYBILA_BIND_OP(t, sampling, apply_penalties_and_filter_probs,        cdna);
+    SYBILA_BIND_OP(t, sampling, sample_and_record_tokens,                cdna);
+    SYBILA_BIND_OP(t, sampling, mtp_speculative_verify_rank0,            cdna);
+    SYBILA_BIND_OP(t, sampling, mtp_verify_and_commit,                   cdna);
+    SYBILA_BIND_OP(t, sampling, mtp_commit_from_decisions,               cdna);
+    SYBILA_BIND_OP(t, sampling, mtp_select_extend_seed,                  cdna);
+    SYBILA_BIND_OP(t, sampling, mtp_select_extend_seed_from_step_preds,  cdna);
+    SYBILA_BIND_OP(t, sampling, mtp_advance_draft_step,                  cdna);
+    SYBILA_BIND_OP(t, sampling, prepare_next_step_and_publish,           cdna);
+    SYBILA_BIND_OP(t, sampling, advance_rng_steps,                       cdna);
+    SYBILA_BIND_OP(t, sampling, penalty_commit_sampled,                  cdna);
+
+    // Partial domain: mla (engram_gate_{local,finish} inherit pure-HIP generic/)
+    SYBILA_BIND_OP(t, mla, mla_compressor_r2_pool_kv_insert,             cdna);
+    SYBILA_BIND_OP(t, mla, mla_l20_comp_norm_kv_insert,                  cdna);
+    SYBILA_BIND_OP(t, mla, mla_idx_q_rope_quant,                         cdna);
+    SYBILA_BIND_OP(t, mla, mla_idx_wk_norm_rope_store,                   cdna);
+    SYBILA_BIND_OP(t, mla, mla_decode_indexer_logits,                    cdna);
+    SYBILA_BIND_OP(t, mla, mla_topk_512_decode_and_pack,                 cdna);
+    SYBILA_BIND_OP(t, mla, mla_topk_512_prefill,                         cdna);
+    SYBILA_BIND_OP(t, mla, mla_candidate_blocks_2048,                    cdna);
+    SYBILA_BIND_OP(t, mla, mla_mask_logits_candidates,                   cdna);
+    SYBILA_BIND_OP(t, mla, mla_dense_topk_pack,                          cdna);
+    SYBILA_BIND_OP(t, mla, mla_sparse_attn_decode,                       cdna);
+    SYBILA_BIND_OP(t, mla, mla_qrope_swa_insert,                         cdna);
+    SYBILA_BIND_OP(t, mla, mla_qrope_swa_insert_nh,                      cdna);
+    SYBILA_BIND_OP(t, mla, mla_swa_ring_meta,                            cdna);
+    SYBILA_BIND_OP(t, mla, mla_swa_ring_copy,                            cdna);
+    SYBILA_BIND_OP(t, mla, mla_gather_batch_bt,                          cdna);
+    SYBILA_BIND_OP(t, mla, dspark_prepare_inputs,                        cdna);
+    SYBILA_BIND_OP(t, mla, dspark_markov_step,                           cdna);
 
     // Partial domain: gemm (portable CDNA ops; gfx90a-exclusive prepack/medM stay on generic -> gfx90a)
     SYBILA_BIND_OP(t, gemm, gemm_bf16_small_m,              cdna);
@@ -57,6 +94,7 @@ void register_cdna_ops(OpTable& t) noexcept {
     SYBILA_BIND_OP(t, norm, mhc_prenorm_sinkhorn,           cdna);
     SYBILA_BIND_OP(t, norm, mhc_post_only_bf16,             cdna);
     SYBILA_BIND_OP(t, norm, mhc_aux_mean_store_bf16,        cdna);
+    SYBILA_BIND_OP(t, norm, std_geglu_bf16,                 cdna);
 #else
     (void)t;
 #endif

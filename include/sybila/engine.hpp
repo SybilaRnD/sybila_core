@@ -2,11 +2,14 @@
 
 #include "sybila/config.hpp"
 #include "sybila/kv_cache.hpp"
+#include "sybila/lora.hpp"
 #include "sybila/metrics.hpp"
+#include "sybila/mixed_batch.hpp"
 #include "sybila/model_if.hpp"
 #include "sybila/ngram_spec.hpp"
 #include "sybila/runtime.hpp"
 #include "sybila/sliding_k.hpp"
+#include "sybila/spec_grammar.hpp"
 #include "sybila/types.hpp"
 
 #include <atomic>
@@ -153,6 +156,7 @@ struct UnifiedGraphKey {
     int  pp_stage         = -1; // -1 = full pp_size==1 graph; 0..pp_size-1 = per-stage PP graph
     bool apply_logit_bias = false;
     bool skip_spec_draft  = false;
+    bool has_lora         = false;
 
     bool operator==(const UnifiedGraphKey& o) const noexcept {
         return num_reqs == o.num_reqs &&
@@ -163,7 +167,8 @@ struct UnifiedGraphKey {
                track_a_cumask == o.track_a_cumask &&
                pp_stage == o.pp_stage &&
                apply_logit_bias == o.apply_logit_bias &&
-               skip_spec_draft == o.skip_spec_draft;
+               skip_spec_draft == o.skip_spec_draft &&
+               has_lora == o.has_lora;
     }
 };
 
@@ -178,6 +183,7 @@ struct UnifiedGraphKeyHash {
         h = (h << 4) ^ static_cast<uint64_t>(k.pp_stage + 1);
         h = (h << 1) ^ (k.apply_logit_bias ? 1ULL : 0ULL);
         h = (h << 1) ^ (k.skip_spec_draft ? 1ULL : 0ULL);
+        h = (h << 1) ^ (k.has_lora ? 1ULL : 0ULL);
         return static_cast<size_t>(splitmix64(h));
     }
 };
@@ -193,13 +199,6 @@ inline int compute_sparse_mode(const ModelCapabilities& caps,
     if (!caps.has_sparse_attention) return 0;
     if (!enable_short_bypass) return 2;
     return (max_step_ctx > caps.sparse_budget) ? 2 : 1;
-}
-
-// Pure helper: compute worst-case step context length with 2*K sparse horizon (fixes Q9!)
-inline int compute_max_step_ctx(int max_cur_seq_len, int spec_k) noexcept {
-    const int k = (spec_k > 0) ? spec_k : 0;
-    const int horizon = (k >= 2) ? (2 * k) : (k + 1);
-    return max_cur_seq_len + horizon;
 }
 
 // Pure helper: compute tight-KV headroom (2 * qlen tokens ahead of current seq_len!)
@@ -231,6 +230,7 @@ public:
     void* get_exec_raw(const UnifiedGraphKey& key, int rank) const noexcept;
 
     void clear(GpuContext& ctx);
+    void clear_lora_graphs(GpuContext& ctx);
     size_t size() const noexcept;
 
 private:
@@ -293,6 +293,13 @@ public:
     // Optional tokenizer attachment (used for grammar jump-forward byte->token encoding)
     void set_tokenizer(const ITokenizer* tok) noexcept { tokenizer_ = tok; }
 
+    // Dynamic Multi-LoRA lifecycle (zero-downtime hot-load / hot-unload / list)
+    bool load_lora(const std::string& name, const std::string& adapter_dir, std::string* err = nullptr);
+    bool unload_lora(const std::string& name, std::string* err = nullptr);
+    bool has_lora(std::string_view name) const;
+    std::vector<LoraAdapterInfo> list_loras() const;
+    const LoraManager& lora_manager() const noexcept { return lora_mgr_; }
+
     // Runtime Prometheus metrics registry
     const MetricsRegistry& metrics_registry() const noexcept { return metrics_reg_; }
     MetricsRegistry&       metrics_registry()       noexcept { return metrics_reg_; }
@@ -322,6 +329,9 @@ private:
     MetricsRegistry                                    metrics_reg_;
     SlidingKController                                 sliding_k_;
     NgramSpecDrafter                                   ngram_drafter_;
+    MixedBatchPlanner                                  mixed_planner_;
+    LoraManager                                        lora_mgr_;
+    uint64_t                                           last_lora_graph_ver_ = 0;
     const ITokenizer*                                  tokenizer_    = nullptr;
     std::atomic<int>                                   sleep_level_{0};
     std::atomic<bool>                                  sleep_draining_{false};
@@ -339,11 +349,13 @@ private:
 
     struct DecodeStepExtras {
         bool apply_bitmask    = false;
+        bool per_row_bitmask  = false;
         bool apply_bias       = false;
         bool compute_logprobs = false;
         int  top_logprobs_k   = 0;
         bool skip_spec_draft  = false;
         int  draft_k          = -1; // -1 => same as spec_k; >= 0 => explicit next-step draft count
+        bool has_lora         = false;
     };
 
     static std::unique_ptr<SchedulerImpl, SchedulerDeleter> create_scheduler(SybilaEngine& eng);
@@ -358,11 +370,15 @@ private:
                              const grammar::GrammarMatcher& matcher,
                              const grammar::VocabIndex& vocab_idx,
                              bool use_dec_stream = false);
+    void upload_per_row_bitmasks(const uint32_t* packed_bitmasks,
+                                 int total_rows,
+                                 bool use_dec_stream = false);
     void upload_slot_logit_bias(int req_slot, const std::vector<std::pair<int32_t, float>>& logit_bias);
     void snapshot_prefix_entry(int req_slot, int prefix_len, bool is_sys_anchor,
                                const std::vector<int32_t>& prompt,
                                const MultimodalInput* mm,
-                               int pinned_entry_idx);
+                               int pinned_entry_idx,
+                               uint64_t lora_uid = 0);
     bool restore_prefix_entry(int req_slot, const PrefixMatchResult& hit, int pinned_entry_idx);
 
     void upload_block_tables();

@@ -9,6 +9,7 @@
 //     auto-restart with backoff, clean SIGTERM teardown of all children on exit)
 //   - SIGHUP & POST /admin/reload live config reload for external workers
 
+#include "sybila/detail/http_common.hpp"
 #include "sybila/gateway.hpp"
 #include "sybila/uds_shm.hpp"
 #include "runtime/mini_json.hpp"
@@ -696,11 +697,13 @@ std::string worker_host_header(const WorkerSpec& spec) {
     return spec.host + ":" + std::to_string(spec.port);
 }
 
-// Lightweight HTTP request helper for internal /health, /v1/models, /metrics, /admin/sleep, /admin/wake_up
+// Lightweight HTTP request helper for internal /health, /v1/models, /metrics, /admin/*
 bool http_request_worker(
     const WorkerSpec& spec, std::string_view method, std::string_view path,
     int connect_timeout_ms, int io_timeout_ms,
-    int& out_status, std::string& out_body)
+    int& out_status, std::string& out_body,
+    std::string_view json_body = {},
+    bool is_json_content = false)
 {
     out_status = 0;
     out_body.clear();
@@ -708,17 +711,21 @@ bool http_request_worker(
     if (fd < 0) return false;
 
     std::string req = std::string(method) + " " + std::string(path) + " HTTP/1.1\r\n"
-                      "Host: " + worker_host_header(spec) + "\r\n"
-                      "Connection: close\r\n";
+                      "Host: " + worker_host_header(spec) + "\r\n";
+    if (is_json_content) {
+        req += "Content-Type: application/json\r\n";
+    }
+    req += "Connection: close\r\n";
     if (!spec.api_key.empty()) {
         req += "Authorization: Bearer " + spec.api_key + "\r\n";
     }
-    if (method == "POST") {
-        req += "Content-Length: 0\r\n";
+    if (method == "POST" || !json_body.empty()) {
+        req += "Content-Length: " + std::to_string(json_body.size()) + "\r\n";
     }
     req += "\r\n";
 
-    if (!send_all(fd, req, connect_timeout_ms)) {
+    if (!send_all(fd, req, connect_timeout_ms) ||
+        (!json_body.empty() && !send_all(fd, json_body, io_timeout_ms))) {
         ::close(fd);
         return false;
     }
@@ -775,6 +782,16 @@ bool http_post_worker(
     return http_request_worker(spec, "POST", path, connect_timeout_ms, io_timeout_ms, out_status, out_body);
 }
 
+bool http_post_json_worker(
+    const WorkerSpec& spec, std::string_view path,
+    std::string_view json_body,
+    int connect_timeout_ms, int io_timeout_ms,
+    int& out_status, std::string& out_body)
+{
+    return http_request_worker(spec, "POST", path, connect_timeout_ms, io_timeout_ms,
+                               out_status, out_body, json_body, /*is_json_content=*/true);
+}
+
 // ============================================================================
 // Worker Runtime State & POSIX Supervisor
 // ============================================================================
@@ -805,6 +822,7 @@ struct WorkerNode {
     int                      tp                = 1;
     bool                     vision            = false;
     std::vector<std::string> live_models;
+    std::vector<std::string> live_loras;
 
     WorkerStatusView snapshot_locked() const {
         WorkerStatusView v;
@@ -830,6 +848,7 @@ struct WorkerNode {
         v.vision          = vision;
         v.static_models   = spec.models;
         v.live_models     = live_models;
+        v.live_loras      = live_loras;
         return v;
     }
 };
@@ -1017,6 +1036,7 @@ void probe_single_worker(WorkerNode& wn, GatewayState& gs) {
 
     bool ok_m = false;
     std::vector<std::string> found_models;
+    std::vector<std::string> found_loras;
     int64_t created_ts = 0;
     int act_req = 0, pp = 1, tp = 1;
     uint64_t kv_used = 0, kv_tot = 0;
@@ -1049,6 +1069,11 @@ void probe_single_worker(WorkerNode& wn, GatewayState& gs) {
             }
             if (const auto* j = jh.get("model"); j && j->is_string() && !j->sval.empty()) {
                 found_models.push_back(j->sval);
+            }
+            if (const auto* jl = jh.get("loras"); jl && jl->is_array()) {
+                for (const auto& item : jl->aval) {
+                    if (item.is_string() && !item.sval.empty()) found_loras.push_back(item.sval);
+                }
             }
         }
     }
@@ -1106,6 +1131,8 @@ void probe_single_worker(WorkerNode& wn, GatewayState& gs) {
         }
         if (created_ts > 0) wn.created_ts = created_ts;
         if (now_healthy && !found_models.empty()) wn.live_models = found_models;
+        if (now_healthy) wn.live_loras = found_loras;
+        else wn.live_loras.clear();
     }
     if (became_healthy) {
         wn.last_used_ts.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
@@ -1626,6 +1653,11 @@ void handle_client(int fd, GatewayState& gs) {
                 if (k > 0) b += ",";
                 b += json_quote(ml[k]);
             }
+            b += "],\"loras\":[";
+            for (size_t k = 0; k < v.live_loras.size(); ++k) {
+                if (k > 0) b += ",";
+                b += json_quote(v.live_loras[k]);
+            }
             b += "]}";
         }
         b += "]}";
@@ -1796,6 +1828,91 @@ void handle_client(int fd, GatewayState& gs) {
         return;
     }
 
+    if (req.method == "GET" && req.path == "/admin/lora/list") {
+        if (!peer_local) {
+            send_error_json(fd, 403, "Admin LoRA endpoints are restricted to localhost loopback", "permission_error");
+            ::close(fd);
+            return;
+        }
+        const auto wname_opt = parse_query_param(req.target, "worker");
+        std::string b = "{\"workers\":[";
+        bool first = true;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (wname_opt && !wname_opt->empty() && nodes[i]->spec.name != *wname_opt) continue;
+            if (!views[i].healthy) continue;
+            int st = 0;
+            std::string body_l;
+            if (http_get_json(nodes[i]->spec, "/admin/lora/list", gs.cfg.connect_timeout_ms, st, body_l) && st == 200) {
+                if (!first) b.push_back(',');
+                first = false;
+                b += "{\"worker\":" + json_quote(nodes[i]->spec.name) + ",\"data\":" + body_l + "}";
+            }
+        }
+        b += "]}";
+        send_json_response(fd, 200, b);
+        ::close(fd);
+        return;
+    }
+
+    if (req.method == "POST" && (req.path == "/admin/lora/load" || req.path == "/admin/lora/unload")) {
+        if (!peer_local) {
+            send_error_json(fd, 403, "Admin LoRA endpoints are restricted to localhost loopback", "permission_error");
+            ::close(fd);
+            return;
+        }
+        BodyBudgetGuard budget;
+        if (!read_http_body(fd, req, raw_hdr_buf, body_cur, is_chunked, content_len,
+                            0, budget, err_code, err_msg)) {
+            send_error_json(fd, err_code, err_msg);
+            ::close(fd);
+            return;
+        }
+        const std::string_view bv = req.body_view();
+        std::string want_worker = parse_query_param(req.target, "worker").value_or("");
+        std::string want_model;
+        if (!bv.empty()) {
+            JsonValue bj;
+            if (sybila::json::parse(bv.data(), bv.size(), bj, nullptr) && bj.is_object()) {
+                if (want_worker.empty()) {
+                    if (const auto* jw = bj.get("worker"); jw && jw->is_string()) want_worker = jw->sval;
+                }
+                if (const auto* jm = bj.get("model"); jm && jm->is_string()) want_model = jm->sval;
+            }
+        }
+        std::shared_ptr<WorkerNode> target_wn;
+        if (!want_worker.empty()) {
+            for (const auto& wn : nodes) {
+                if (wn->spec.name == want_worker) { target_wn = wn; break; }
+            }
+        } else if (!want_model.empty()) {
+            const int idx = select_worker_for_model(views, want_model, default_model_snap, 0);
+            if (idx >= 0) target_wn = nodes[static_cast<size_t>(idx)];
+        } else {
+            int healthy_idx = -1, healthy_cnt = 0;
+            for (size_t i = 0; i < views.size(); ++i) {
+                if (views[i].healthy) { healthy_idx = static_cast<int>(i); ++healthy_cnt; }
+            }
+            if (healthy_cnt == 1) target_wn = nodes[static_cast<size_t>(healthy_idx)];
+        }
+        if (!target_wn) {
+            send_error_json(fd, 400, "Specify target ?worker=<name> or JSON {\"worker\":\"...\"} / {\"model\":\"...\"}");
+            ::close(fd);
+            return;
+        }
+        int up_st = 0;
+        std::string up_body;
+        if (!http_post_json_worker(target_wn->spec, req.target, bv, gs.cfg.connect_timeout_ms, 120000, up_st, up_body)) {
+            send_error_json(fd, 502, "Failed forwarding " + req.path + " to worker '" + target_wn->spec.name + "'", "upstream_error");
+            ::close(fd);
+            return;
+        }
+        // Immediately refresh /health & /v1/models so gateway routes the hot-loaded/unloaded LoRA in <1ms!
+        probe_single_worker(*target_wn, gs);
+        send_json_response(fd, (up_st >= 100 && up_st < 600) ? up_st : 200, up_body);
+        ::close(fd);
+        return;
+    }
+
     // Strict allowlist of forwarded inference routes (OpenAI Chat/Completions/Responses, Anthropic Messages, Tokenize/Detokenize)
     if (is_allowed_inference_route(req.method, req.path)) {
         g_gateway_requests_total.fetch_add(1, std::memory_order_relaxed);
@@ -1809,7 +1926,10 @@ void handle_client(int fd, GatewayState& gs) {
         const std::string_view bv = req.body_view();
         const auto model_opt = extract_json_model_field(bv);
         const std::string model_id = model_opt.value_or("");
-        const uint64_t prefix_hash = prefix_routing_snap ? extract_json_prefix_hash(bv) : 0ULL;
+        uint64_t prefix_hash = prefix_routing_snap ? extract_json_prefix_hash(bv) : 0ULL;
+        if (prefix_hash != 0ULL && model_id.find(':') != std::string::npos) {
+            prefix_hash = rendezvous_score(model_id, prefix_hash);
+        }
 
         bool saw_unhealthy = false;
         bool sticky_hit    = false;
@@ -1882,82 +2002,18 @@ void handle_client(int fd, GatewayState& gs) {
     ::close(fd);
 }
 
-class ProxyThreadPool {
-public:
-    ProxyThreadPool(int n, GatewayState& gs) : gs_(gs) {
-        workers_.reserve(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i) workers_.emplace_back([this]() { run(); });
-    }
-    ~ProxyThreadPool() { stop(); }
-
-    void enqueue(int fd) {
-        bool full = false;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (stopping_) { ::close(fd); return; }
-            if (q_.size() >= kMaxQueuedConns) full = true;
-            else q_.push_back(fd);
-        }
-        if (full) {
-            // Non-blocking single-shot 503 so accept thread NEVER freezes on a slow peer!
-            static constexpr const char kBusyResp[] =
-                "HTTP/1.1 503 Service Unavailable\r\n"
-                "Content-Type: application/json; charset=utf-8\r\n"
-                "X-Content-Type-Options: nosniff\r\n"
-                "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
-                "Content-Length: 74\r\n"
-                "Connection: close\r\n\r\n"
-                "{\"error\":{\"message\":\"Gateway busy\",\"type\":\"server_error\",\"code\":503}}";
-            (void)::send(fd, kBusyResp, sizeof(kBusyResp) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
-            ::close(fd);
-            return;
-        }
-        cv_.notify_one();
-    }
-
-    void stop() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (stopping_) return;
-            stopping_ = true;
-            while (!q_.empty()) { ::close(q_.front()); q_.pop_front(); }
-        }
-        cv_.notify_all();
-        for (auto& t : workers_) if (t.joinable()) t.join();
-        workers_.clear();
-    }
-
-private:
-    void run() {
-        while (true) {
-            int fd = -1;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&]() { return stopping_ || !q_.empty(); });
-                if (stopping_ && q_.empty()) return;
-                fd = q_.front();
-                q_.pop_front();
-            }
-            if (fd >= 0) {
-                try {
-                    handle_client(fd, gs_);
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[sybila_gateway] ERROR: unhandled exception in client worker: %s\n", e.what());
-                    ::close(fd);
-                } catch (...) {
-                    ::close(fd);
-                }
-            }
-        }
-    }
-
-    GatewayState&            gs_;
-    std::mutex               mu_;
-    std::condition_variable  cv_;
-    std::deque<int>          q_;
-    bool                     stopping_ = false;
-    std::vector<std::thread> workers_;
-};
+void send_gateway_busy_nonblocking(int fd) {
+    // Non-blocking single-shot 503 so accept thread NEVER freezes on a slow peer!
+    static constexpr const char kBusyResp[] =
+        "HTTP/1.1 503 Service Unavailable\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
+        "Content-Length: 74\r\n"
+        "Connection: close\r\n\r\n"
+        "{\"error\":{\"message\":\"Gateway busy\",\"type\":\"server_error\",\"code\":503}}";
+    (void)::send(fd, kBusyResp, sizeof(kBusyResp) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+}
 
 } // namespace
 
@@ -2057,7 +2113,10 @@ int main(int argc, char** argv) {
         gs.cfg.http_workers, gs.cfg.health_interval_ms);
 
     {
-        ProxyThreadPool pool(gs.cfg.http_workers, gs);
+        sybila::http_detail::BoundedSocketWorkerPool pool(
+            gs.cfg.http_workers, kMaxQueuedConns, "sybila_gateway",
+            [&gs](int fd) { handle_client(fd, gs); },
+            send_gateway_busy_nonblocking);
         while (!g_shutdown.load(std::memory_order_acquire)) {
             struct pollfd lpfd{lfd, POLLIN, 0};
             int pr = ::poll(&lpfd, 1, 250);

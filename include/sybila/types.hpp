@@ -43,6 +43,7 @@ enum class ModelFamily : uint8_t {
     kNemoChonk = 1, // Mistral Large 5 / NemoChonk-Nano-95B-A7B (3-stream WideRes, 3-HH GDP, DSA NoPE, MXFP4/8, MTP-3)
     kQwen4     = 2, // Qwen4-35B-A3B-FP8 (4-stream HC, GDN, QSA M-RoPE, 128-shard PLE, FP8 MoE, NVFP4 KV, MTP-1)
     kDsv41     = 3, // DeepSeek-V4.1-Flash (4-stream mHC, MLA-Sparse, Engram, MXFP4/8, DSpark+Markov, /dev/shm ARC)
+    kGeneric   = 4, // Universal Parametric Dense & MoE Transformer (Llama 2/3/4, Qwen2/2.5/3, Mistral/Mixtral, Gemma 2/3)
 };
 
 inline const char* model_family_name(ModelFamily f) noexcept {
@@ -50,6 +51,7 @@ inline const char* model_family_name(ModelFamily f) noexcept {
         case ModelFamily::kNemoChonk: return "nemochonk";
         case ModelFamily::kQwen4:     return "qwen4";
         case ModelFamily::kDsv41:     return "dsv41";
+        case ModelFamily::kGeneric:   return "generic";
         default:                      return "unknown";
     }
 }
@@ -357,6 +359,7 @@ struct AsyncRequest {
     TokenCallback        on_token;
     TokenLogprobCallback on_token_ex;        // optional logprobs-aware callback (overrides on_token if set)
     MultimodalInput      mm;
+    std::string          lora_name; // optional dynamic LoRA adapter name (empty = base model)
     std::shared_ptr<const grammar::CompiledGrammar> grammar; // optional constrained decoding grammar
     const grammar::VocabIndex* vocab_index = nullptr;        // non-owning server VocabIndex (when grammar != nullptr)
 };

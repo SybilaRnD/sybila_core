@@ -1149,77 +1149,10 @@ __global__ void mla_sparse_attn_reduce_kernel(
 }
 
 // ============================================================================
-// 9. Fused Q-RoPE (8 heads x [448..511]) + SWA KV Quant/RoPE/Insert (584 B/tok)
-//    Grid: dim3(num_tokens, 8), Block: dim3(64)
+// 9. Fused Q-RoPE + SWA KV Quant/RoPE/Insert (584 B/tok, FIXED_8=true|false)
 // ============================================================================
+template <bool FIXED_8>
 __global__ void mla_qrope_and_swa_insert_kernel(
-    uint16_t*       __restrict__ q_ptr,
-    const uint16_t* __restrict__ kv_ptr,
-    uint8_t*        __restrict__ swa_cache,
-    const int64_t*  __restrict__ swa_slots,
-    const int64_t*  __restrict__ positions,
-    const float*    __restrict__ cos_sin,
-    int32_t block_size,
-    int64_t blk_stride,
-    int64_t cs_stride
-) {
-    const int t   = int(blockIdx.x);
-    const int sub = int(blockIdx.y); // 0..7
-    const int tid = int(threadIdx.x); // 0..63
-
-    __shared__ float s_buf[64];
-    __shared__ float s_wave[core::kWavesPerBlock<64>];
-
-    int64_t pos = positions[t];
-    if (pos < 0) pos = 0;
-    const int   pair = tid >> 1;
-    float c = 0.0f, s = 0.0f;
-    if (q_ptr != nullptr || sub == 7) {
-        c = cos_sin[pos * cs_stride + pair];
-        s = cos_sin[pos * cs_stride + 32 + pair];
-    }
-
-    if (q_ptr != nullptr) {
-        uint16_t* qh = q_ptr + (int64_t(t) * 8 + sub) * 512 + 448;
-        const float x = core::bf16_to_f32(qh[tid]);
-        s_buf[tid] = x;
-        __syncthreads();
-        const float part = s_buf[tid ^ 1];
-        const float y    = (tid & 1) ? (x * c + part * s) : (x * c - part * s);
-        qh[tid]          = core::f32_to_bf16_rne(y);
-        __syncthreads();
-    }
-
-    if (kv_ptr != nullptr && swa_cache != nullptr && swa_slots != nullptr) {
-        const int64_t slot_idx = swa_slots[t];
-        if (slot_idx >= 0) {
-            const int64_t blk_idx    = slot_idx / block_size;
-            const int     pos_in_blk = int(slot_idx - blk_idx * block_size);
-            uint8_t* blk_ptr  = swa_cache + blk_idx * blk_stride;
-            uint8_t* tok_data = blk_ptr + int64_t(pos_in_blk) * 576;
-            uint8_t* tok_sc   = blk_ptr + int64_t(block_size) * 576 + int64_t(pos_in_blk) * 8;
-
-            const float xv = core::bf16_to_f32(kv_ptr[int64_t(t) * 512 + sub * 64 + tid]);
-            if (sub < 7) {
-                const float am     = fmaxf(core::block_max_f32<64>(fabsf(xv), s_wave), 1.0e-4f);
-                const int   enc_i  = encode_ue8m0_ceil(am * (1.0f / 448.0f), 0);
-                const float inv_sc = __builtin_bit_cast(float, uint32_t(254 - enc_i) << 23);
-                const float scaled = fminf(fmaxf(xv * inv_sc, -448.0f), 448.0f);
-                tok_data[sub * 64 + tid] = core::f32_to_fp8_e4m3fn_rne(scaled);
-                if (tid == 0) tok_sc[sub] = uint8_t(enc_i);
-            } else {
-                s_buf[tid] = xv;
-                __syncthreads();
-                const float part = s_buf[tid ^ 1];
-                const float yv   = (tid & 1) ? (xv * c + part * s) : (xv * c - part * s);
-                reinterpret_cast<uint16_t*>(tok_data + 448)[tid] = core::f32_to_bf16_rne(yv);
-                if (tid == 0) tok_sc[7] = 0;
-            }
-        }
-    }
-}
-
-__global__ void mla_qrope_and_swa_insert_nh_kernel(
     uint16_t*       __restrict__ q_ptr,
     const uint16_t* __restrict__ kv_ptr,
     uint8_t*        __restrict__ swa_cache,
@@ -1234,21 +1167,23 @@ __global__ void mla_qrope_and_swa_insert_nh_kernel(
     const int t   = int(blockIdx.x);
     const int sub = int(blockIdx.y);
     const int tid = int(threadIdx.x); // 0..63
+    const int nh  = FIXED_8 ? 8 : heads_local;
 
     __shared__ float s_buf[64];
     __shared__ float s_wave[core::kWavesPerBlock<64>];
 
     int64_t pos = positions[t];
     if (pos < 0) pos = 0;
-    const int pair = tid >> 1;
+    const int   pair = tid >> 1;
+    const bool  do_q = (q_ptr != nullptr) && (FIXED_8 || (sub < nh));
     float c = 0.0f, s = 0.0f;
-    if ((q_ptr != nullptr && sub < heads_local) || sub == 7) {
+    if (do_q || sub == 7) {
         c = cos_sin[pos * cs_stride + pair];
         s = cos_sin[pos * cs_stride + 32 + pair];
     }
 
-    if (q_ptr != nullptr && sub < heads_local) {
-        uint16_t* qh = q_ptr + (int64_t(t) * heads_local + sub) * 512 + 448;
+    if (do_q) {
+        uint16_t* qh = q_ptr + (int64_t(t) * nh + sub) * 512 + 448;
         const float x = core::bf16_to_f32(qh[tid]);
         s_buf[tid] = x;
         __syncthreads();
@@ -1258,7 +1193,7 @@ __global__ void mla_qrope_and_swa_insert_nh_kernel(
         __syncthreads();
     }
 
-    if (sub < 8 && kv_ptr != nullptr && swa_cache != nullptr && swa_slots != nullptr) {
+    if ((FIXED_8 || sub < 8) && kv_ptr != nullptr && swa_cache != nullptr && swa_slots != nullptr) {
         const int64_t slot_idx = swa_slots[t];
         if (slot_idx >= 0) {
             const int64_t blk_idx    = slot_idx / block_size;
@@ -1902,13 +1837,13 @@ void sybila_mla_qrope_swa_insert(
     hipStream_t    stream
 ) {
     if (num_tokens <= 0 || block_size <= 0) return;
-    detail_mla::mla_qrope_and_swa_insert_kernel
+    detail_mla::mla_qrope_and_swa_insert_kernel<true>
         <<<dim3(static_cast<unsigned>(num_tokens), 8u), dim3(64u), 0, stream>>>(
             reinterpret_cast<uint16_t*>(q_bf16),
             reinterpret_cast<const uint16_t*>(kv_bf16),
             reinterpret_cast<uint8_t*>(swa_cache),
             swa_slots, positions, cos_sin,
-            block_size, blk_stride, cs_stride);
+            8, block_size, blk_stride, cs_stride);
 }
 
 void sybila_mla_qrope_swa_insert_nh(
@@ -1927,7 +1862,7 @@ void sybila_mla_qrope_swa_insert_nh(
 ) {
     if (num_tokens <= 0 || block_size <= 0) return;
     const int32_t gy = (q_bf16 != nullptr && heads_local > 8) ? heads_local : 8;
-    detail_mla::mla_qrope_and_swa_insert_nh_kernel
+    detail_mla::mla_qrope_and_swa_insert_kernel<false>
         <<<dim3(static_cast<unsigned>(num_tokens), static_cast<unsigned>(gy)), dim3(64u), 0, stream>>>(
             reinterpret_cast<uint16_t*>(q_bf16),
             reinterpret_cast<const uint16_t*>(kv_bf16),

@@ -1,4 +1,5 @@
 #include "sybila/grammar.hpp"
+#include "sybila/types.hpp"
 #include "runtime/mini_json.hpp"
 
 #include <algorithm>
@@ -25,19 +26,33 @@ namespace {
 // ============================================================================
 // 256-Bit ByteSet & 256-Bit Property Bitset (Zero Heap Allocation)
 // ============================================================================
-struct ByteSet {
+template <typename Derived>
+struct Bitset256Base {
     std::array<uint64_t, 4> w{0ULL, 0ULL, 0ULL, 0ULL};
 
     constexpr void clear() noexcept { w = {0ULL, 0ULL, 0ULL, 0ULL}; }
-    constexpr void set(uint8_t b) noexcept { w[b >> 6] |= (1ULL << (b & 63)); }
-    constexpr void reset(uint8_t b) noexcept { w[b >> 6] &= ~(1ULL << (b & 63)); }
-    constexpr bool test(uint8_t b) const noexcept { return ((w[b >> 6] >> (b & 63)) & 1ULL) != 0ULL; }
+    constexpr void set(uint32_t idx) noexcept { w[idx >> 6] |= (1ULL << (idx & 63)); }
+    constexpr void reset(uint32_t idx) noexcept { w[idx >> 6] &= ~(1ULL << (idx & 63)); }
+    constexpr bool test(uint32_t idx) const noexcept { return ((w[idx >> 6] >> (idx & 63)) & 1ULL) != 0ULL; }
+    constexpr bool any() const noexcept { return (w[0] | w[1] | w[2] | w[3]) != 0ULL; }
 
-    void set_range(uint8_t lo, uint8_t hi) noexcept {
-        for (uint32_t b = lo; b <= hi; ++b) set(static_cast<uint8_t>(b));
+    Derived& operator|=(const Derived& o) noexcept {
+        for (size_t i = 0; i < 4; ++i) w[i] |= o.w[i];
+        return static_cast<Derived&>(*this);
     }
 
-    constexpr bool any() const noexcept { return (w[0] | w[1] | w[2] | w[3]) != 0ULL; }
+    Derived& operator&=(const Derived& o) noexcept {
+        for (size_t i = 0; i < 4; ++i) w[i] &= o.w[i];
+        return static_cast<Derived&>(*this);
+    }
+
+    friend bool operator==(const Derived& a, const Derived& b) noexcept { return a.w == b.w; }
+};
+
+struct ByteSet : Bitset256Base<ByteSet> {
+    void set_range(uint8_t lo, uint8_t hi) noexcept {
+        for (uint32_t b = lo; b <= hi; ++b) set(b);
+    }
 
     int count() const noexcept {
         return std::popcount(w[0]) + std::popcount(w[1]) +
@@ -53,16 +68,6 @@ struct ByteSet {
         return -1;
     }
 
-    ByteSet& operator|=(const ByteSet& o) noexcept {
-        for (size_t i = 0; i < 4; ++i) w[i] |= o.w[i];
-        return *this;
-    }
-
-    ByteSet& operator&=(const ByteSet& o) noexcept {
-        for (size_t i = 0; i < 4; ++i) w[i] &= o.w[i];
-        return *this;
-    }
-
     ByteSet operator&(const ByteSet& o) const noexcept {
         ByteSet r;
         for (size_t i = 0; i < 4; ++i) r.w[i] = w[i] & o.w[i];
@@ -74,18 +79,9 @@ struct ByteSet {
         for (size_t i = 0; i < 4; ++i) r.w[i] = ~w[i];
         return r;
     }
-
-    bool operator==(const ByteSet& o) const noexcept { return w == o.w; }
 };
 
-struct PropBitset {
-    std::array<uint64_t, 4> w{0ULL, 0ULL, 0ULL, 0ULL};
-
-    constexpr void clear() noexcept { w = {0ULL, 0ULL, 0ULL, 0ULL}; }
-    constexpr void set(uint32_t idx) noexcept { w[idx >> 6] |= (1ULL << (idx & 63)); }
-    constexpr bool test(uint32_t idx) const noexcept { return ((w[idx >> 6] >> (idx & 63)) & 1ULL) != 0ULL; }
-    constexpr bool any() const noexcept { return (w[0] | w[1] | w[2] | w[3]) != 0ULL; }
-
+struct PropBitset : Bitset256Base<PropBitset> {
     bool contains_all(const PropBitset& req) const noexcept {
         for (size_t i = 0; i < 4; ++i) {
             if ((w[i] & req.w[i]) != req.w[i]) return false;
@@ -97,28 +93,18 @@ struct PropBitset {
         return ((w[0] & o.w[0]) | (w[1] & o.w[1]) | (w[2] & o.w[2]) | (w[3] & o.w[3])) != 0ULL;
     }
 
-    PropBitset& operator|=(const PropBitset& o) noexcept {
-        for (size_t i = 0; i < 4; ++i) w[i] |= o.w[i];
-        return *this;
-    }
-
     PropBitset diff(const PropBitset& seen) const noexcept {
         PropBitset r;
         for (size_t i = 0; i < 4; ++i) r.w[i] = w[i] & ~seen.w[i];
         return r;
     }
-
-    bool operator==(const PropBitset& o) const noexcept { return w == o.w; }
 };
 
 constexpr size_t kMaxPropsPerObject = 256ULL;
 constexpr uint16_t kDeadState = 0xFFFFu;
 
 inline uint64_t mix64(uint64_t x) noexcept {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
+    return ::sybila::splitmix64(x);
 }
 
 inline bool is_json_ws(uint8_t b) noexcept {

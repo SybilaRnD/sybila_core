@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/common/weight_sleep.hpp"
+#include "sybila/dsv41_ep_dedup.hpp"
 #include "sybila/model_if.hpp"
 #include "sybila/ops.h"
 #include "kernels/runtime/hsaco_loader.hpp"
@@ -260,7 +262,7 @@ public:
     void free_resources(GpuContext& ctx) override;
     bool sleep_weights(GpuContext& ctx, int level) override;
     bool wake_weights(GpuContext& ctx, SafetensorsIndex* ckpt_for_l2 = nullptr) override;
-    bool weights_sleeping() const noexcept override { return sleep_level_ != 0; }
+    bool weights_sleeping() const noexcept override { return sleep_mgr_.is_sleeping(); }
 
     int32_t* block_table_dev(int rank) const override;
     int32_t* committed_slot_dev(int rank) const override;
@@ -563,25 +565,22 @@ private:
         float*    router_partial_f32  = nullptr; // [max(8 * T_dec, T) * 384] FP32
         void*     mtp_main_shard_out  = nullptr; // [T, 640] BF16 (TP8-sharded mtp_main_proj!)
 
+        // Sprint B: Single-launch fused router + decode expert deduplication scratch
+        Dsv41DedupPlanDesc dedup_plan{};
+
         int32_t*  oob_flag       = nullptr; // [1]
     };
 
-    struct TrackedWeightBuf {
-        void* (*get)(void* slot) = nullptr;
-        void  (*set)(void* slot, void* p) = nullptr;
-        void*  slot  = nullptr;
-        size_t bytes = 0;
-
-        template <typename T>
-        static TrackedWeightBuf make(T*& field, size_t nbytes) noexcept {
-            TrackedWeightBuf rec;
-            rec.get = [](void* s) -> void* { return static_cast<void*>(*static_cast<T**>(s)); };
-            rec.set = [](void* s, void* p) { *static_cast<T**>(s) = static_cast<T*>(p); };
-            rec.slot  = static_cast<void*>(&field);
-            rec.bytes = nbytes;
-            return rec;
+    template <typename Fn>
+    void for_each_kv_pool(int rank, Fn&& fn) const {
+        const auto& P = pools_[static_cast<size_t>(rank)];
+        for (int s = 0; s < kNumKvSources; ++s) {
+            const size_t bs = static_cast<size_t>((s < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize);
+            fn(P.comp_kv[static_cast<size_t>(s)], bs * kKvFp8TokBytes);
+            fn(P.idx_kv_val[static_cast<size_t>(s)], bs * kIdxHeadDim);
+            fn(P.idx_kv_sc[static_cast<size_t>(s)], bs * sizeof(float));
         }
-    };
+    }
 
     void free_weights(GpuContext& ctx);
     void collect_weight_slots(int rank);
@@ -636,15 +635,13 @@ private:
     std::array<RankWeights, kMaxTp>        weights_{};
     std::array<RankStatePool, kMaxTp>      pools_{};
     std::array<ArchScratchView, kMaxTp>    scratch_{};
-    std::array<std::vector<TrackedWeightBuf>, kMaxTp> weight_slots_{};
-    std::array<std::vector<uint8_t>, kMaxTp>          host_weight_slab_{};
+    models_common::WeightSleepManager      sleep_mgr_{};
     EngramHost                             engram_host_{};
     SlidingKController                     sliding_k_{};
     int                                    tp_size_       = 1;
     int                                    pp_size_       = 1;
     int                                    ep_size_       = 1;
     int                                    total_ranks_   = 1;
-    int                                    sleep_level_   = 0;
     int                                    max_pos_       = 131072;
     bool                                   weights_loaded_ = false;
     bool                                   dspark_loaded_ = false;

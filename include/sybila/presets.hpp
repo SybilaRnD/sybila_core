@@ -34,6 +34,7 @@ struct PresetConfig {
 
     std::optional<int>              tp_size;
     std::optional<int>              pp_size;
+    std::optional<int>              dp_size;
     std::optional<int>              ep_size;
     std::optional<std::vector<int>> devices;
     std::optional<int>              spec_k;
@@ -67,6 +68,13 @@ struct PresetConfig {
     std::optional<float>            default_top_p;
     std::optional<int>              default_top_k;
     std::optional<float>            default_min_p;
+
+    // Dynamic Multi-LoRA & optional startup merge
+    std::optional<int>              max_loras;
+    std::optional<int>              max_lora_rank;
+    std::optional<std::string>      lora_dir;
+    std::optional<std::string>      lora_merge_path;
+    std::optional<std::vector<std::pair<std::string, std::string>>> loras;
 };
 
 // Default directories searched for `profiles/<name>.json` (relative to cwd + exe_dir + repo default).

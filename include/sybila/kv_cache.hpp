@@ -158,6 +158,13 @@ public:
     int32_t  block_at(int req_slot, int logical_idx) const noexcept;
     void     set_block_at(int req_slot, int logical_idx, int32_t phys_block) noexcept;
     int      slot_mapped_blocks(int req_slot) const noexcept;
+    int64_t  phys_kv_slot(int req_slot, int pos) const noexcept {
+        const int lb = pos / block_size_;
+        const int lo = pos % block_size_;
+        const int32_t pb = block_at(req_slot, lb);
+        if (pb < 0) return -1;
+        return static_cast<int64_t>(pb) * static_cast<int64_t>(block_size_) + static_cast<int64_t>(lo);
+    }
 
     const std::vector<int32_t>& host_block_table() const noexcept { return host_block_table_; }
     std::vector<int32_t>&       host_block_table()       noexcept { return host_block_table_; }
@@ -224,7 +231,8 @@ public:
     PrefixMatchResult lookup(const std::vector<int32_t>& prompt_ids,
                              const std::vector<ImageHashSpan>& image_spans = {},
                              const Digest256* fallback_mm_tag = nullptr,
-                             bool allow_exact_full = false);
+                             bool allow_exact_full = false,
+                             uint64_t lora_uid = 0);
 
     // Insert or refresh a cached prefix entry covering prompt_ids[0 .. prefix_len).
     // Returns entry_idx (>= 0) and assigns `out_pc_slot` (recurrent snapshot slot) + retains
@@ -239,7 +247,8 @@ public:
                const Digest256* fallback_mm_tag = nullptr,
                int* out_pc_slot = nullptr,
                int pinned_entry_idx = -1,
-               bool* out_was_existing = nullptr);
+               bool* out_was_existing = nullptr,
+               uint64_t lora_uid = 0);
 
     // Evict one lowest-priority LRU entry (prefers non-sys_anchor first, skips pinned_entry_idx).
     // Releases its refcounts in `pool`. Returns true if an entry was evicted.
@@ -258,7 +267,8 @@ public:
     static uint64_t compute_block_chain_hash(uint64_t prev_hash,
                                              const int32_t* tokens,
                                              int count,
-                                             const Digest256& block_mm_tag) noexcept;
+                                             const Digest256& block_mm_tag,
+                                             uint64_t lora_uid = 0) noexcept;
 
 private:
     struct Entry {
@@ -266,6 +276,7 @@ private:
         bool                 is_sys_anchor   = false;
         int                  pc_slot         = -1;
         int                  prefix_len      = 0;
+        uint64_t             lora_uid        = 0;
         uint64_t             last_used_tick  = 0;
         uint64_t             prefix_hash     = 0;
         Digest256            mm_tag          = kZeroDigest256;

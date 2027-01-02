@@ -22,9 +22,9 @@ extern "C" {
 // sybila_core Unified C ABI Kernel Contract (libsybila_kernels.so)
 //
 // Single-Source-of-Truth ABI:
-//   - All 137 kernel entry points are declared from `sybila/detail/ops_registry.def`
-//     across 11 domains (comm, gemm, moe, norm, sampling, gdp, dsa, gdn, qsa,
-//     mla, vision) and dispatched at runtime via a 3-tier OpTable:
+//   - All 154 kernel entry points are declared from `sybila/detail/ops_registry.def`
+//     across 13 domains (comm, gemm, moe, norm, sampling, gdp, dsa, gdn, qsa,
+//     mla, vision, std, lora) and dispatched at runtime via a 3-tier OpTable:
 //       Tier 0: generic/  (portable pure HIP, Wave32/64, any GPU)
 //       Tier 1: arch/cdna (proto-CDNA Wave64 + MFMA across CDNA2/3/4+)
 //       Tier 2: arch/<id> (chip-specific overrides: gfx90a / gfx942 / gfx950 / rdna)
@@ -129,7 +129,7 @@ typedef struct SybilaPleTablePtrs {
 } SybilaPleTablePtrs;
 
 // ----------------------------------------------------------------------------
-// Section 2: Generated C ABI Kernel Entry Points (11 Domains, 137 Ops)
+// Section 2: Generated C ABI Kernel Entry Points (13 Domains, 154 Ops)
 // Full per-domain signatures live in `include/sybila/detail/ops_registry.def`.
 //
 // Key Behavioral Contracts:

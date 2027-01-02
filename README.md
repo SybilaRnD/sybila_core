@@ -15,20 +15,24 @@ Originally brought up and silicon-verified on **4× AMD Instinct MI250 (`8× gfx
 ## Highlights
 
 - **0% Python, 0% PyTorch:** Pure C++20 + HIP + pre-checked AMDGCN `.s` assembly compiled directly by CMake + ROCm `clang` into self-contained `.hsaco` modules.
-- **3-Tier Multi-Rack Kernel Dispatch (`SYBILA_KERNEL_BACKEND=auto|gfx90a|cdna|generic`):**
+- **3-Tier Multi-Rack Kernel Dispatch (`SYBILA_KERNEL_BACKEND=auto|gfx90a|cdna|generic`, 154 ops across 13 domains):**
   - `src/kernels/generic/` — portable Wave32/Wave64 pure-HIP baseline (boots on any AMD GPU).
   - `src/kernels/arch/cdna/` — proto-CDNA Wave64 + MFMA accelerated tier (`gfx90a` / `gfx942` / `gfx950`).
-  - `src/kernels/arch/gfx90a/` — 124 hand-tuned AMDGCN `.s` → `.hsaco` microkernels + 4-wave split-K MXFP8/MXFP4 kernels (**0 VGPR/SGPR spills, 0 B scratch**).
+  - `src/kernels/arch/gfx90a/` — 124 hand-tuned AMDGCN `.s` → `.hsaco` microkernels + 4-wave split-K MXFP8/MXFP4 & deduplicated `EP=8` MoE kernels (**0 VGPR/SGPR spills, 0 B scratch**).
 - **Strict Numerical Hygiene:** Built without `-ffast-math`, `-fgpu-flush-denormals-to-zero`, or `:xnack-`; exact IEEE-754 RNE and FP32 xGMI AllReduce accumulation across 8 GCDs.
-- **Topology-Agnostic Parallelism (`PP × TP × EP`):** Single-process UVA P2P xGMI collectives (`TP=1/2/4/8 × PP=1/2/4/8`) plus zero-All-to-All Expert Parallelism (`TP+EP`, `DP=1`) with automatic `.hsaco` dispatch across all topologies (including zero-extra-VRAM 288-sliced MXFP4 MoE) and VRAM-aware preset auto-adaptation (64 GiB MI250 → 192+ GiB MI300X/MI350X).
+- **Topology-Agnostic Parallelism (`DP × PP × TP × EP`):** Single-process UVA P2P xGMI collectives (`TP=1/2/4/8 × PP=1/2/4/8`), zero-All-to-All `TP+EP`, plus **wait-free `Attn-DP + MoE-EP` UVA P2P All-to-All** (zero RCCL, 100% `hipGraph`-capturable, portable `dsv41-dp8-ep8` / `dsv41-dp4-tp2-ep8` / `nemochonk-dp4-ep4` profiles), native `EP=8` deduplicated MXFP4 MoE (**1.68×–4.26× faster** on `inter_local=2304`), and VRAM-aware preset auto-adaptation (64 GiB MI250 → 192+ GiB MI300X/MI350X).
 - **Unified Multi-Model Engine (`IModelArch`):**
   - **DeepSeek-V4.1-Flash (763B MoE):** MLA-Sparse attention (4 shared KV sources, 1M context), 384 MXFP4 routed experts, 4-stream mHC Sinkhorn residual highway, 3-layer DSpark speculative decoding + Rank-256 Markov head, zero-copy `mmap` Engram host tables.
   - **NemoChonk-Nano-95B-A7B:** Hybrid 3-Householder GDP + DSA NoPE Sparse MQA + 512 MXFP4 MoE, FP8 KV/Indexer, MTP-3, Pixtral vision.
   - **Qwen4-35B-A3B-FP8:** Hybrid GatedDeltaNet + GQA/QSA with 3D M-RoPE, 4-stream HyperConnections, 256 FP8 block-128 MoE, host-mapped PLE N-gram tables, NVFP4 KV cache, MTP-3, Vision.
+  - **`GenericTransformerArch` (`ModelFamily::kGeneric`):** Parametric standard Transformer backend for Dense & MoE **Llama 2/3/4, Qwen2/2.5/3, Mistral/Mixtral, Gemma 2/3** (GQA/MHA/MQA, RoPE + YaRN/Llama-3 scaling, SwiGLU/GeGLU, QK-Norm, Gemma softcapping, sliding window, BF16/FP8/MXFP4).
+- **Painless Dynamic Multi-LoRA (Zero-Conversion HuggingFace PEFT):**
+  - Drop in any standard HF PEFT adapter directory (`adapter_config.json` + `adapter_model.safetensors`, standard & rsLoRA) via `--lora name=/path`, `--lora-dir /dir`, `--lora-merge /path` (0% runtime overhead), JSON profiles, or zero-downtime hot-load/unload (`POST /admin/lora/{load,unload}`, `GET /admin/lora/list`).
+  - Request routing via `"model": "base:adapter"` or bare `"adapter"` across all 4 APIs & `sybila_gateway`, monotonic `lora_uid`-isolated `RadixPrefixCache`/ARC blocks, mixed base+LoRA batches, zero extra xGMI AllReduce, O(1) module shape safety guard, and **0% overhead when inactive**.
 - **Native Constrained Decoding, Logprobs & Adaptive Speculation:**
-  - Zero-dependency C++20 DFA + compressed byte-trie `VocabIndex` + Jump-Forward + GPU bitmask for `json_schema`, `json_object`, `regex`, and forced `tool_choice`.
+  - Zero-dependency C++20 DFA + compressed byte-trie `VocabIndex` + Jump-Forward + **Speculative Decoding over Constrained Decoding** (`SpecGrammarVerifier` with per-position GPU bitmasks — keeps MTP/DSpark/N-gram active under `json_schema`, `json_object`, `regex`, and forced `tool_choice`).
   - Exact FP32/FP64-accum `logprobs` / `top_logprobs` (0..20) / `prompt_logprobs` and GPU sparse `logit_bias`.
-  - Hardware-agnostic `Sliding-K` (online Step-1 silicon calibration) and zero-weight Prompt Lookup N-gram speculation, with zero hot-path overhead when inactive (see [`RULES.md`](RULES.md)).
+  - Hardware-agnostic `Sliding-K` (online Step-1 silicon calibration), zero-weight Prompt Lookup N-gram speculation, and Sarathi dimensionless TBT-guided mixed prefill+decode chunking, with zero hot-path overhead when inactive (see [`RULES.md`](RULES.md)).
 - **Hardened Multi-Protocol Serving (`sybila_gateway` + `sybila_server`):**
   - OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`), Anthropic (`/v1/messages` with `x-api-key`, `thinking`, `tool_use`, `cache_control`), `/tokenize`, `/detokenize`, `usage.prompt_tokens_details.cached_tokens`, and lock-free Prometheus `/metrics`.
   - Prefix-aware Rendezvous Hash routing, Engine Sleep/Wake (`L1`/`L2` + single-flight auto-wake), Priority+Aging + adaptive prefill chunking + KV preemption, Best-of-N (`n=1..8`), isolated `0600` `AF_UNIX` workers, and optional `/dev/shm` ARC KV offload.
@@ -67,18 +71,18 @@ sybila_core/
 │   ├── engine/              # SybilaEngine, continuous scheduler, Unified HIPGraph (MIT)
 │   ├── frontend/            # OpenAI HTTP/SSE/UDS server, gateway, presets, BPE/Tekken/Tiktoken (MIT)
 │   ├── kv/                  # Paged HBM KV pool + /dev/shm ARC offload (MIT)
-│   ├── models/              # Pluggable IModelArch backends: dsv41/, nemochonk/, qwen4/ (MIT)
+│   ├── models/              # Pluggable IModelArch backends: dsv41/, nemochonk/, qwen4/, generic/ (MIT)
 │   ├── runtime/             # GpuContext (1-proc UVA P2P), Safetensors mmap, mini_json (MIT)
 │   ├── vision/              # Google Wuffs v0.4 memory-safe decoder + vision preprocessing (MIT)
 │   └── kernels/             # 3-Tier GPU Kernels & AMDGCN ISA Assembly (GNU AGPL-3.0)
-│       ├── api/             # OpTable dispatch & gcnArchName runtime auto-detection
+│       ├── api/             # OpTable dispatch (154 ops / 13 domains) & gcnArchName auto-detection
 │       ├── core/            # early_rocm_env (.init_array[0]), arch_traits, IEEE-safe math
 │       ├── generic/         # Portable Wave32/Wave64 pure-HIP baseline
 │       ├── arch/cdna/       # Proto-CDNA Wave64 + MFMA kernels
 │       ├── arch/gfx90a/     # MI250 HIP accelerators + 124 .s kernels + offline asm_gen/
 │       └── runtime/         # Self-contained .hsaco loader
-├── profiles/                # Portable JSON inference, TP+EP & gateway profiles
-├── tests/                   # 3,206 CPU checks (6 suites) + 483 3-tier GPU checks
+├── profiles/                # Portable JSON inference, TP+EP, DP+EP & gateway profiles
+├── tests/                   # 4,398 CPU checks (10 suites) + 1,562 3-tier GPU checks (6 suites)
 ├── docs/                    # Architecture notes & ROADMAP_IDEAS.md
 ├── RULES.md                 # Non-regression, zero-hardcode & numerical hygiene rules
 └── third_party/             # Google Wuffs v0.4 single-file C decoder (Apache-2.0 / MIT)
@@ -108,18 +112,26 @@ All 124 `gfx90a` `.s` assembly kernels are assembled into `build/hsaco/gfx90a/` 
 ### Verification Suite
 
 ```bash
-# 6 CPU, protocol, grammar, speculative & security test suites (3,206 checks, 0% GPU)
+# 10 CPU, protocol, grammar, LoRA, generic-arch, DP+EP & security test suites (4,398 checks, 0% GPU)
 ./build/test_sybila_core_cpu
 ./build/test_frontend_cpu
 ./build/test_gateway_cpu
 ./build/test_grammar_cpu
 ./build/test_protocols_cpu
 ./build/test_spec_metrics_cpu
+./build/test_lora_cpu
+./build/test_spec_grammar_mixed_cpu
+./build/test_generic_arch_cpu
+./build/test_dp_ep_cpu
 
-# 3-tier GPU regression on a single GPU (auto / cdna / generic — 483 checks)
+# 6 3-tier GPU suites (auto / cdna / generic — 1,562 checks total)
 for backend in auto cdna generic; do
   SYBILA_KERNEL_BACKEND=$backend ./build/test_common_kernels_gpu
   SYBILA_KERNEL_BACKEND=$backend ./build/test_arch_kernels_gpu
+  SYBILA_KERNEL_BACKEND=$backend ./build/test_lora_gpu
+  SYBILA_KERNEL_BACKEND=$backend ./build/test_generic_gqa_gpu
+  SYBILA_KERNEL_BACKEND=$backend ./build/test_dsv41_ep_dedup_gpu
+  SYBILA_KERNEL_BACKEND=$backend ./build/test_dp_ep_gpu
 done
 ```
 
@@ -140,6 +152,24 @@ export HIP_ENABLE_DEFERRED_LOADING=0
 ./build/sybila_gateway --config profiles/rack-gateway-spawn.json --spawn
 ```
 
+### Dynamic Multi-LoRA (Zero-Conversion HF PEFT)
+```bash
+# Boot with explicit adapters or auto-discover a whole folder, or hot-load live without restart
+./build/sybila_server --preset qwen4-live \
+  --lora coder=/path/to/peft-coder \
+  --lora-dir /path/to/adapters_folder
+
+# Hot-load / unload at runtime (localhost / AF_UNIX admin only)
+curl -X POST http://127.0.0.1:8001/admin/lora/load \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"sql","path":"/path/to/peft-sql"}'
+
+# Call base model, "base:adapter", or bare "adapter"
+curl -X POST http://127.0.0.1:8001/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4:sql","messages":[{"role":"user","content":"SELECT ..."}]}'
+```
+
 ### Override Kernel Backend (Live A/B or Fallback)
 ```bash
 # Compare chip-specific ISA vs proto-CDNA vs portable generic baseline without rebuilding
@@ -152,9 +182,9 @@ SYBILA_KERNEL_BACKEND=generic ./build/sybila_bench ...
 
 ## Roadmap
 
-See [`docs/ROADMAP_IDEAS.md`](docs/ROADMAP_IDEAS.md) for planned work including:
-- **`Attn-DP + MoE-EP`** with device-side UVA P2P All-to-All for ultra-long-context multi-agent fleets,
+See [`docs/ROADMAP_IDEAS.md`](docs/ROADMAP_IDEAS.md) for remaining future horizons including:
 - Native **`gfx942` (MI300X/MI325X FP8 MFMA)** and **`gfx950` (MI350X MXFP4/MXFP8 MFMA)** kernel backends,
+- **EAGLE-3** tree-attention speculation for models without built-in MTP/DSpark heads,
 - Disaggregated Prefill / Decode and multi-node xGMI/RoCE scaling.
 
 ---

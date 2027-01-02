@@ -31,14 +31,13 @@ namespace metrics_detail {
 inline std::string escape_prom_label(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 8);
-    for (char c : s) {
-        switch (c) {
-            case '\\': out.append("\\\\"); break;
-            case '"':  out.append("\\\""); break;
-            case '\n': out.append("\\n");  break;
-            case '\r': break; // strip CR to prevent CRLF line injection
-            default:   out.push_back(c);   break;
-        }
+    for (unsigned char c : s) {
+        if (c == '\\')      out.append("\\\\");
+        else if (c == '"')  out.append("\\\"");
+        else if (c == '\n') out.append("\\n");
+        else if (c == '\r') continue; // strip CR to prevent CRLF line injection
+        else if (c < 0x20u || c == 0x7Fu) out.push_back(' ');
+        else out.push_back(static_cast<char>(c));
     }
     return out;
 }

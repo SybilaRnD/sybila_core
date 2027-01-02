@@ -1709,7 +1709,7 @@ void test_multirack_backend_dispatch(std::mt19937& rng) {
     const std::string saved_backend = sybila_kernel_active_backend();
     const std::string detected      = sybila_kernel_detected_arch();
     CHECK(sybila_kernel_abi_version() == SYBILA_KERNEL_ABI_VERSION, "kernel ABI version == v2");
-    CHECK(sybila_kernel_op_count() == 137u, "kernel OpTable op_count == 137");
+    CHECK(sybila_kernel_op_count() == 154u, "kernel OpTable op_count == 154");
     CHECK(!saved_backend.empty() && !detected.empty(), "backend introspection non-empty");
     CHECK(sybila_kernel_set_backend("invalid_backend_xyz") != 0, "reject invalid kernel backend");
 

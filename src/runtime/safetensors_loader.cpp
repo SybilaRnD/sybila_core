@@ -1,4 +1,5 @@
 #include "sybila/config.hpp"
+#include "sybila/detail/dtype_conv.hpp"
 #include "sybila/runtime.hpp"
 #include "runtime/mini_json.hpp"
 
@@ -44,43 +45,6 @@ DType parse_st_dtype(const std::string& s) noexcept {
     if (s == "I32")     return DType::kI32;
     if (s == "I64")     return DType::kI64;
     return DType::kUnknown;
-}
-
-// IEEE-754 F32 -> OCP E4M3FN U8 (exact match to torch.float8_e4m3fn, round-to-nearest-even!)
-uint8_t f32_to_e4m3fn_u8(float x) noexcept {
-    if (!(x == x)) return 0x7Fu; // NaN
-    uint32_t u = 0;
-    std::memcpy(&u, &x, 4);
-    const uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
-    float ax = std::fabs(x);
-    if (ax == 0.0f) return sign;
-    if (ax >= 448.0f) return static_cast<uint8_t>(sign | 0x7Eu);
-
-    int exp = 0;
-    (void)std::frexp(ax, &exp); // ax = m * 2^exp, m in [0.5, 1)
-    const int e_unbiased = exp - 1;
-    if (e_unbiased < -6) {
-        // Subnormal: multiples of 2^-9 -> code 0..7
-        const int mant = static_cast<int>(std::nearbyint(ax * 512.0f));
-        if (mant <= 0) return sign;
-        if (mant >= 8) return static_cast<uint8_t>(sign | 0x08u); // rounded up to min normal
-        return static_cast<uint8_t>(sign | static_cast<uint8_t>(mant));
-    }
-    const int biased_e = e_unbiased + 7; // in [1..15]
-    const float scaled = std::ldexp(ax, 3 - e_unbiased); // in [8, 16)
-    int q = static_cast<int>(std::nearbyint(scaled));    // 8..16
-    int fe = biased_e;
-    int fm = q - 8;
-    if (fm >= 8) {
-        fm = 0;
-        fe += 1;
-    }
-    if (fe >= 15 && fm >= 7) {
-        // Max finite E4M3FN is 0x7E (448.0), 0x7F is NaN!
-        fe = 15;
-        fm = 6;
-    }
-    return static_cast<uint8_t>(sign | ((fe & 0xF) << 3) | (fm & 0x7));
 }
 
 #ifdef __linux__
@@ -514,6 +478,12 @@ bool ModelManifest::detect_and_load(const std::string& model_dir,
             parse_dsv41_config(root, out);
             return true;
         }
+        if (is_supported_generic_transformer(mtype, arch0)) {
+            if (!parse_generic_transformer_config(root, out, out.generic, err)) {
+                return false;
+            }
+            return true;
+        }
         if (err) {
             *err = "Unrecognized model_type='" + mtype + "' arch='" + arch0 + "' in " + config_path;
         }
@@ -902,7 +872,7 @@ void SafetensorsIndex::quantize_bf16_to_mxfp8(
             dst_s[kb] = static_cast<uint8_t>(biased);
             const float inv_scale = std::ldexp(1.0f, 127 - biased);
             for (int i = 0; i < 32; ++i) {
-                dst_q[kb * 32 + i] = f32_to_e4m3fn_u8(vals[i] * inv_scale);
+                dst_q[kb * 32 + i] = f32_to_e4m3fn_rne_cpu<false>(vals[i] * inv_scale);
             }
         }
     }

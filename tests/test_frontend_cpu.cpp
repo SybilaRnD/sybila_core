@@ -885,13 +885,13 @@ int main() {
 
         const std::vector<std::string> prof_dirs = {"profiles", "../profiles"};
         auto all_p = list_all_presets(prof_dirs);
-        CHECK_EQ(all_p.size(), 14u);
+        CHECK_EQ(all_p.size(), 17u);
         const std::string tbl = format_presets_table(all_p);
         for (const char* expected_name : {
                  "speed", "multiagent", "longctx", "debug",
                  "qwen4-live", "qwen4-gpu6", "qwen4-ep2",
-                 "nemochonk-live", "nemochonk-multiagent", "nemochonk-ep2", "nemochonk-ep4",
-                 "dsv41-speed", "dsv41-multiagent", "dsv41-ep8"}) {
+                 "nemochonk-live", "nemochonk-multiagent", "nemochonk-ep2", "nemochonk-ep4", "nemochonk-dp4-ep4",
+                 "dsv41-speed", "dsv41-multiagent", "dsv41-ep8", "dsv41-dp8-ep8", "dsv41-dp4-tp2-ep8"}) {
             CHECK(tbl.find(expected_name) != std::string::npos);
         }
 

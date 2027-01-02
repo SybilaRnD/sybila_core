@@ -47,6 +47,18 @@ void UnifiedGraphCache::clear(GpuContext& ctx) {
     impl_->map.clear();
 }
 
+void UnifiedGraphCache::clear_lora_graphs(GpuContext& ctx) {
+    if (!impl_) return;
+    for (auto it = impl_->map.begin(); it != impl_->map.end(); ) {
+        if (it->first.has_lora) {
+            it->second.destroy(ctx);
+            it = impl_->map.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void* UnifiedGraphCache::get_exec_raw(const UnifiedGraphKey& key, int rank) const noexcept {
     if (!impl_ || rank < 0 || rank >= kMaxTp) return nullptr;
     auto it = impl_->map.find(key);
@@ -109,9 +121,10 @@ bool UnifiedGraphCache::ensure_captured(
 
     if (!cap_ok.load()) {
         std::fprintf(stderr,
-            "[sybila] WARNING: Unified HIPGraph capture failed for (B=%d K=%d sparse=%d stoch=%d bias=%d skip_draft=%d stage=%d); falling back to eager\n",
+            "[sybila] WARNING: Unified HIPGraph capture failed for (B=%d K=%d sparse=%d stoch=%d bias=%d skip_draft=%d lora=%d stage=%d); falling back to eager\n",
             key.num_reqs, key.spec_k, key.sparse_mode, key.stochastic_mode ? 1 : 0,
-            key.apply_logit_bias ? 1 : 0, key.skip_spec_draft ? 1 : 0, key.pp_stage);
+            key.apply_logit_bias ? 1 : 0, key.skip_spec_draft ? 1 : 0,
+            key.has_lora ? 1 : 0, key.pp_stage);
         entry.destroy(ctx);
         return false;
     }

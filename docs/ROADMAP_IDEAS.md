@@ -50,7 +50,7 @@
 
 ## 2. `Attn-DP + MoE-EP` — Датацентровый мультиагент (`DP=4×TP=2 + EP=8` / `DP=8 + EP=8`, Phase 2)
 
-**Статус:** Идея проработана; делать **после** Phase 1 (`EP=8`), если реальная нагрузка упрётся в `>12.87M KV` или в длинные контексты `100K–1M` на батчах `B=8..32`.  
+**Статус:** ✅ Реализовано и проверено на кремнии (`include/sybila/dp_ep.hpp`, `src/engine/dp_ep.cpp`, `src/kernels/{generic/comm,arch/cdna/hip}/xgmi_alltoall.hip`, `--dp`, профили `profiles/{dsv41-dp8-ep8,dsv41-dp4-tp2-ep8,nemochonk-dp4-ep4}.json`; **167/167** CPU + **38/38** GPU-тестов включая live 2-GPU UVA P2P, 8-ранговый `DP=8+EP=8`, 4× `hipGraph` replay, **0 B scratch / 0 spills**, **0-ULP** паритет `generic == cdna`).  
 **Применимо к:** `DeepSeek-V4.1-Flash`, `NemoChonk-95B-A7B`.
 
 ### Зачем это нужно (главные 3 буста)
@@ -108,7 +108,7 @@
 
 ## 6. Constrained / Structured Decoding (FSM / Grammar Bitmask + Jump-Forward)
 
-**Статус:** ✅ Реализовано и проверено на кремнии (`include/sybila/grammar.hpp`, `src/frontend/grammar.cpp`, `sybila_apply_vocab_bitmask_and_bias`, Jump-Forward, 747/747 CPU-тестов + live JSON Schema E2E).
+**Статус:** ✅ Реализовано и проверено на кремнии (`include/sybila/grammar.hpp`, `include/sybila/spec_grammar.hpp`, `src/frontend/{grammar,spec_grammar}.cpp`, `sybila_apply_vocab_bitmask_and_bias`, Jump-Forward + **Speculative Decoding over Constrained Decoding**; **747/747 + 621/621** CPU-тестов + live silicon E2E на `Qwen4-35B` `--spec-k 3` со строгим JSON Schema: **136/268 драфт-токенов принято, 50.7% accept rate** при 100% валидном JSON).
 
 ### Что стоит реализовать
 1. **Native C++ Grammar Engine + GPU Bitmask (`XGrammar` / компактный JSON-Schema & Regex DFA):**
@@ -192,7 +192,7 @@
 
 ## 11. Отказоустойчивый планировщик: KV Preemption, True Mixed Prefill+Decode и Приоритеты
 
-**Статус:** ✅ KV Preemption (swap/recompute без дубликатов стрима), Priority + Aging (+1/5s) + SLA fast-lane и адаптивный `prefill_chunk_size` реализованы в `src/engine/scheduler.cpp`; полноценный единый Sarathi-шаг (prefill+decode в одном forward) остаётся на P3.
+**Статус:** ✅ Реализовано и проверено на кремнии: KV Preemption (swap/recompute без дубликатов стрима), Priority + Aging (`+1/5s`) + SLA fast-lane, **Sarathi Mixed Batching** (`include/sybila/mixed_batch.hpp`, `src/engine/mixed_batch.cpp` — `MixedBatchPlanner` + `MixedBatchPacking` с безразмерным онлайн TBT-контроллером; 621/621 CPU-тестов, `1.51 мкс/вызов`, 0% оверхеда чистого декода).
 
 ### Что стоит доработать в `src/engine/scheduler.cpp`
 1. **KV Preemption (Swap в `/dev/shm` или Recomputation):**
@@ -219,17 +219,20 @@
 
 ---
 
-## 13. Dynamic Multi-LoRA, Универсальный `IModelArch` и Финальный Рывок `DSV4.1` к 900 tok/s
+## 13. Dynamic Multi-LoRA, Универсальный `GenericTransformerArch` и `DSV4.1` EP=8 + Dedup MoE
 
-**Статус:** Расширение экосистемы и точечные микрооптимизации.
+**Статус:** ✅ Реализовано и проверено на кремнии (все 3 направления, 0 spills, 0% деградации базовой модели по `RULES.md`).
 
-1. **Dynamic Multi-LoRA (S-LoRA / Punica):**
-   - Подгрузка компактных LoRA-адаптеров (50–200 МБ) поверх одной базовой модели в HBM с маршрутизацией по `"model": "qwen4:adapter-name"` в рамках одного батча (батчированный `BMM` дельты `x @ A @ B` поверх `qkv/o/gate/up/down`).
-2. **Универсальный стандартный `IModelArch` (`generic_transformer` — Llama / Qwen3 / Mistral / Gemma):**
-   - Сейчас движок поддерживает три уникальных флагмана (`DSV4.1`, `NemoChonk`, `Qwen4`). Добавление одного параметрического `GenericTransformerArch` (GQA + SwiGLU + стандартный Dense/MoE + RoPE + BF16/FP8/MXFP4) мгновенно откроет запуск десятков популярных открытых моделей без написания нового бэкенда с нуля.
-3. **Микро-буст `DSV4.1` (`787 → 900 tok/s` на high-accept коде):**
-   - Дедупликация повторяющихся активных экспертов в MoE для `T=2..16` (когда несколько спекулятивных токенов бьют в одного эксперта, вес читается из HBM 1 раз вместо `k` раз).
-   - Фьюз `router_gemm + topk` и `wqa + reduce` для срезания ещё ~0.8 мс с шага (`9.4 → 8.5 мс`).
+1. **Dynamic Multi-LoRA (S-LoRA / Punica — безболезненный HF PEFT без конвертации):**
+   - `include/sybila/lora.hpp`, `src/engine/lora_manager.cpp`, `src/kernels/{generic/lora,arch/cdna/hip}/lora_ops.hip` (`0 ULP` на всех 3 тирах, `err_f32 = 4.86e-6`, 64/64 CPU + 12/12 GPU тестов).
+   - 4 способа подключения без конвертации весов: `--lora name=dir`, `--lora-dir dir`, `--lora-merge dir` (0% runtime-оверхеда), JSON-профили (`"loras"` / `"lora_dir"` / `"lora_merge"`) + горячая загрузка/выгрузка без простоя `POST /admin/lora/load`, `POST /admin/lora/unload`, `GET /admin/lora/list`.
+   - Адресация `"model": "base:adapter"` и короткая `"adapter"` во всех 4 API и `sybila_gateway`, строгая изоляция `RadixPrefixCache`/ARC по монотонному `lora_uid`, O(1) защита от несовпадения размерностей модулей, live E2E на `Qwen4-35B` (hot-load, изоляция prefix-кэша `0→112`, logprobs, mixed batch, hot-unload).
+2. **Универсальный стандартный `IModelArch` (`GenericTransformerArch`, `ModelFamily::kGeneric = 4`):**
+   - `include/sybila/generic_transformer.hpp`, `src/models/generic/generic_arch.{hpp,cpp}`, 3-тирные ядра `src/kernels/{generic/attn,arch/cdna/hip}/standard_gqa.hip` (GQA/MHA/MQA, RoPE + YaRN/Llama-3 scaling, SwiGLU/GeGLU, QK-Norm, Gemma2/3 logit softcapping & `+1` RMSNorm, sliding window, Dense + Standard MoE, BF16/FP8/MXFP4, `--lora-merge` + dynamic LoRA).
+   - 337/337 CPU + 138/138 GPU тестов + live 3-tier bit-exact E2E (`auto == cdna == generic`, `hipgraph=1`) на Llama-3 чекпоинте.
+3. **`DSV4.1` EP=8 (`inter_local=2304`) + Dedup MoE + Fused Router:**
+   - `include/sybila/dsv41_ep_dedup.hpp`, `src/kernels/{generic/moe,arch/cdna/hip,arch/gfx90a/hip}/dsv41_ep_dedup.hip` (0 spills, 178/178 GPU-тестов across `auto`/`cdna`/`generic`).
+   - На полном `EP=8 (inter_local=2304)` ускорение **1.68×–4.26×** (`T=1`: **1.68× / 913 GB/s**, `T=4`: **2.48×**, `T=8`: **2.26×**, `T=16`: **4.26×**); на `inter_local=288` при `T=16`: **1.40×** с авто-порогом по Правилу #1 (`ep_active && T<=16` или `!ep_active && T>=12 && T<=16`).
 
 ---
 
@@ -255,14 +258,14 @@
 
 | Приоритет | Фича | Сложность | Зачем в первую очередь |
 | :---: | :--- | :---: | :--- |
-| **P0 (часы)** | `usage.prompt_tokens_details.cached_tokens` + `POST /tokenize` + `logit_bias` | Низкая | Данные уже есть в движке; мгновенная польза для IDE и бенчей |
-| **P0 (1–2 дня)** | Prometheus `GET /metrics` (TTFT/TPOT/accept/KV) + Prefix-Aware роутинг в `sybila_gateway` | Низкая | Полная видимость продакшна + линейный скейл малых моделей |
-| **P1 (спринт)** | **`TP+EP` (без DP)** (`TP2+EP2`, `TP4+EP4`, `TP8+EP8`) + перенос **`Sliding-K v21`** | Средняя | Главный буст префилла, мультиагентов и живой прозы |
-| **P1 (спринт)** | **Constrained Decoding** (JSON Schema / Regex / строгий `tool_choice` bitmask) | Средняя | Железобетонные агенты и structured output без сломанного JSON |
-| **P1 (спринт)** | **Anthropic `/v1/messages`** + **`logprobs` / `top_logprobs`** | Средняя | Прямая совместимость с агентными SDK и `lm-eval-harness` |
-| **P2 (система)** | **KV Preemption** + **Prompt Lookup (N-gram) Spec** + **адаптивный chunk size** | Средняя | Неубиваемость на `B=16+`, ровный TBT и 2–4× ускорение диффов |
-| **P2 (стойка)** | **Sleep / Wake Mode** (offload весов в RAM) + **`n > 1` parallel sampling** | Средняя | Мгновенная смена моделей на 4× MI250 без холодного рестарта |
-| **P3 (масштаб)** | **`Attn-DP + MoE-EP`**, **Multi-LoRA**, **`GenericTransformerArch`**, **`gfx942/950`**, **PD-Disagg** | Высокая | Масштабирование на новые стойки, модели и 65M+ KV |
+| **P0 (часы)** | ✅ `usage.prompt_tokens_details.cached_tokens` + `POST /tokenize` + `logit_bias` | Низкая | Данные уже есть в движке; мгновенная польза для IDE и бенчей |
+| **P0 (1–2 дня)** | ✅ Prometheus `GET /metrics` (TTFT/TPOT/accept/KV) + Prefix-Aware роутинг в `sybila_gateway` | Низкая | Полная видимость продакшна + линейный скейл малых моделей |
+| **P1 (спринт)** | ✅ **`TP+EP` (без DP)** (`TP2+EP2`, `TP4+EP4`, `TP8+EP8`) + перенос **`Sliding-K v21`** | Средняя | Главный буст префилла, мультиагентов и живой прозы |
+| **P1 (спринт)** | ✅ **Constrained Decoding** + **Speculative over Constrained** (JSON Schema / Regex / строгий `tool_choice`) | Средняя | Железобетонные агенты и structured output без сломанного JSON |
+| **P1 (спринт)** | ✅ **Anthropic `/v1/messages`** + **`/v1/responses`** + **`logprobs` / `top_logprobs`** | Средняя | Прямая совместимость с агентными SDK и `lm-eval-harness` |
+| **P2 (система)** | ✅ **KV Preemption** + **Prompt Lookup (N-gram) Spec** + **Sarathi Mixed Batch** | Средняя | Неубиваемость на `B=16+`, ровный TBT и 2–4× ускорение диффов |
+| **P2 (стойка)** | ✅ **Sleep / Wake Mode** (offload весов в RAM) + **`n > 1` parallel sampling** | Средняя | Мгновенная смена моделей на 4× MI250 без холодного рестарта |
+| **P3 (масштаб)** | ✅ **`Attn-DP + MoE-EP`**, ✅ **Dynamic Multi-LoRA**, ✅ **`GenericTransformerArch`**, ✅ **`DSV4.1` EP=8 Dedup**; далее: **`gfx942/950`**, **EAGLE-3**, **PD-Disagg** | Высокая | Масштабирование на новые стойки, модели и 65M+ KV |
 
 ---
 

@@ -2,6 +2,7 @@
 
 #include "sybila/model_if.hpp"
 #include "sybila/ops.h"
+#include "models/common/weight_sleep.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -91,7 +92,7 @@ public:
     void free_resources(GpuContext& ctx) override;
     bool sleep_weights(GpuContext& ctx, int level) override;
     bool wake_weights(GpuContext& ctx, SafetensorsIndex* ckpt_for_l2 = nullptr) override;
-    bool weights_sleeping() const noexcept override { return sleep_level_ != 0; }
+    bool weights_sleeping() const noexcept override { return sleep_mgr_.is_sleeping(); }
 
     int32_t* block_table_dev(int rank) const override;
     int32_t* committed_slot_dev(int rank) const override;
@@ -308,22 +309,10 @@ private:
         bool     carved              = false;
     };
 
-    struct TrackedWeightBuf {
-        void* (*get)(void* slot) = nullptr;
-        void  (*set)(void* slot, void* p) = nullptr;
-        void*  slot  = nullptr;
-        size_t bytes = 0;
-
-        template <typename T>
-        static TrackedWeightBuf make(T*& field, size_t nbytes) noexcept {
-            TrackedWeightBuf rec;
-            rec.get = [](void* s) -> void* { return static_cast<void*>(*static_cast<T**>(s)); };
-            rec.set = [](void* s, void* p) { *static_cast<T**>(s) = static_cast<T*>(p); };
-            rec.slot  = static_cast<void*>(&field);
-            rec.bytes = nbytes;
-            return rec;
-        }
-    };
+    size_t layout_arch_scratch(ArchScratch* ar, void* base, int tp, bool ep_active,
+                               int max_toks, int max_dec_toks, int max_seq_len) const;
+    template <typename Fn>
+    void for_each_kv_pool(int rank, Fn&& fn) const;
 
     void free_weights(GpuContext& ctx);
     void rebuild_ple_ptrs(GpuContext& ctx);
@@ -339,24 +328,23 @@ private:
                        bool update_qsa, bool need_qsa, hipStream_t s);
     void run_moe_sublayer(GpuContext& ctx, int rank, const MoeWeights& moe,
                           int num_tokens, bool overlap_shared,
-                          int ev_slot, hipStream_t s, hipStream_t aux);
+                          int ev_slot, hipStream_t s, hipStream_t aux,
+                          int layer_idx = -1, const LoraRuntimeView* lora = nullptr);
 
-    ModelCapabilities             caps_;
-    int                           tp_size_        = 0;
-    int                           pp_size_        = 1;
-    int                           ep_size_        = 1;
-    int                           total_ranks_    = 0;
-    int                           sleep_level_    = 0;
-    bool                          weights_loaded_ = false;
-    bool                          spec_loaded_    = false;
-    float                         host_ple_scale_ = 0.005126953125f;
-    SybilaPleTablePtrs            ple_ptrs_[kMaxTp]         = {};
-    RankWeights                   weights_[kMaxTp]          = {};
-    RankStatePools                states_[kMaxTp]           = {};
-    ArchScratch                   arch_arena_[kMaxTp]       = {};
-    void*                         final_h_ptr_[kMaxTp]      = {};
-    std::vector<TrackedWeightBuf> weight_slots_[kMaxTp];
-    std::vector<uint8_t>          host_weight_slab_[kMaxTp];
+    ModelCapabilities                 caps_;
+    int                               tp_size_        = 0;
+    int                               pp_size_        = 1;
+    int                               ep_size_        = 1;
+    int                               total_ranks_    = 0;
+    bool                              weights_loaded_ = false;
+    bool                              spec_loaded_    = false;
+    float                             host_ple_scale_ = 0.005126953125f;
+    SybilaPleTablePtrs                ple_ptrs_[kMaxTp]         = {};
+    RankWeights                       weights_[kMaxTp]          = {};
+    RankStatePools                    states_[kMaxTp]           = {};
+    ArchScratch                       arch_arena_[kMaxTp]       = {};
+    void*                             final_h_ptr_[kMaxTp]      = {};
+    models_common::WeightSleepManager sleep_mgr_;
 };
 
 } // namespace sybila

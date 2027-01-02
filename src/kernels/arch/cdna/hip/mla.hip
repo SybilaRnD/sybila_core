@@ -2757,87 +2757,12 @@ static inline void dispatch_sparse_attn_impl(
 }
 
 // ============================================================================
-// 9. Fused Q-RoPE (8 heads x [448..511]) + SWA KV Quant/RoPE/Insert (584 B/tok)
-//    Grid: dim3(num_tokens * 8), Block: dim3(64), ZERO LDS, ZERO barriers!
+// 9-10. Fused Q-RoPE + SWA KV Quant/RoPE/Insert (584 B/tok, FIXED_8=true|false)
+//       ZERO LDS, ZERO barriers!
 // ============================================================================
+template <bool FIXED_8>
 __global__ __launch_bounds__(64)
 void mega_qrope_and_swa_insert_kernel(
-    uint16_t*       __restrict__ q_ptr,
-    const uint16_t* __restrict__ kv_ptr,
-    uint8_t*        __restrict__ swa_cache,
-    const int64_t*  __restrict__ swa_slots,
-    const int64_t*  __restrict__ positions,
-    const float*    __restrict__ cos_sin,
-    int32_t block_size,
-    int64_t blk_stride,
-    int64_t cs_stride
-) {
-    const int bid  = int(blockIdx.x);
-    const int t    = bid >> 3;
-    const int sub  = bid & 7;
-    const int lane = int(threadIdx.x);
-
-    int64_t pos = positions[t];
-    if (pos < 0) pos = 0;
-    const int pair = lane >> 1;
-    float c = 0.0f, s = 0.0f;
-    if (q_ptr != nullptr || sub == 7) {
-        c = cos_sin[pos * cs_stride + pair];
-        s = cos_sin[pos * cs_stride + 32 + pair];
-    }
-
-    if (q_ptr != nullptr) {
-        uint16_t* qh      = q_ptr + (int64_t(t) * 8 + sub) * 512 + 448;
-        const float x     = bf16_to_f32(qh[lane]);
-        const float part  = xor1_dpp_f32(x);
-        const float y     = (lane & 1) ? (x * c + part * s) : (x * c - part * s);
-        qh[lane]          = f32_to_bf16_rne(y);
-    }
-
-    if (kv_ptr != nullptr && swa_cache != nullptr && swa_slots != nullptr) {
-        const int64_t slot_idx = swa_slots[t];
-        if (slot_idx >= 0) {
-            int64_t blk_idx;
-            int pos_in_blk;
-            if (block_size == 32) {
-                blk_idx = slot_idx >> 5; pos_in_blk = int(slot_idx & 31);
-            } else if (block_size == 64) {
-                blk_idx = slot_idx >> 6; pos_in_blk = int(slot_idx & 63);
-            } else {
-                blk_idx = slot_idx / block_size; pos_in_blk = int(slot_idx - blk_idx * block_size);
-            }
-            uint8_t* blk_ptr  = swa_cache + blk_idx * blk_stride;
-            uint8_t* tok_data = blk_ptr + int64_t(pos_in_blk) * 576;
-            uint8_t* tok_sc   = blk_ptr + int64_t(block_size) * 576 + int64_t(pos_in_blk) * 8;
-
-            const float xv = bf16_to_f32(kv_ptr[int64_t(t) * 512 + sub * 64 + lane]);
-            if (sub < 7) {
-                float am = fmaxf(warp_max_f32(fabsf(xv)), 1.0e-4f);
-                const float raw_sc = am * (1.0f / 448.0f);
-                const uint32_t ru  = __builtin_bit_cast(uint32_t, raw_sc);
-                const int exp_i    = int((ru >> 23) & 0xFFu) - 127 + ((ru & 0x7fffffu) != 0 ? 1 : 0);
-                int enc_i          = exp_i + 127;
-                if (enc_i < 0) enc_i = 0;
-                if (enc_i > 253) enc_i = 253;
-                const float inv_sc = __builtin_bit_cast(float, uint32_t(254 - enc_i) << 23);
-                const float scaled = fminf(fmaxf(xv * inv_sc, -448.0f), 448.0f);
-                tok_data[sub * 64 + lane] = f32_to_fp8_e4m3fn(scaled);
-                if (lane == 0) tok_sc[sub] = uint8_t(enc_i);
-            } else {
-                const float part = xor1_dpp_f32(xv);
-                const float yv   = (lane & 1) ? (xv * c + part * s) : (xv * c - part * s);
-                reinterpret_cast<uint16_t*>(tok_data + 448)[lane] = f32_to_bf16_rne(yv);
-                if (lane == 0) tok_sc[7] = 0;
-            }
-        }
-    }
-}
-
-// ============================================================================
-// 10. Multi-Head-Group Q-RoPE + SWA Insert (TP1/2/4/8, arbitrary heads_local)
-// ============================================================================
-__global__ __launch_bounds__(64)
-void mega_qrope_and_swa_insert_nh_kernel(
     uint16_t*       __restrict__ q_ptr,
     const uint16_t* __restrict__ kv_ptr,
     uint8_t*        __restrict__ swa_cache,
@@ -2849,28 +2774,30 @@ void mega_qrope_and_swa_insert_nh_kernel(
     int64_t blk_stride,
     int64_t cs_stride
 ) {
-    const int t    = int(blockIdx.x);
-    const int sub  = int(blockIdx.y);
+    const int t    = FIXED_8 ? (int(blockIdx.x) >> 3) : int(blockIdx.x);
+    const int sub  = FIXED_8 ? (int(blockIdx.x) & 7)  : int(blockIdx.y);
     const int lane = int(threadIdx.x);
+    const int nh   = FIXED_8 ? 8 : heads_local;
 
     int64_t pos = positions[t];
     if (pos < 0) pos = 0;
-    const int pair = lane >> 1;
+    const int  pair = lane >> 1;
+    const bool do_q = (q_ptr != nullptr) && (FIXED_8 || (sub < nh));
     float c = 0.0f, s = 0.0f;
-    if ((q_ptr != nullptr && sub < heads_local) || sub == 7) {
+    if (do_q || sub == 7) {
         c = cos_sin[pos * cs_stride + pair];
         s = cos_sin[pos * cs_stride + 32 + pair];
     }
 
-    if (q_ptr != nullptr && sub < heads_local) {
-        uint16_t* qh     = q_ptr + (int64_t(t) * heads_local + sub) * 512 + 448;
+    if (do_q) {
+        uint16_t* qh     = q_ptr + (int64_t(t) * nh + sub) * 512 + 448;
         const float x    = bf16_to_f32(qh[lane]);
         const float part = xor1_dpp_f32(x);
         const float y    = (lane & 1) ? (x * c + part * s) : (x * c - part * s);
         qh[lane]         = f32_to_bf16_rne(y);
     }
 
-    if (sub < 8 && kv_ptr != nullptr && swa_cache != nullptr && swa_slots != nullptr) {
+    if ((FIXED_8 || sub < 8) && kv_ptr != nullptr && swa_cache != nullptr && swa_slots != nullptr) {
         const int64_t slot_idx = swa_slots[t];
         if (slot_idx >= 0) {
             int64_t blk_idx;
@@ -3646,13 +3573,13 @@ void sybila_mla_qrope_swa_insert(
     hipStream_t    stream
 ) {
     if (num_tokens <= 0 || block_size <= 0) return;
-    sybila_mla_k::mega_qrope_and_swa_insert_kernel
+    sybila_mla_k::mega_qrope_and_swa_insert_kernel<true>
         <<<dim3(static_cast<unsigned>(num_tokens * 8)), dim3(64u), 0, stream>>>(
             reinterpret_cast<uint16_t*>(q_bf16),
             reinterpret_cast<const uint16_t*>(kv_bf16),
             reinterpret_cast<uint8_t*>(swa_cache),
             swa_slots, positions, cos_sin,
-            block_size, blk_stride, cs_stride);
+            8, block_size, blk_stride, cs_stride);
 }
 
 void sybila_mla_qrope_swa_insert_nh(
@@ -3671,7 +3598,7 @@ void sybila_mla_qrope_swa_insert_nh(
 ) {
     if (num_tokens <= 0 || block_size <= 0) return;
     const int32_t gy = (q_bf16 != nullptr && heads_local > 8) ? heads_local : 8;
-    sybila_mla_k::mega_qrope_and_swa_insert_nh_kernel
+    sybila_mla_k::mega_qrope_and_swa_insert_kernel<false>
         <<<dim3(static_cast<unsigned>(num_tokens), static_cast<unsigned>(gy)), dim3(64u), 0, stream>>>(
             reinterpret_cast<uint16_t*>(q_bf16),
             reinterpret_cast<const uint16_t*>(kv_bf16),

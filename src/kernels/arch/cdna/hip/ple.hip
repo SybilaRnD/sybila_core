@@ -9,6 +9,8 @@
 //   - Explicit s_waitcnt vmcnt(0) before cross-wave __syncthreads() where global reads feed LDS
 
 #include "sybila/ops.h"
+#include "kernels/core/math_safe.cuh"
+#include "kernels/core/quant_codecs.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -16,44 +18,21 @@
 
 namespace sybila_ple_k {
 
+namespace core = sybila::kernels::core;
+
 constexpr int32_t kQwen4EosTokenId = 248044; // <|endoftext|> used by PLE _shift_right_ignore_eos
 
-__device__ __forceinline__ float bf16_to_f32(uint16_t b) {
-    return __builtin_bit_cast(float, uint32_t(b) << 16);
-}
-
-__device__ __forceinline__ uint16_t f32_to_bf16_rne(float x) {
-    uint32_t u = __builtin_bit_cast(uint32_t, x);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-        return uint16_t((u >> 16) | 0x0040u);
-    }
-    return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-}
-
-__device__ __forceinline__ uint32_t f32x2_to_bf16x2_rne(float a, float b) {
-    return uint32_t(f32_to_bf16_rne(a)) | (uint32_t(f32_to_bf16_rne(b)) << 16);
-}
-
-__device__ __forceinline__ float fp8_e4m3fn_to_f32(uint8_t b) {
-    const uint32_t s = (uint32_t(b) & 0x80u) << 24;
-    const uint32_t u = uint32_t(b) & 0x7Fu;
-    if (u == 0x7Fu) return __builtin_bit_cast(float, s | 0x7FC00000u);
-    if (u == 0u)    return __builtin_bit_cast(float, s);
-    const uint32_t e = u >> 3;
-    const uint32_t m = u & 7u;
-    if (e == 0u) {
-        const float val = float(m) * 0.001953125f;
-        return __builtin_bit_cast(float, __builtin_bit_cast(uint32_t, val) | s);
-    }
-    return __builtin_bit_cast(float, s | ((e + 120u) << 23) | (m << 20));
-}
+using core::bf16_to_f32;
+using core::f32_to_bf16_rne;
+using core::f32x2_to_bf16x2_rne;
+using core::fp8_e4m3fn_to_f32;
 
 __device__ __forceinline__ float sigmoid_f32(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return core::safe_sigmoid_f32(x);
 }
 
 __device__ __forceinline__ float silu_f32(float x) {
-    return x / (1.0f + expf(-x));
+    return core::safe_silu_f32(x);
 }
 
 __device__ __forceinline__ float warp_sum_f32(float v) {

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "runtime/mini_json.hpp"
+#include "sybila/detail/proto_json.hpp"
+#include "sybila/metrics.hpp"
+#include "sybila/types.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -23,19 +26,11 @@ namespace sybila::gateway {
 // ============================================================================
 
 inline std::string to_lower_ascii(std::string_view s) {
-    std::string out(s.size(), '\0');
-    for (size_t i = 0; i < s.size(); ++i) {
-        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
-    }
-    return out;
+    return ::sybila::proto_detail::to_lower_ascii(s);
 }
 
 inline std::string trim_ws(std::string_view s) {
-    size_t b = 0;
-    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
-    size_t e = s.size();
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
-    return std::string(s.substr(b, e - b));
+    return ::sybila::proto_detail::trim_ws(s);
 }
 
 inline bool secure_equals(std::string_view a, std::string_view b) noexcept {
@@ -276,6 +271,7 @@ struct WorkerStatusView {
     bool                     vision          = false;
     std::vector<std::string> static_models;
     std::vector<std::string> live_models;
+    std::vector<std::string> live_loras;
 
     bool is_unix() const noexcept { return !unix_socket.empty(); }
     std::string url() const {
@@ -508,10 +504,7 @@ inline std::optional<std::string> extract_json_model_field(std::string_view body
 // ============================================================================
 
 inline uint64_t splitmix64(uint64_t x) noexcept {
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
+    return ::sybila::splitmix64(x);
 }
 
 inline uint64_t rendezvous_score(std::string_view worker_name, uint64_t prefix_hash) noexcept {
@@ -902,16 +895,30 @@ inline uint64_t extract_json_prefix_hash(std::string_view body) noexcept {
 // ============================================================================
 
 inline bool worker_serves_model(const WorkerStatusView& w, std::string_view model_id, bool case_insensitive) {
-    auto eq = [&](std::string_view cand) -> bool {
-        if (cand.empty()) return false;
-        if (!case_insensitive) return cand == model_id;
-        return to_lower_ascii(cand) == to_lower_ascii(model_id);
+    auto eq = [&](std::string_view cand, std::string_view want) -> bool {
+        if (cand.empty() || want.empty()) return false;
+        if (!case_insensitive) return cand == want;
+        return to_lower_ascii(cand) == to_lower_ascii(want);
     };
     for (const auto& m : w.live_models) {
-        if (eq(m)) return true;
+        if (eq(m, model_id)) return true;
     }
     for (const auto& m : w.static_models) {
-        if (eq(m)) return true;
+        if (eq(m, model_id)) return true;
+    }
+    for (const auto& l : w.live_loras) {
+        if (eq(l, model_id)) return true;
+    }
+    // Support `<base_model>:<lora_name>` routing to the worker owning `<base_model>`!
+    const size_t colon = model_id.rfind(':');
+    if (colon != std::string_view::npos && colon > 0 && colon + 1 < model_id.size()) {
+        const std::string_view base = model_id.substr(0, colon);
+        for (const auto& m : w.live_models) {
+            if (eq(m, base)) return true;
+        }
+        for (const auto& m : w.static_models) {
+            if (eq(m, base)) return true;
+        }
     }
     return false;
 }
@@ -1073,17 +1080,7 @@ inline std::vector<AggregatedModelEntry> aggregate_healthy_models(
 // ============================================================================
 
 inline std::string prom_escape_label(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (unsigned char c : s) {
-        if (c == '\\')      out += "\\\\";
-        else if (c == '"')  out += "\\\"";
-        else if (c == '\n') out += "\\n";
-        else if (c == '\r') continue;
-        else if (c < 0x20u || c == 0x7Fu) out.push_back(' ');
-        else out.push_back(static_cast<char>(c));
-    }
-    return out;
+    return ::sybila::metrics_detail::escape_prom_label(s);
 }
 
 struct WorkerMetricsSample {

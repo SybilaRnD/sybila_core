@@ -17,6 +17,11 @@
 #define SYBILA_HAS_DSV41_ARCH 1
 #endif
 
+#if __has_include("models/generic/generic_arch.hpp")
+#include "models/generic/generic_arch.hpp"
+#define SYBILA_HAS_GENERIC_ARCH 1
+#endif
+
 namespace sybila {
 
 std::unique_ptr<IModelArch> create_model_arch(ModelFamily family) {
@@ -30,6 +35,10 @@ std::unique_ptr<IModelArch> create_model_arch(ModelFamily family) {
 #ifdef SYBILA_HAS_DSV41_ARCH
         case ModelFamily::kDsv41:
             return std::make_unique<Dsv41Arch>();
+#endif
+#ifdef SYBILA_HAS_GENERIC_ARCH
+        case ModelFamily::kGeneric:
+            return std::make_unique<GenericTransformerArch>();
 #endif
         default:
             std::fprintf(stderr, "[sybila][registry] Unsupported or unlinked ModelFamily=%d (%s)\n",

@@ -272,74 +272,50 @@ void prepack_mxfp8_nt2_kernel(
 // ============================================================================
 // 2. Zero-Extra-VRAM Dequantize Packed MXFP8 (NT=1 or NT=2) -> BF16 [N, K]
 // ============================================================================
-__global__ __launch_bounds__(64)
-void dequant_mxfp8_nt1_to_bf16_kernel(
-    const uint2*   __restrict__ w_nt1,
-    const uint8_t* __restrict__ s_nt1,
-    uint16_t*      __restrict__ out_bf16,
-    int32_t K
-) {
-    const int32_t kb       = static_cast<int32_t>(blockIdx.x);
-    const int32_t ng16     = static_cast<int32_t>(blockIdx.y);
-    const int32_t lane     = static_cast<int32_t>(threadIdx.x);
-    const int32_t lcol     = lane & 15;
-    const int32_t lgrp     = lane >> 4;
-    const int32_t kb_total = K >> 5;
-    const int32_t n0       = ng16 * 16 + lcol;
-    const int64_t blk      = int64_t(ng16) * kb_total + kb;
-
-    const uint2 w2 = w_nt1[blk * 64 + lane];
-    const float sc = ue8m0_to_f32_exact(s_nt1[blk * 16 + lcol]);
-
-    auto cvt4 = [&](uint32_t p) -> uint2 {
-        const uint16_t b0 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p)) * sc);
-        const uint16_t b1 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p >> 8)) * sc);
-        const uint16_t b2 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p >> 16)) * sc);
-        const uint16_t b3 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p >> 24)) * sc);
-        return make_uint2(uint32_t(b0) | (uint32_t(b1) << 16), uint32_t(b2) | (uint32_t(b3) << 16));
-    };
-
-    uint16_t* dst = out_bf16 + int64_t(n0) * K + int64_t(kb) * 32;
-    *reinterpret_cast<uint2*>(dst + lgrp * 4)      = cvt4(w2.x);
-    *reinterpret_cast<uint2*>(dst + 16 + lgrp * 4) = cvt4(w2.y);
+__device__ __forceinline__ uint2 dequant_fp8x4_to_bf16x4(uint32_t p, float sc) {
+    const uint16_t b0 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p)) * sc);
+    const uint16_t b1 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p >> 8)) * sc);
+    const uint16_t b2 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p >> 16)) * sc);
+    const uint16_t b3 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p >> 24)) * sc);
+    return make_uint2(uint32_t(b0) | (uint32_t(b1) << 16), uint32_t(b2) | (uint32_t(b3) << 16));
 }
 
+template <int LAYOUT_NT>
 __global__ __launch_bounds__(64)
-void dequant_mxfp8_nt2_to_bf16_kernel(
-    const uint4*    __restrict__ w_nt2,
-    const uint16_t* __restrict__ s_nt2,
-    uint16_t*       __restrict__ out_bf16,
+void dequant_mxfp8_packed_to_bf16_kernel(
+    const void* __restrict__ w_packed,
+    const void* __restrict__ s_packed,
+    uint16_t*   __restrict__ out_bf16,
     int32_t K
 ) {
     const int32_t kb       = static_cast<int32_t>(blockIdx.x);
-    const int32_t ng32     = static_cast<int32_t>(blockIdx.y);
+    const int32_t ng       = static_cast<int32_t>(blockIdx.y);
     const int32_t lane     = static_cast<int32_t>(threadIdx.x);
     const int32_t lcol     = lane & 15;
     const int32_t lgrp     = lane >> 4;
     const int32_t kb_total = K >> 5;
-    const int32_t n0       = ng32 * 32 + lcol;
-    const int32_t n1       = n0 + 16;
-    const int64_t blk      = int64_t(ng32) * kb_total + kb;
+    const int64_t blk      = int64_t(ng) * kb_total + kb;
 
-    const uint4 w4    = w_nt2[blk * 64 + lane];
-    const uint16_t sp = s_nt2[blk * 16 + lcol];
-    const float sc0   = ue8m0_to_f32_exact(static_cast<uint8_t>(sp & 0xFFu));
-    const float sc1   = ue8m0_to_f32_exact(static_cast<uint8_t>(sp >> 8));
-
-    auto cvt4 = [](uint32_t p, float sc) -> uint2 {
-        const uint16_t b0 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p)) * sc);
-        const uint16_t b1 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p >> 8)) * sc);
-        const uint16_t b2 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p >> 16)) * sc);
-        const uint16_t b3 = f32_to_bf16_rne(fp8_e4m3fn_to_f32_exact(static_cast<uint8_t>(p >> 24)) * sc);
-        return make_uint2(uint32_t(b0) | (uint32_t(b1) << 16), uint32_t(b2) | (uint32_t(b3) << 16));
-    };
-
-    uint16_t* dst0 = out_bf16 + int64_t(n0) * K + int64_t(kb) * 32;
-    uint16_t* dst1 = out_bf16 + int64_t(n1) * K + int64_t(kb) * 32;
-    *reinterpret_cast<uint2*>(dst0 + lgrp * 4)      = cvt4(w4.x, sc0);
-    *reinterpret_cast<uint2*>(dst0 + 16 + lgrp * 4) = cvt4(w4.y, sc0);
-    *reinterpret_cast<uint2*>(dst1 + lgrp * 4)      = cvt4(w4.z, sc1);
-    *reinterpret_cast<uint2*>(dst1 + 16 + lgrp * 4) = cvt4(w4.w, sc1);
+    if constexpr (LAYOUT_NT == 1) {
+        const int32_t n0 = ng * 16 + lcol;
+        const uint2 w2   = static_cast<const uint2*>(w_packed)[blk * 64 + lane];
+        const float sc   = ue8m0_to_f32_exact(static_cast<const uint8_t*>(s_packed)[blk * 16 + lcol]);
+        uint16_t* dst    = out_bf16 + int64_t(n0) * K + int64_t(kb) * 32;
+        *reinterpret_cast<uint2*>(dst + lgrp * 4)      = dequant_fp8x4_to_bf16x4(w2.x, sc);
+        *reinterpret_cast<uint2*>(dst + 16 + lgrp * 4) = dequant_fp8x4_to_bf16x4(w2.y, sc);
+    } else {
+        const int32_t n0  = ng * 32 + lcol;
+        const uint4 w4    = static_cast<const uint4*>(w_packed)[blk * 64 + lane];
+        const uint16_t sp = static_cast<const uint16_t*>(s_packed)[blk * 16 + lcol];
+        const float sc0   = ue8m0_to_f32_exact(static_cast<uint8_t>(sp & 0xFFu));
+        const float sc1   = ue8m0_to_f32_exact(static_cast<uint8_t>(sp >> 8));
+        uint16_t* dst0    = out_bf16 + int64_t(n0) * K + int64_t(kb) * 32;
+        uint16_t* dst1    = out_bf16 + int64_t(n0 + 16) * K + int64_t(kb) * 32;
+        *reinterpret_cast<uint2*>(dst0 + lgrp * 4)      = dequant_fp8x4_to_bf16x4(w4.x, sc0);
+        *reinterpret_cast<uint2*>(dst0 + 16 + lgrp * 4) = dequant_fp8x4_to_bf16x4(w4.y, sc0);
+        *reinterpret_cast<uint2*>(dst1 + lgrp * 4)      = dequant_fp8x4_to_bf16x4(w4.z, sc1);
+        *reinterpret_cast<uint2*>(dst1 + 16 + lgrp * 4) = dequant_fp8x4_to_bf16x4(w4.w, sc1);
+    }
 }
 
 // ============================================================================
@@ -1185,16 +1161,12 @@ void sybila_dequant_mxfp8_packed_to_bf16(
     if (N <= 0 || K <= 0 || (K & 31) != 0 || !w_packed || !s_packed || !out_bf16) return;
     if (layout_nt == 1 && (N & 15) == 0) {
         dim3 grid(static_cast<unsigned>(K >> 5), static_cast<unsigned>(N >> 4));
-        detail::dequant_mxfp8_nt1_to_bf16_kernel<<<grid, 64, 0, stream>>>(
-            static_cast<const uint2*>(w_packed),
-            static_cast<const uint8_t*>(s_packed),
-            static_cast<uint16_t*>(out_bf16), K);
+        detail::dequant_mxfp8_packed_to_bf16_kernel<1><<<grid, 64, 0, stream>>>(
+            w_packed, s_packed, static_cast<uint16_t*>(out_bf16), K);
     } else if (layout_nt == 2 && (N & 31) == 0) {
         dim3 grid(static_cast<unsigned>(K >> 5), static_cast<unsigned>(N >> 5));
-        detail::dequant_mxfp8_nt2_to_bf16_kernel<<<grid, 64, 0, stream>>>(
-            static_cast<const uint4*>(w_packed),
-            static_cast<const uint16_t*>(s_packed),
-            static_cast<uint16_t*>(out_bf16), K);
+        detail::dequant_mxfp8_packed_to_bf16_kernel<2><<<grid, 64, 0, stream>>>(
+            w_packed, s_packed, static_cast<uint16_t*>(out_bf16), K);
     }
 }
 

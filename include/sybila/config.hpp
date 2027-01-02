@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sybila/types.hpp"
+#include "sybila/generic_transformer.hpp"
 
 #include <array>
 #include <cstddef>
@@ -307,9 +308,10 @@ struct ModelManifest {
     int32_t think_start_id = -1;
     int32_t think_end_id   = -1;
 
-    NemoChonkParams nemochonk;
-    Qwen4Params     qwen4;
-    Dsv41Params     dsv41;
+    NemoChonkParams          nemochonk;
+    Qwen4Params              qwen4;
+    Dsv41Params              dsv41;
+    GenericTransformerParams generic;
 
     bool is_eos_token(int32_t tok) const noexcept {
         if (tok < 0) return false;
@@ -356,6 +358,87 @@ struct ModelManifest {
                                 ModelManifest& out,
                                 std::string* err = nullptr);
 };
+
+inline constexpr bool is_valid_parallel_degree(int v) noexcept {
+    return v == 1 || v == 2 || v == 4 || v == 8;
+}
+
+inline bool validate_parallel_topology(int dp_size,
+                                       int tp_size,
+                                       int ep_size,
+                                       int pp_size = 1,
+                                       std::string* err = nullptr,
+                                       bool cli_names = false) {
+    if (!is_valid_parallel_degree(dp_size)) {
+        if (err) *err = cli_names ? "--dp must be 1, 2, 4, or 8" : "dp_size must be 1, 2, 4, or 8";
+        return false;
+    }
+    if (!is_valid_parallel_degree(tp_size)) {
+        if (err) *err = cli_names ? "--tp must be 1, 2, 4, or 8" : "tp_size must be 1, 2, 4, or 8";
+        return false;
+    }
+    if (!is_valid_parallel_degree(ep_size)) {
+        if (err) *err = cli_names ? "--ep must be 1, 2, 4, or 8" : "ep_size must be 1, 2, 4, or 8";
+        return false;
+    }
+    if (!is_valid_parallel_degree(pp_size)) {
+        if (err) *err = cli_names ? "--pp must be 1, 2, 4, or 8" : "pp_size must be 1, 2, 4, or 8";
+        return false;
+    }
+    if (dp_size > 1) {
+        if (pp_size != 1) {
+            if (err) {
+                *err = cli_names
+                    ? "--dp > 1 requires --pp 1 (Attn-DP + MoE-EP is incompatible with pipeline parallelism)"
+                    : "Attn-DP + MoE-EP requires pp_size == 1 when dp_size > 1";
+            }
+            return false;
+        }
+        const int total = dp_size * tp_size;
+        if (total <= 0 || total > kMaxTp) {
+            if (err) {
+                *err = cli_names
+                    ? "--dp * --tp exceeds max supported ranks (8)"
+                    : "dp_size * tp_size exceeds max supported ranks (8)";
+            }
+            return false;
+        }
+        if (ep_size != total && ep_size != dp_size) {
+            if (err) {
+                *err = cli_names
+                    ? "When --dp > 1, --ep must equal --dp * --tp (e.g. DP=8+EP=8, DP=4xTP=2+EP=8) or --dp"
+                    : "When dp_size > 1, ep_size must equal dp_size * tp_size or dp_size";
+            }
+            return false;
+        }
+        return true;
+    }
+    const int total = pp_size * tp_size;
+    if (total <= 0 || total > kMaxTp) {
+        if (err) {
+            *err = cli_names
+                ? "--pp * --tp exceeds max supported ranks (8)"
+                : "pp_size * tp_size exceeds max supported ranks (8)";
+        }
+        return false;
+    }
+    if (ep_size > 1 && ep_size != tp_size) {
+        if (err) {
+            *err = cli_names
+                ? "When --dp == 1 and --ep > 1, --ep must equal --tp"
+                : "When dp_size == 1 and ep_size > 1, ep_size must equal tp_size";
+        }
+        return false;
+    }
+    return true;
+}
+
+// Worst-case step context length with 2*K sparse horizon (fixes Q9!)
+inline constexpr int compute_max_step_ctx(int max_cur_seq_len, int spec_k) noexcept {
+    const int k = (spec_k > 0) ? spec_k : 0;
+    const int horizon = (k >= 2) ? (2 * k) : (k + 1);
+    return max_cur_seq_len + horizon;
+}
 
 // ============================================================================
 // Hybrid PP x TP Stage Partitioning Helpers (Pure CPU, 0 GPU dependency!)
@@ -432,16 +515,25 @@ struct EngineConfig {
 
     int tp_size = 2;                                    // intra-stage TP: 1, 2, 4, or 8
     int pp_size = 1;                                    // pipeline stages: 1, 2, 4, or 8 (pp*tp <= 8)
-    int ep_size = 1;                                    // Zero-All-to-All EP: 1 (off) or == tp_size (DP=1)
+    int dp_size = 1;                                    // Attn-DP groups: 1, 2, 4, or 8 (dp*tp <= 8, pp==1 when dp>1)
+    int ep_size = 1;                                    // MoE-EP: 1 (off), == tp_size (DP=1), or == dp_size*tp_size / dp_size (DP>1)
     // Default sequential device order (0..kMaxTp-1); overridden by --devices or profile JSON.
     std::array<int, kMaxTp> device_ids = {0, 1, 2, 3, 4, 5, 6, 7};
 
     int total_ranks() const noexcept {
-        return ((pp_size > 0) ? pp_size : 1) * ((tp_size > 0) ? tp_size : 1);
+        const int tp = (tp_size > 0) ? tp_size : 1;
+        if (dp_size > 1) return dp_size * tp;
+        return ((pp_size > 0) ? pp_size : 1) * tp;
+    }
+
+    bool is_dp_active() const noexcept {
+        return dp_size > 1;
     }
 
     bool is_ep_active() const noexcept {
-        return ep_size > 1 && ep_size == tp_size;
+        if (ep_size <= 1) return false;
+        if (dp_size > 1) return ep_size == dp_size * tp_size || ep_size == dp_size;
+        return ep_size == tp_size;
     }
 
     int      max_batch_size     = 16;
@@ -474,6 +566,13 @@ struct EngineConfig {
     bool adaptive_prefill_chunk = true;                 // Tighten prefill chunk size under active decode for smooth TBT
     bool profile_stages         = false;
     int  burst_steps            = 1;                    // multi-step GPU burst (1..kRingDepth)
+
+    // Dynamic Multi-LoRA & optional zero-overhead startup merge
+    int  max_loras              = 8;                    // max concurrent hot-loaded LoRA adapters (0 = disable pool)
+    int  max_lora_rank          = 64;                   // max LoRA rank r supported by GPU pool
+    std::vector<std::pair<std::string, std::string>> initial_loras; // (name, adapter_dir)
+    std::string lora_dir;                               // optional directory auto-scanned for PEFT subdirs
+    std::string lora_merge_path;                        // optional single PEFT adapter merged into BF16 base weights at load
 
     int vocab_local(const ModelManifest& m) const noexcept {
         return (tp_size > 0) ? (m.vocab_size / tp_size) : m.vocab_size;

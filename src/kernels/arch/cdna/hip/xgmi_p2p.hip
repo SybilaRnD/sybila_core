@@ -22,6 +22,7 @@
 
 #include "sybila/ops.h"
 #include "kernels/core/arch_traits.cuh"
+#include "kernels/core/math_safe.cuh"
 #include <hip/hip_runtime.h>
 #include <atomic>
 #include <cmath>
@@ -77,7 +78,9 @@ __device__ __forceinline__ uint4 pack_f32_to_u4_bf16(const float in[8]) {
         f32x2_to_bf16x2_rne(in[6], in[7]));
 }
 
-__device__ __forceinline__ float sigmoid_f32(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return sybila::kernels::core::safe_sigmoid_f32(x);
+}
 
 __device__ __forceinline__ float det_add(float mine, float peer, bool my_rank_lt_peer) {
     return my_rank_lt_peer ? (mine + peer) : (peer + mine);

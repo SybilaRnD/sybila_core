@@ -4,6 +4,7 @@
 #include "sybila/chat_tools.hpp"
 #include "sybila/config.hpp"
 #include "sybila/grammar.hpp"
+#include "sybila/lora.hpp"
 #include "sybila/presets.hpp"
 #include "sybila/tokenizer.hpp"
 #include "sybila/types.hpp"
@@ -63,6 +64,7 @@ struct ServerOpts {
 
     int              tp_size            = 2;
     int              pp_size            = 1;
+    int              dp_size            = 1;
     int              ep_size            = 1;
     std::vector<int> devices;
     int              spec_k             = -1;    // -1 = model default
@@ -103,6 +105,13 @@ struct ServerOpts {
     std::optional<float> default_top_p;
     std::optional<int>   default_top_k;
     std::optional<float> default_min_p;
+
+    // Dynamic Multi-LoRA & optional startup merge
+    int         max_loras     = 8;
+    int         max_lora_rank = 64;
+    std::vector<std::pair<std::string, std::string>> loras;
+    std::string lora_dir;
+    std::string lora_merge_path;
 };
 
 struct HttpRequest {
@@ -306,6 +315,7 @@ inline void apply_preset_to_server_opts(const PresetConfig& p, ServerOpts& o) {
     if (p.port)                  o.port                  = *p.port;
     if (p.tp_size)               o.tp_size               = *p.tp_size;
     if (p.pp_size)               o.pp_size               = *p.pp_size;
+    if (p.dp_size)               o.dp_size               = *p.dp_size;
     if (p.ep_size)               o.ep_size               = *p.ep_size;
     if (p.devices)               o.devices               = *p.devices;
     if (p.spec_k)                o.spec_k                = *p.spec_k;
@@ -342,6 +352,57 @@ inline void apply_preset_to_server_opts(const PresetConfig& p, ServerOpts& o) {
     if (p.default_top_p)         o.default_top_p         = *p.default_top_p;
     if (p.default_top_k)         o.default_top_k         = *p.default_top_k;
     if (p.default_min_p)         o.default_min_p         = *p.default_min_p;
+    if (p.max_loras)             o.max_loras             = std::clamp(*p.max_loras, 0, kMaxLoraSlots);
+    if (p.max_lora_rank)         o.max_lora_rank         = std::clamp(*p.max_lora_rank, 1, 256);
+    if (p.lora_dir)              o.lora_dir              = *p.lora_dir;
+    if (p.lora_merge_path)       o.lora_merge_path       = *p.lora_merge_path;
+    if (p.loras)                 o.loras                 = *p.loras;
+}
+
+// Resolves optional `"model": "base:adapter"` or bare `"model": "adapter"` against loaded LoRAs.
+// Returns false ONLY when the client explicitly asks for `<served_model>:<unknown_adapter>`.
+inline bool resolve_requested_lora(
+    const json::JsonValue& root,
+    std::string_view served_model_name,
+    const std::function<bool(std::string_view)>& has_lora_fn,
+    std::string& out_lora_name,
+    std::string& out_response_model,
+    std::string& out_err)
+{
+    out_lora_name.clear();
+    out_response_model.assign(served_model_name);
+    out_err.clear();
+
+    const auto* jm = root.get("model");
+    if (!jm || !jm->is_string() || jm->sval.empty()) {
+        return true;
+    }
+    const std::string_view req_model = jm->sval;
+    if (req_model == served_model_name || to_lower_ascii(req_model) == to_lower_ascii(served_model_name)) {
+        return true;
+    }
+
+    std::string base, adapter;
+    split_model_lora_spec(req_model, base, adapter);
+    if (!adapter.empty()) {
+        if (has_lora_fn && has_lora_fn(adapter)) {
+            out_lora_name = adapter;
+            out_response_model.assign(req_model);
+            return true;
+        }
+        if (base == served_model_name || to_lower_ascii(base) == to_lower_ascii(served_model_name)) {
+            out_err = "LoRA adapter '" + adapter + "' is not loaded on model '" +
+                      std::string(served_model_name) +
+                      "' (use POST /admin/lora/load or GET /admin/lora/list)";
+            return false;
+        }
+    }
+    if (has_lora_fn && has_lora_fn(req_model)) {
+        out_lora_name.assign(req_model);
+        out_response_model.assign(req_model);
+        return true;
+    }
+    return true;
 }
 
 // ============================================================================
@@ -556,6 +617,7 @@ inline bool parse_server_args(
         else if (a == "--api-key") { auto* v = need("--api-key"); if (!v) return false; o.api_key = v; }
         else if (a == "--tp") { auto* v = need("--tp"); if (!v) return false; o.tp_size = std::atoi(v); }
         else if (a == "--pp") { auto* v = need("--pp"); if (!v) return false; o.pp_size = std::atoi(v); }
+        else if (a == "--dp") { auto* v = need("--dp"); if (!v) return false; o.dp_size = std::atoi(v); }
         else if (a == "--ep") { auto* v = need("--ep"); if (!v) return false; o.ep_size = std::atoi(v); }
         else if (a == "--devices") { auto* v = need("--devices"); if (!v) return false; o.devices = parse_csv_ints(v); cli_devices_explicit = true; }
         else if (a == "--spec-k" || a == "--mtp-k") { auto* v = need(a.c_str()); if (!v) return false; o.spec_k = std::atoi(v); }
@@ -637,6 +699,28 @@ inline bool parse_server_args(
             if (!std::isfinite(f) || f < 0.0f || f > 1.0f) { if (err) *err = "--default-min-p must be in [0, 1]"; return false; }
             o.default_min_p = f;
         }
+        else if (a == "--lora") {
+            auto* v = need("--lora"); if (!v) return false;
+            std::string ln, lp;
+            if (!parse_lora_cli_spec(v, ln, lp, err)) return false;
+            o.loras.emplace_back(std::move(ln), std::move(lp));
+        }
+        else if (a == "--lora-dir") {
+            auto* v = need("--lora-dir"); if (!v) return false;
+            o.lora_dir = v;
+        }
+        else if (a == "--lora-merge") {
+            auto* v = need("--lora-merge"); if (!v) return false;
+            o.lora_merge_path = v;
+        }
+        else if (a == "--max-loras") {
+            auto* v = need("--max-loras"); if (!v) return false;
+            o.max_loras = std::clamp(std::atoi(v), 0, kMaxLoraSlots);
+        }
+        else if (a == "--max-lora-rank") {
+            auto* v = need("--max-lora-rank"); if (!v) return false;
+            o.max_lora_rank = std::clamp(std::atoi(v), 1, 256);
+        }
         else {
             if (err) *err = "Unknown option: " + a;
             return false;
@@ -655,31 +739,14 @@ inline bool parse_server_args(
         if (err) *err = "--unix-socket path too long (max 107 bytes for AF_UNIX sockaddr_un)";
         return false;
     }
-    if (o.tp_size != 1 && o.tp_size != 2 && o.tp_size != 4 && o.tp_size != 8) {
-        if (err) *err = "Invalid --tp (must be 1, 2, 4, or 8)";
-        return false;
-    }
-    if (o.pp_size != 1 && o.pp_size != 2 && o.pp_size != 4 && o.pp_size != 8) {
-        if (err) *err = "Invalid --pp (must be 1, 2, 4, or 8)";
-        return false;
-    }
-    if (o.ep_size != 1 && o.ep_size != 2 && o.ep_size != 4 && o.ep_size != 8) {
-        if (err) *err = "Invalid --ep (must be 1, 2, 4, or 8)";
-        return false;
-    }
-    if (o.ep_size > 1 && o.ep_size != o.tp_size) {
-        if (err) *err = "--ep (>1) must equal --tp (Zero-All-to-All TP+EP, DP=1)";
+    if (!validate_parallel_topology(o.dp_size, o.tp_size, o.ep_size, o.pp_size, err, /*cli_names=*/true)) {
         return false;
     }
     if (o.ngram_spec_k < 0 || o.ngram_spec_k > kMaxSpecK) {
         if (err) *err = "--ngram-k must be in [0, 10]";
         return false;
     }
-    const int total_ranks = o.pp_size * o.tp_size;
-    if (total_ranks > kMaxTp) {
-        if (err) *err = "pp_size * tp_size exceeds max 8 GPUs";
-        return false;
-    }
+    const int total_ranks = (o.dp_size > 1) ? (o.dp_size * o.tp_size) : (o.pp_size * o.tp_size);
     // When launched under ROCR_VISIBLE_DEVICES (e.g. ROCR_VISIBLE_DEVICES=6 --preset qwen4-gpu6),
     // physical GPU IDs from a rack preset may exceed visible_dev_count; remap to logical 0..total_ranks-1.
     if (!cli_devices_explicit && !o.devices.empty() && visible_dev_count > 0 && visible_dev_count >= total_ranks) {

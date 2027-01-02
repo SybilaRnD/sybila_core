@@ -8,8 +8,9 @@ namespace sybila {
 
 namespace {
 
-// Deterministic 64-bit hash of a token slice + prefix-local 256-bit mm_tag (NO whole-request mix-in!)
-uint64_t hash_prefix_tokens(const int32_t* tokens, int len, const Digest256& mm_tag) noexcept {
+// Deterministic 64-bit hash of a token slice + prefix-local 256-bit mm_tag + lora_uid (NO whole-request mix-in!)
+uint64_t hash_prefix_tokens(const int32_t* tokens, int len, const Digest256& mm_tag,
+                            uint64_t lora_uid = 0) noexcept {
     uint64_t h = 0xCBF29CE484222325ULL ^ static_cast<uint64_t>(len);
     for (int i = 0; i < len; ++i) {
         h = splitmix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])));
@@ -18,6 +19,9 @@ uint64_t hash_prefix_tokens(const int32_t* tokens, int len, const Digest256& mm_
     h = splitmix64(h ^ mm_tag[1]);
     h = splitmix64(h ^ mm_tag[2]);
     h = splitmix64(h ^ mm_tag[3]);
+    if (lora_uid != 0ULL) {
+        h = splitmix64(h ^ lora_uid ^ 0x4C4F524155494431ULL);
+    }
     return h;
 }
 
@@ -63,6 +67,41 @@ void compute_replay_window(int matched_tokens,
     }
 }
 
+template <typename EntryVec>
+int find_lru_valid_victim(const EntryVec& entries, int pinned_entry_idx) noexcept {
+    int victim = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool skip_sys = (pass == 0);
+        for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+            if (i == pinned_entry_idx) continue;
+            const auto& e = entries[static_cast<size_t>(i)];
+            if (!e.valid) continue;
+            if (skip_sys && e.is_sys_anchor) continue;
+            if (e.last_used_tick < oldest) {
+                oldest = e.last_used_tick;
+                victim = i;
+            }
+        }
+        if (victim >= 0) return victim;
+    }
+    return -1;
+}
+
+template <typename EntryT>
+void reset_entry_fields(EntryT& e) noexcept {
+    e.valid          = false;
+    e.is_sys_anchor  = false;
+    e.prefix_len     = 0;
+    e.lora_uid       = 0;
+    e.last_used_tick = 0;
+    e.prefix_hash    = 0;
+    e.mm_tag         = kZeroDigest256;
+    e.tokens.clear();
+    e.full_blocks.clear();
+    e.boundary_block = -1;
+}
+
 } // namespace
 
 void RadixPrefixCache::init(const Config& cfg) {
@@ -83,15 +122,7 @@ void RadixPrefixCache::clear(PagedKvPool* pool) {
         if (e.valid && pool != nullptr) {
             release_entry_blocks(e, *pool);
         }
-        e.valid          = false;
-        e.is_sys_anchor  = false;
-        e.prefix_len     = 0;
-        e.last_used_tick = 0;
-        e.prefix_hash    = 0;
-        e.mm_tag         = kZeroDigest256;
-        e.tokens.clear();
-        e.full_blocks.clear();
-        e.boundary_block = -1;
+        reset_entry_fields(e);
     }
     tick_ = 0;
 }
@@ -139,7 +170,8 @@ PrefixMatchResult RadixPrefixCache::lookup(
     const std::vector<int32_t>& prompt_ids,
     const std::vector<ImageHashSpan>& image_spans,
     const Digest256* fallback_mm_tag,
-    bool allow_exact_full)
+    bool allow_exact_full,
+    uint64_t lora_uid)
 {
     PrefixMatchResult best;
     const int P = static_cast<int>(prompt_ids.size());
@@ -154,6 +186,7 @@ PrefixMatchResult RadixPrefixCache::lookup(
     for (int i = 0; i < static_cast<int>(entries_.size()); ++i) {
         const auto& e = entries_[static_cast<size_t>(i)];
         if (!e.valid) continue;
+        if (e.lora_uid != lora_uid) continue;
         if (e.prefix_len <= 0 || e.prefix_len > max_match_len) continue;
         if (e.prefix_len <= best_len) continue;
 
@@ -202,23 +235,7 @@ int RadixPrefixCache::find_victim_idx(int pinned_entry_idx) const noexcept {
         if (!entries_[static_cast<size_t>(i)].valid) return i;
     }
     // Pass 2: evict LRU non-sys_anchor & non-pinned entry first
-    int victim = -1;
-    uint64_t oldest = UINT64_MAX;
-    for (int pass = 0; pass < 2; ++pass) {
-        const bool skip_sys = (pass == 0);
-        for (int i = 0; i < static_cast<int>(entries_.size()); ++i) {
-            if (i == pinned_entry_idx) continue;
-            const auto& e = entries_[static_cast<size_t>(i)];
-            if (!e.valid) continue;
-            if (skip_sys && e.is_sys_anchor) continue;
-            if (e.last_used_tick < oldest) {
-                oldest = e.last_used_tick;
-                victim = i;
-            }
-        }
-        if (victim >= 0) return victim;
-    }
-    return -1;
+    return find_lru_valid_victim(entries_, pinned_entry_idx);
 }
 
 void RadixPrefixCache::release_entry_blocks(Entry& e, PagedKvPool& pool) {
@@ -243,7 +260,8 @@ int RadixPrefixCache::insert(
     const Digest256* fallback_mm_tag,
     int* out_pc_slot,
     int pinned_entry_idx,
-    bool* out_was_existing)
+    bool* out_was_existing,
+    uint64_t lora_uid)
 {
     if (out_was_existing) *out_was_existing = false;
     if (cfg_.max_entries <= 0 || prefix_len <= 0 ||
@@ -253,13 +271,14 @@ int RadixPrefixCache::insert(
     }
 
     const Digest256 mm_tag = resolve_prefix_mm_tag(image_spans, fallback_mm_tag, prefix_len);
-    const uint64_t phash = hash_prefix_tokens(prompt_ids.data(), prefix_len, mm_tag);
+    const uint64_t phash = hash_prefix_tokens(prompt_ids.data(), prefix_len, mm_tag, lora_uid);
 
     // Check if an identical prefix entry already exists -> refresh & upgrade is_sys_anchor!
     for (int i = 0; i < static_cast<int>(entries_.size()); ++i) {
         auto& e = entries_[static_cast<size_t>(i)];
         if (!e.valid) continue;
-        if (e.prefix_len == prefix_len && e.prefix_hash == phash && e.mm_tag == mm_tag &&
+        if (e.lora_uid == lora_uid && e.prefix_len == prefix_len &&
+            e.prefix_hash == phash && e.mm_tag == mm_tag &&
             std::memcmp(e.tokens.data(), prompt_ids.data(),
                         static_cast<size_t>(prefix_len) * sizeof(int32_t)) == 0) {
             e.last_used_tick = ++tick_;
@@ -284,6 +303,7 @@ int RadixPrefixCache::insert(
     dst.valid          = true;
     dst.is_sys_anchor  = is_sys_anchor;
     dst.prefix_len     = prefix_len;
+    dst.lora_uid       = lora_uid;
     dst.last_used_tick = ++tick_;
     dst.prefix_hash    = phash;
     dst.mm_tag         = mm_tag;
@@ -304,33 +324,12 @@ int RadixPrefixCache::insert(
 
 bool RadixPrefixCache::evict_one_lru(PagedKvPool& pool, int pinned_entry_idx) {
     // Only consider valid entries (do NOT pick empty slots as victims!)
-    int victim = -1;
-    uint64_t oldest = UINT64_MAX;
-    for (int pass = 0; pass < 2; ++pass) {
-        const bool skip_sys = (pass == 0);
-        for (int i = 0; i < static_cast<int>(entries_.size()); ++i) {
-            if (i == pinned_entry_idx) continue;
-            const auto& e = entries_[static_cast<size_t>(i)];
-            if (!e.valid) continue;
-            if (skip_sys && e.is_sys_anchor) continue;
-            if (e.last_used_tick < oldest) {
-                oldest = e.last_used_tick;
-                victim = i;
-            }
-        }
-        if (victim >= 0) break;
-    }
+    const int victim = find_lru_valid_victim(entries_, pinned_entry_idx);
     if (victim < 0) return false;
 
     auto& e = entries_[static_cast<size_t>(victim)];
     release_entry_blocks(e, pool);
-    e.valid          = false;
-    e.is_sys_anchor  = false;
-    e.prefix_len     = 0;
-    e.last_used_tick = 0;
-    e.prefix_hash    = 0;
-    e.mm_tag         = kZeroDigest256;
-    e.tokens.clear();
+    reset_entry_fields(e);
     return true;
 }
 
@@ -383,7 +382,8 @@ uint64_t RadixPrefixCache::compute_block_chain_hash(
     uint64_t prev_hash,
     const int32_t* tokens,
     int count,
-    const Digest256& block_mm_tag) noexcept
+    const Digest256& block_mm_tag,
+    uint64_t lora_uid) noexcept
 {
     uint64_t h = splitmix64(prev_hash ^ 0x535942494C41424BULL ^ static_cast<uint64_t>(count));
     for (int i = 0; i < count; ++i) {
@@ -391,6 +391,9 @@ uint64_t RadixPrefixCache::compute_block_chain_hash(
     }
     h = splitmix64(h ^ block_mm_tag[0] ^ (block_mm_tag[1] << 1));
     h = splitmix64(h ^ block_mm_tag[2] ^ (block_mm_tag[3] << 1));
+    if (lora_uid != 0ULL) {
+        h = splitmix64(h ^ lora_uid ^ 0x4C4F5241424C4B31ULL);
+    }
     return h;
 }
 

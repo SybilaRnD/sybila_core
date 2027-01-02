@@ -3,6 +3,13 @@
 // L1 128-Shard FP8 PLE (NUMA host-mapped or VRAM), FP8 [128,128] MoE + BF16 Shared Expert, MTP-1.
 
 #include "models/qwen4/qwen4_arch.hpp"
+#include "models/common/gemm_moe_helpers.hpp"
+#include "models/common/hip_mem.hpp"
+#include "models/common/kv_block_ops.hpp"
+#include "models/common/lora_helpers.hpp"
+#include "models/common/stage_timer.hpp"
+#include "sybila/detail/dtype_conv.hpp"
+#include "sybila/lora.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +43,19 @@ namespace sybila {
 
 namespace {
 
+using models_common::BumpArenaCarver;
+using models_common::MoePlanBuffers;
+using models_common::RankStageTimer;
+using models_common::StageTag;
+using models_common::TrackedWeightBuf;
+using models_common::bf16_gemm;
+using models_common::collect_kv_offload_slices;
+using models_common::copy_kv_block_from_pools;
+using models_common::dispatch_lm_head_bf16;
+using models_common::dispatch_moe_ep_or_tp;
+using models_common::hip_free_ptr;
+using models_common::merge_packed_qkv_o_lora_bf16;
+
 inline constexpr bool is_full_attn_layer(int l) noexcept {
     return ((l + 1) % 4) == 0;
 }
@@ -44,10 +64,6 @@ inline constexpr int linear_layer_ordinal(int l) noexcept {
 }
 inline constexpr int full_attn_layer_ordinal(int l) noexcept {
     return l / 4;
-}
-
-inline size_t align_up(size_t n, size_t a) noexcept {
-    return (n + a - 1) & ~(a - 1);
 }
 
 inline int gdn_in_proj_rows(int tp) noexcept {
@@ -81,112 +97,16 @@ inline int choose_attn_splits(bool is_prefill, int max_ctx_len) noexcept {
     return 8;
 }
 
-inline uint16_t f32_to_bf16_rne_cpu(float x) noexcept {
-    uint32_t u = 0;
-    std::memcpy(&u, &x, 4);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-        return static_cast<uint16_t>((u >> 16) | 0x0040u);
-    }
-    u += 0x7FFFu + ((u >> 16) & 1u);
-    return static_cast<uint16_t>(u >> 16);
+inline void* gpu_alloc(size_t bytes, bool zero, int rank, const char* tag) noexcept {
+    return models_common::gpu_alloc(bytes, zero, rank, "qwen4", tag);
 }
 
-inline float bf16_to_f32_cpu(uint16_t b) noexcept {
-    uint32_t u = static_cast<uint32_t>(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, 4);
-    return f;
+inline void convert_to_bf16_cpu(const uint8_t* src, DType dt, uint16_t* dst, size_t n) noexcept {
+    convert_raw_to_bf16_cpu(src, dt, dst, n);
 }
 
-inline float f16_to_f32_cpu(uint16_t h) noexcept {
-    const uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
-    const uint32_t e = (h >> 10) & 0x1Fu;
-    const uint32_t m = h & 0x3FFu;
-    uint32_t u = 0;
-    if (e == 0) {
-        if (m == 0) {
-            u = s;
-        } else {
-            const float v = std::ldexp(static_cast<float>(m), -24);
-            return s ? -v : v;
-        }
-    } else if (e == 31) {
-        u = s | 0x7F800000u | (m << 13);
-    } else {
-        u = s | ((e + 112u) << 23) | (m << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-void convert_to_bf16_cpu(const uint8_t* src, DType dt, uint16_t* dst, size_t n) {
-    if (dt == DType::kBF16) {
-        std::memcpy(dst, src, n * 2);
-    } else if (dt == DType::kFP32) {
-        const auto* fp = reinterpret_cast<const float*>(src);
-        for (size_t i = 0; i < n; ++i) dst[i] = f32_to_bf16_rne_cpu(fp[i]);
-    } else if (dt == DType::kFP16) {
-        const auto* hp = reinterpret_cast<const uint16_t*>(src);
-        for (size_t i = 0; i < n; ++i) dst[i] = f32_to_bf16_rne_cpu(f16_to_f32_cpu(hp[i]));
-    } else {
-        std::memset(dst, 0, n * 2);
-    }
-}
-
-void convert_to_f32_cpu(const uint8_t* src, DType dt, float* dst, size_t n) {
-    if (dt == DType::kFP32) {
-        std::memcpy(dst, src, n * 4);
-    } else if (dt == DType::kBF16) {
-        const auto* bp = reinterpret_cast<const uint16_t*>(src);
-        for (size_t i = 0; i < n; ++i) dst[i] = bf16_to_f32_cpu(bp[i]);
-    } else if (dt == DType::kFP16) {
-        const auto* hp = reinterpret_cast<const uint16_t*>(src);
-        for (size_t i = 0; i < n; ++i) dst[i] = f16_to_f32_cpu(hp[i]);
-    } else {
-        std::memset(dst, 0, n * 4);
-    }
-}
-
-template <typename T>
-void hip_free_ptr(T*& p) {
-    if (p != nullptr) {
-        (void)hipFree(p);
-        p = nullptr;
-    }
-}
-
-void* gpu_alloc(size_t bytes, bool zero, int rank, const char* tag) {
-    if (bytes == 0) return nullptr;
-    void* p = nullptr;
-    const hipError_t err = hipMalloc(&p, bytes);
-    if (err != hipSuccess || p == nullptr) {
-        std::fprintf(stderr, "[sybila][qwen4] ERROR: rank %d hipMalloc(%s, %.2f MiB) failed: %s\n",
-                     rank, tag ? tag : "buf",
-                     static_cast<double>(bytes) / (1024.0 * 1024.0),
-                     hipGetErrorString(err));
-        return nullptr;
-    }
-    if (zero) (void)hipMemset(p, 0, bytes);
-    return p;
-}
-
-inline void bf16_gemm(
-    GpuContext& ctx, int rank,
-    const void* A_bf16, const void* B_bf16, void* C_out,
-    int M, int N, int K,
-    bool out_is_f32, bool nt_weights,
-    hipStream_t stream)
-{
-    if (M <= 0 || N <= 0 || K <= 0) return;
-    if (M <= 32) {
-        sybila_gemm_bf16_small_m(
-            A_bf16, B_bf16, C_out, M, N, K,
-            out_is_f32 ? 1 : 0, nt_weights ? 1 : 0, stream);
-    } else {
-        ctx.rocblas[rank].set_stream(stream);
-        ctx.rocblas[rank].gemm_bf16_nt(A_bf16, B_bf16, C_out, M, N, K, out_is_f32);
-    }
+inline void convert_to_f32_cpu(const uint8_t* src, DType dt, float* dst, size_t n) noexcept {
+    convert_raw_to_f32_cpu(src, dt, dst, n);
 }
 
 bool check_tensor_entry(const SafetensorsIndex& ckpt, const std::string& name,
@@ -278,65 +198,6 @@ bool verify_moe_manifest(const SafetensorsIndex& ckpt, const std::string& pfx) {
                              {1, Qwen4Arch::kHiddenSize});
     return ok;
 }
-
-enum class StageTag : uint8_t {
-    None = 0,
-    EmbedPle,
-    LinearAttn,
-    FullAttn,
-    Moe,
-    HcAr,
-    LmHead,
-};
-
-struct RankStageTimer {
-    static constexpr int kMaxMarks = 320;
-    bool        active = false;
-    hipStream_t stream = nullptr;
-    int         count  = 0;
-    hipEvent_t  events[kMaxMarks] = {};
-    StageTag    tags[kMaxMarks]   = {};
-
-    RankStageTimer(bool enable, hipStream_t s) : active(enable), stream(s) {
-        if (active) mark(StageTag::None);
-    }
-    ~RankStageTimer() {
-        for (int i = 0; i < count; ++i) {
-            if (events[i]) (void)hipEventDestroy(events[i]);
-        }
-    }
-    void mark(StageTag tag) {
-        if (!active || count >= kMaxMarks) return;
-        if (hipEventCreate(&events[count]) != hipSuccess) {
-            active = false;
-            return;
-        }
-        tags[count] = tag;
-        (void)hipEventRecord(events[count], stream);
-        ++count;
-    }
-    void finalize(StageProfile* prof) {
-        if (!active || !prof || count < 2) return;
-        (void)hipStreamSynchronize(stream);
-        float total_ms = 0.0f;
-        (void)hipEventElapsedTime(&total_ms, events[0], events[count - 1]);
-        prof->total_ms += static_cast<double>(total_ms);
-        for (int i = 0; i + 1 < count; ++i) {
-            float dt = 0.0f;
-            (void)hipEventElapsedTime(&dt, events[i], events[i + 1]);
-            const double d = static_cast<double>(dt);
-            switch (tags[i + 1]) {
-                case StageTag::EmbedPle:   prof->embed_ms       += d; break;
-                case StageTag::LinearAttn: prof->recurrent_ms   += d; break;
-                case StageTag::FullAttn:   prof->attn_ms        += d; break;
-                case StageTag::Moe:        prof->moe_ms         += d; break;
-                case StageTag::HcAr:       prof->comm_res_ms    += d; break;
-                case StageTag::LmHead:     prof->lm_head_ms     += d; break;
-                case StageTag::None:       break;
-            }
-        }
-    }
-};
 
 } // namespace
 
@@ -483,11 +344,10 @@ size_t Qwen4Arch::estimate_non_kv_vram_bytes(const EngineConfig& cfg, const Mode
     return max_stage_vram;
 }
 
-size_t Qwen4Arch::extra_arena_bytes(const EngineConfig& cfg, const ModelManifest& /*m*/,
-                                    int max_toks, int max_dec_toks) const
+size_t Qwen4Arch::layout_arch_scratch(
+    ArchScratch* ar, void* base, int tp, bool ep_active,
+    int max_toks, int max_dec_toks, int max_seq_len) const
 {
-    const int tp = (cfg.tp_size > 0) ? cfg.tp_size : 1;
-    const bool ep_active = cfg.is_ep_active();
     const size_t T      = static_cast<size_t>(std::max(max_toks, 64));
     const size_t TD     = static_cast<size_t>(std::max(max_dec_toks, 64));
     const size_t SH_IL  = static_cast<size_t>(kSharedInterSize / tp);
@@ -499,71 +359,81 @@ size_t Qwen4Arch::extra_arena_bytes(const EngineConfig& cfg, const ModelManifest
     const size_t MT     = std::max((T * kTopK + 31) / 32 + kNumExperts,
                                    TD * kTopK + kNumExperts);
     const size_t split_slots = std::max(TD * 16, T);
-    const size_t gdn_pf = sybila_gdn_chunkwise_scratch_bytes(max_toks, kGdnNumVHeads / tp);
-    const int max_pos   = std::max(cfg.max_seq_len + 256, 32768);
+    const size_t gdn_pf      = sybila_gdn_chunkwise_scratch_bytes(max_toks, kGdnNumVHeads / tp);
+    const int max_pos        = std::max(max_seq_len + 256, 32768);
 
-    size_t off = 0;
-    auto add = [&](size_t bytes) {
-        off = align_up(off, 256);
-        off += std::max<size_t>(bytes, 256);
-    };
+    ArchScratch dummy{};
+    ArchScratch& dst = (ar != nullptr) ? *ar : dummy;
+    BumpArenaCarver c(ar != nullptr ? base : nullptr, 256);
 
-    add(T * kHcHiddenSize * 2);                          // h_a
-    add(T * kHcHiddenSize * 2);                          // h_b
-    add(T * kHcHiddenSize * 2);                          // h_norm
-    add(T * kHcLowrank * 2);                             // hc_d
-    add(T * kHcCount * sizeof(float));                   // hc_inj
-    add(T * 260 * 2);                                    // hc_down_gemm
-    add(T * kHcHiddenSize * 2);                          // hc_up_gemm
-    add(T * kHiddenSize * 2);                            // sublayer_in
-    add(T * kHiddenSize * 2);                            // sublayer_out
-    add(T * kHiddenSize * sizeof(float));                // moe_out_f32
-    add(T * 2 * SH_IL * 2);                              // shared_gu_out
-    add(T * SH_IL * 2);                                  // shared_inter
-    add(T * kHiddenSize * 2);                            // shared_out
+    c.carve(dst.h_a,                 T * kHcHiddenSize * 2);
+    c.carve(dst.h_b,                 T * kHcHiddenSize * 2);
+    c.carve(dst.h_norm,              T * kHcHiddenSize * 2);
+    c.carve(dst.hc_d,                T * kHcLowrank * 2);
+    c.carve(dst.hc_inj,              T * kHcCount * sizeof(float));
+    c.carve(dst.hc_down_gemm,        T * 260 * 2);
+    c.carve(dst.hc_up_gemm,          T * kHcHiddenSize * 2);
+    c.carve(dst.sublayer_in,         T * kHiddenSize * 2);
+    c.carve(dst.sublayer_out,        T * kHiddenSize * 2);
+    c.carve(dst.moe_out_f32,         T * kHiddenSize * sizeof(float));
+    c.carve(dst.shared_gu_out,       T * 2 * SH_IL * 2);
+    c.carve(dst.shared_inter,        T * SH_IL * 2);
+    c.carve(dst.shared_out,          T * kHiddenSize * 2);
 
-    add(T * IPR * 2);                                    // gdn_qkvz_ab
-    add(T * VDL * 2);                                    // gdn_core_out
-    add(T * VDL * 2);                                    // gdn_norm_out
-    add(gdn_pf);                                         // gdn_prefill_scratch
+    c.carve(dst.gdn_qkvz_ab,         T * IPR * 2);
+    c.carve(dst.gdn_core_out,        T * VDL * 2);
+    c.carve(dst.gdn_norm_out,        T * VDL * 2);
+    c.carve(dst.gdn_prefill_scratch, gdn_pf);
 
-    add(T * QKVR * 2);                                   // attn_qkv
-    add(T * QHL * kAttnHeadDim * 2);                     // attn_q
-    add(T * QHL * kAttnHeadDim * 2);                     // attn_gate
-    add(T * QHL * kAttnHeadDim * 2);                     // attn_out
-    add(split_slots * QHL * sizeof(float));              // attn_split_m
-    add(split_slots * QHL * sizeof(float));              // attn_split_l
-    add(split_slots * QHL * kAttnHeadDim * sizeof(float)); // attn_split_o
+    c.carve(dst.attn_qkv,            T * QKVR * 2);
+    c.carve(dst.attn_q,              T * QHL * kAttnHeadDim * 2);
+    c.carve(dst.attn_gate,           T * QHL * kAttnHeadDim * 2);
+    c.carve(dst.attn_out,            T * QHL * kAttnHeadDim * 2);
+    c.carve(dst.attn_split_m,        split_slots * QHL * sizeof(float));
+    c.carve(dst.attn_split_l,        split_slots * QHL * sizeof(float));
+    c.carve(dst.attn_split_o,        split_slots * QHL * kAttnHeadDim * sizeof(float));
 
-    add(T * 640 * 2);                                    // qsa_qk
-    add(T * 4 * kQsaIndexerHeadDim * 2);                 // qsa_q_norm
-    add(4096ULL * kQsaIndexerHeadDim * 2);               // qsa_k_tile
-    add(std::max<size_t>(256ULL * 4 * 2048 * sizeof(float),
-                         32ULL * 16 * 512 * 2 * sizeof(float))); // qsa_scores_f32
-    add(T * 512 * sizeof(float));                        // qsa_top_val
-    add(T * 512 * sizeof(int32_t));                      // qsa_top_idx
-    add(T * 2051 * sizeof(int32_t));                     // qsa_topk
+    c.carve(dst.qsa_qk,              T * 640 * 2);
+    c.carve(dst.qsa_q_norm,          T * 4 * kQsaIndexerHeadDim * 2);
+    c.carve(dst.qsa_k_tile,          4096ULL * kQsaIndexerHeadDim * 2);
+    c.carve(dst.qsa_scores_f32,      std::max<size_t>(256ULL * 4 * 2048 * sizeof(float),
+                                                      32ULL * 16 * 512 * 2 * sizeof(float)));
+    c.carve(dst.qsa_top_val,         T * 512 * sizeof(float));
+    c.carve(dst.qsa_top_idx,         T * 512 * sizeof(int32_t));
+    c.carve(dst.qsa_topk,            T * 2051 * sizeof(int32_t));
 
-    add(T * kPleEmbedDim * 2);                           // ple_emb
-    add(T * (kHcHiddenSize + kHiddenSize) * 2);          // ple_kv_proj
+    c.carve(dst.ple_emb,             T * kPleEmbedDim * 2);
+    c.carve(dst.ple_kv_proj,         T * (kHcHiddenSize + kHiddenSize) * 2);
 
-    add(T * kTopK * sizeof(int32_t));                    // topk_ids
-    add(T * kTopK * sizeof(int32_t));                    // ep_local_topk_ids
-    add(T * kTopK * sizeof(float));                      // topk_weights
-    add(T * kTopK * MOE_IL * 2);                         // moe_inter
-    add(kNumExperts * sizeof(int32_t));                  // moe_exp_cnt
-    add((kNumExperts + 1) * sizeof(int32_t));            // moe_exp_off
-    add(T * kTopK * sizeof(int32_t));                    // moe_sorted
-    add(MT * sizeof(int32_t));                           // moe_tile_exp
-    add(MT * sizeof(int32_t));                           // moe_tile_st
-    add(MT * sizeof(int32_t));                           // moe_tile_cnt
-    add(sizeof(int32_t));                                // moe_num_tiles
+    c.carve(dst.topk_ids,            T * kTopK * sizeof(int32_t));
+    c.carve(dst.ep_local_topk_ids,   T * kTopK * sizeof(int32_t));
+    c.carve(dst.topk_weights,        T * kTopK * sizeof(float));
+    c.carve(dst.moe_inter,           T * kTopK * MOE_IL * 2);
+    c.carve(dst.moe_exp_cnt,         kNumExperts * sizeof(int32_t));
+    c.carve(dst.moe_exp_off,         (kNumExperts + 1) * sizeof(int32_t));
+    c.carve(dst.moe_sorted,          T * kTopK * sizeof(int32_t));
+    c.carve(dst.moe_tile_exp,        MT * sizeof(int32_t));
+    c.carve(dst.moe_tile_st,         MT * sizeof(int32_t));
+    c.carve(dst.moe_tile_cnt,        MT * sizeof(int32_t));
+    c.carve(dst.moe_num_tiles,       sizeof(int32_t));
 
-    add(T * kHiddenSize * 2);                            // mtp_embed_tmp
-    add(T * kHcHiddenSize * 2);                          // mtp_hn_tmp
-    add(static_cast<size_t>(max_pos) * kAttnRotaryDim * sizeof(float)); // cos_sin
+    c.carve(dst.mtp_embed_tmp,       T * kHiddenSize * 2);
+    c.carve(dst.mtp_hn_tmp,          T * kHcHiddenSize * 2);
+    c.carve(dst.cos_sin,             static_cast<size_t>(max_pos) * kAttnRotaryDim * sizeof(float));
 
-    return align_up(off, 256);
+    if (ar != nullptr) {
+        ar->max_pos = max_pos;
+        ar->carved  = true;
+    }
+    return c.total_bytes();
+}
+
+size_t Qwen4Arch::extra_arena_bytes(const EngineConfig& cfg, const ModelManifest& /*m*/,
+                                    int max_toks, int max_dec_toks) const
+{
+    const int tp = (cfg.tp_size > 0) ? cfg.tp_size : 1;
+    return layout_arch_scratch(nullptr, nullptr, tp, cfg.is_ep_active(),
+                               max_toks, max_dec_toks, cfg.max_seq_len);
 }
 
 bool Qwen4Arch::verify_checkpoint_manifest(const SafetensorsIndex& ckpt,
@@ -640,90 +510,9 @@ bool Qwen4Arch::verify_checkpoint_manifest(const SafetensorsIndex& ckpt,
 void Qwen4Arch::ensure_arch_scratch(GpuContext& ctx, int rank) {
     auto& ar = arch_arena_[rank];
     if (ar.carved) return;
-
     const auto& ca = ctx.arena[rank];
-    const int tp   = ctx.tp_size;
-    const bool ep_active = ctx.cfg.is_ep_active();
-    const size_t T      = static_cast<size_t>(std::max(ca.max_toks, 64));
-    const size_t TD     = static_cast<size_t>(std::max(ca.max_dec_toks, 64));
-    const size_t SH_IL  = static_cast<size_t>(kSharedInterSize / tp);
-    const size_t MOE_IL = static_cast<size_t>(ep_active ? kMoeInterSize : (kMoeInterSize / tp));
-    const size_t IPR    = static_cast<size_t>(gdn_in_proj_rows(tp));
-    const size_t VDL    = static_cast<size_t>(kGdnValDim / tp);
-    const size_t QKVR   = static_cast<size_t>(attn_qkv_rows(tp));
-    const size_t QHL    = static_cast<size_t>(kAttnNumQHeads / tp);
-    const size_t MT     = std::max((T * kTopK + 31) / 32 + kNumExperts,
-                                   TD * kTopK + kNumExperts);
-    const size_t split_slots = std::max(TD * 16, T);
-    const size_t gdn_pf      = sybila_gdn_chunkwise_scratch_bytes(ca.max_toks, kGdnNumVHeads / tp);
-    const int max_pos        = std::max(ctx.cfg.max_seq_len + 256, 32768);
-
-    uint8_t* base = static_cast<uint8_t*>(ca.arch_scratch);
-    size_t offset = 0;
-    auto carve = [&](auto*& ptr, size_t bytes) {
-        offset = align_up(offset, 256);
-        using PtrT = std::remove_reference_t<decltype(ptr)>;
-        ptr = reinterpret_cast<PtrT>(base + offset);
-        offset += std::max<size_t>(bytes, 256);
-    };
-
-    carve(ar.h_a,                 T * kHcHiddenSize * 2);
-    carve(ar.h_b,                 T * kHcHiddenSize * 2);
-    carve(ar.h_norm,              T * kHcHiddenSize * 2);
-    carve(ar.hc_d,                T * kHcLowrank * 2);
-    carve(ar.hc_inj,              T * kHcCount * sizeof(float));
-    carve(ar.hc_down_gemm,        T * 260 * 2);
-    carve(ar.hc_up_gemm,          T * kHcHiddenSize * 2);
-    carve(ar.sublayer_in,         T * kHiddenSize * 2);
-    carve(ar.sublayer_out,        T * kHiddenSize * 2);
-    carve(ar.moe_out_f32,         T * kHiddenSize * sizeof(float));
-    carve(ar.shared_gu_out,       T * 2 * SH_IL * 2);
-    carve(ar.shared_inter,        T * SH_IL * 2);
-    carve(ar.shared_out,          T * kHiddenSize * 2);
-
-    carve(ar.gdn_qkvz_ab,         T * IPR * 2);
-    carve(ar.gdn_core_out,        T * VDL * 2);
-    carve(ar.gdn_norm_out,        T * VDL * 2);
-    carve(ar.gdn_prefill_scratch, gdn_pf);
-
-    carve(ar.attn_qkv,            T * QKVR * 2);
-    carve(ar.attn_q,              T * QHL * kAttnHeadDim * 2);
-    carve(ar.attn_gate,           T * QHL * kAttnHeadDim * 2);
-    carve(ar.attn_out,            T * QHL * kAttnHeadDim * 2);
-    carve(ar.attn_split_m,        split_slots * QHL * sizeof(float));
-    carve(ar.attn_split_l,        split_slots * QHL * sizeof(float));
-    carve(ar.attn_split_o,        split_slots * QHL * kAttnHeadDim * sizeof(float));
-
-    carve(ar.qsa_qk,              T * 640 * 2);
-    carve(ar.qsa_q_norm,          T * 4 * kQsaIndexerHeadDim * 2);
-    carve(ar.qsa_k_tile,          4096ULL * kQsaIndexerHeadDim * 2);
-    carve(ar.qsa_scores_f32,      std::max<size_t>(256ULL * 4 * 2048 * sizeof(float),
-                                                   32ULL * 16 * 512 * 2 * sizeof(float)));
-    carve(ar.qsa_top_val,         T * 512 * sizeof(float));
-    carve(ar.qsa_top_idx,         T * 512 * sizeof(int32_t));
-    carve(ar.qsa_topk,            T * 2051 * sizeof(int32_t));
-
-    carve(ar.ple_emb,             T * kPleEmbedDim * 2);
-    carve(ar.ple_kv_proj,         T * (kHcHiddenSize + kHiddenSize) * 2);
-
-    carve(ar.topk_ids,            T * kTopK * sizeof(int32_t));
-    carve(ar.ep_local_topk_ids,   T * kTopK * sizeof(int32_t));
-    carve(ar.topk_weights,        T * kTopK * sizeof(float));
-    carve(ar.moe_inter,           T * kTopK * MOE_IL * 2);
-    carve(ar.moe_exp_cnt,         kNumExperts * sizeof(int32_t));
-    carve(ar.moe_exp_off,         (kNumExperts + 1) * sizeof(int32_t));
-    carve(ar.moe_sorted,          T * kTopK * sizeof(int32_t));
-    carve(ar.moe_tile_exp,        MT * sizeof(int32_t));
-    carve(ar.moe_tile_st,         MT * sizeof(int32_t));
-    carve(ar.moe_tile_cnt,        MT * sizeof(int32_t));
-    carve(ar.moe_num_tiles,       sizeof(int32_t));
-
-    carve(ar.mtp_embed_tmp,       T * kHiddenSize * 2);
-    carve(ar.mtp_hn_tmp,          T * kHcHiddenSize * 2);
-    carve(ar.cos_sin,             static_cast<size_t>(max_pos) * kAttnRotaryDim * sizeof(float));
-
-    ar.max_pos = max_pos;
-    ar.carved  = true;
+    (void)layout_arch_scratch(&ar, ca.arch_scratch, ctx.tp_size, ctx.cfg.is_ep_active(),
+                              ca.max_toks, ca.max_dec_toks, ctx.cfg.max_seq_len);
     final_h_ptr_[rank] = ca.mtp_saved_target_h;
 }
 
@@ -815,7 +604,7 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         void* p = gpu_alloc(bytes, zero, rank, tag);
         field = static_cast<PtrT>(p);
         if (!p) return false;
-        weight_slots_[rank].push_back(TrackedWeightBuf::make(field, bytes));
+        sleep_mgr_.slots[rank].push_back(TrackedWeightBuf::make(field, bytes));
         return true;
     };
 
@@ -941,8 +730,7 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
         const StageLayerRange range = layer_range_for_stage(kNumLayers, pp, stage);
         const bool owns_ple = range.contains(kPleLayerIdx);
 
-        weight_slots_[rank].clear();
-        std::vector<uint8_t>().swap(host_weight_slab_[rank]);
+        sleep_mgr_.clear_rank(rank);
 
         bool ok = (hipSetDevice(dev) == hipSuccess);
         auto& rw = weights_[rank];
@@ -1075,7 +863,7 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             return ok;
         };
 
-        auto load_fa = [&](const std::string& pfx, FullAttnWeights& fa) -> bool {
+        auto load_fa = [&](const std::string& pfx, int layer_idx, FullAttnWeights& fa) -> bool {
             const size_t q_rows  = qh_l * (2 * kAttnHeadDim);
             const size_t kv_rows = kvh_l * kAttnHeadDim;
             const size_t kv_r0   = static_cast<size_t>(attn_kv_head_id(tp_rank, tp)) * kAttnHeadDim;
@@ -1091,6 +879,12 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             ok &= load_bf16_col_shard(pfx + "self_attn.o_proj.weight", fa.o_proj,
                                       kHiddenSize, 4096, static_cast<size_t>(tp_rank) * qh_l * kAttnHeadDim,
                                       qh_l * kAttnHeadDim);
+            if (ok && layer_idx >= 0 && !cfg.lora_merge_path.empty()) {
+                ok &= merge_packed_qkv_o_lora_bf16(
+                    cfg.lora_merge_path, layer_idx, tp_rank, tp, kAttnNumKvHeads,
+                    fa.qkv_proj, static_cast<int>(q_rows), static_cast<int>(kv_rows), kHiddenSize,
+                    fa.o_proj, static_cast<int>(qh_l * kAttnHeadDim), st);
+            }
             ok &= load_bf16_rep(pfx + "self_attn.indexer.index_qk_proj.weight",
                                 fa.idx_qk_proj, 0, 640ULL * kHiddenSize);
             ok &= load_bf16_rep(pfx + "self_attn.indexer.q_layernorm.weight",
@@ -1273,7 +1067,7 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             auto& lw = rw.layers[l];
             ok &= load_hc(pfx + "attn_hyper_connection.", true, lw.attn_hc);
             ok &= load_hc(pfx + "mlp_hyper_connection.",  true, lw.mlp_hc);
-            ok &= lw.is_full_attn ? load_fa(pfx, lw.full_attn) : load_la(pfx, lw.linear_attn);
+            ok &= lw.is_full_attn ? load_fa(pfx, l, lw.full_attn) : load_la(pfx, lw.linear_attn);
             ok &= load_moe(pfx, lw.moe);
         }
 
@@ -1340,7 +1134,7 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
             ok &= load_bf16_rep("mtp.fc_hidden.weight",             mtp.fc_hidden, 0, static_cast<size_t>(kHiddenSize) * kHiddenSize);
             ok &= load_hc("mtp.layers.0.attn_hyper_connection.", true, mtp.attn_hc);
             ok &= load_hc("mtp.layers.0.mlp_hyper_connection.",  true, mtp.mlp_hc);
-            ok &= load_fa("mtp.layers.0.", mtp.full_attn);
+            ok &= load_fa("mtp.layers.0.", -1, mtp.full_attn);
             ok &= load_moe("mtp.layers.0.", mtp.moe);
             ok &= load_hc("mtp.hyper_connection_mixer.", false, mtp.hc_mixer);
             if (ok) mtp.loaded = true;
@@ -1358,7 +1152,7 @@ bool Qwen4Arch::load_weights(GpuContext& ctx, SafetensorsIndex& ckpt) {
     rebuild_ple_ptrs(ctx);
     weights_loaded_ = true;
     spec_loaded_    = do_mtp && weights_[ctx.last_stage_root()].mtp.loaded;
-    sleep_level_    = 0;
+    sleep_mgr_.sleep_level = 0;
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
@@ -1673,12 +1467,11 @@ void Qwen4Arch::free_weights(GpuContext& ctx) {
         rw.mtp.loaded = false;
         rw = RankWeights{};
         std::memset(&ple_ptrs_[rank], 0, sizeof(ple_ptrs_[rank]));
-        weight_slots_[rank].clear();
-        std::vector<uint8_t>().swap(host_weight_slab_[rank]);
+        sleep_mgr_.clear_rank(rank);
     });
     weights_loaded_ = false;
     spec_loaded_    = false;
-    sleep_level_    = 0;
+    sleep_mgr_.sleep_level = 0;
 }
 
 void Qwen4Arch::free_resources(GpuContext& ctx) {
@@ -1692,172 +1485,15 @@ void Qwen4Arch::free_resources(GpuContext& ctx) {
 }
 
 bool Qwen4Arch::sleep_weights(GpuContext& ctx, int level) {
-    if (level != 1 && level != 2) return false;
-    if (!weights_loaded_ && sleep_level_ == 0) return false;
-    if (total_ranks_ <= 0 || tp_size_ <= 0) return false;
-    if (sleep_level_ == level) return true;
-    if (sleep_level_ == 2 && level == 1) return false;
-
-    const auto t0 = std::chrono::steady_clock::now();
-
-    if (level == 2) {
-        ctx.parallel_for_ranks([&](int rank) {
-            (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
-            (void)hipDeviceSynchronize();
-        });
-        free_weights(ctx);
-        sleep_level_ = 2;
-        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "[sybila][qwen4] Sleep L2 complete in %.2fs (0 VRAM, 0 host backup)\n", dt);
-        return true;
-    }
-
-    // Level 1: two-phase atomic GPU -> Host RAM backup + hipFree
-    std::atomic<bool> copy_ok{true};
-    std::atomic<size_t> total_bytes_all{0};
-    ctx.parallel_for_ranks([&](int rank) {
-        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
-        (void)hipDeviceSynchronize();
-        hipStream_t st = ctx.dma_streams[rank] ? ctx.dma_streams[rank] : ctx.main_streams[rank];
-
-        size_t total_b = 0;
-        for (const auto& rec : weight_slots_[rank]) {
-            if (rec.get(rec.slot) != nullptr) total_b += rec.bytes;
-        }
-        try {
-            host_weight_slab_[rank].resize(total_b);
-        } catch (const std::bad_alloc&) {
-            copy_ok.store(false, std::memory_order_release);
-            return;
-        }
-
-        size_t off = 0;
-        bool ok = true;
-        for (const auto& rec : weight_slots_[rank]) {
-            void* p = rec.get(rec.slot);
-            if (p == nullptr || rec.bytes == 0) continue;
-            if (hipMemcpyAsync(host_weight_slab_[rank].data() + off, p, rec.bytes,
-                               hipMemcpyDeviceToHost, st) != hipSuccess) {
-                ok = false;
-                break;
-            }
-            off += rec.bytes;
-        }
-        if (ok && hipStreamSynchronize(st) != hipSuccess) ok = false;
-        if (!ok) {
-            copy_ok.store(false, std::memory_order_release);
-            return;
-        }
-        total_bytes_all.fetch_add(total_b, std::memory_order_relaxed);
-    });
-
-    if (!copy_ok.load()) {
-        for (int r = 0; r < total_ranks_ && r < kMaxTp; ++r) {
-            std::vector<uint8_t>().swap(host_weight_slab_[r]);
-        }
-        return false;
-    }
-
-    ctx.parallel_for_ranks([&](int rank) {
-        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
-        for (const auto& rec : weight_slots_[rank]) {
-            void* p = rec.get(rec.slot);
-            if (p != nullptr) {
-                (void)hipFree(p);
-                rec.set(rec.slot, nullptr);
-            }
-        }
-    });
-
-    sleep_level_ = 1;
-    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[sybila][qwen4] Sleep L1 complete in %.2fs (%.2f GiB offloaded to host RAM)\n",
-                 dt, static_cast<double>(total_bytes_all.load()) / (1024.0 * 1024.0 * 1024.0));
-    return true;
+    return sleep_mgr_.sleep(ctx, "qwen4", total_ranks_, tp_size_, weights_loaded_, level,
+                            [&](GpuContext& c) { free_weights(c); });
 }
 
 bool Qwen4Arch::wake_weights(GpuContext& ctx, SafetensorsIndex* ckpt_for_l2) {
-    if (sleep_level_ == 0) return true;
-    const auto t0 = std::chrono::steady_clock::now();
-
-    if (sleep_level_ == 2) {
-        bool ok = false;
-        if (ckpt_for_l2 != nullptr) {
-            ok = load_weights(ctx, *ckpt_for_l2);
-        } else if (!ctx.cfg.model_dir.empty()) {
-            SafetensorsIndex tmp_ckpt;
-            std::string err;
-            if (tmp_ckpt.open(ctx.cfg.model_dir, &err)) {
-                ok = load_weights(ctx, tmp_ckpt);
-            }
-        }
-        if (!ok) {
-            sleep_level_ = 2;
-            return false;
-        }
-        sleep_level_ = 0;
-        return true;
-    }
-
-    // Level 1 wake: allocate GPU weight buffers & stream H2D in parallel (rollback-safe!)
-    std::atomic<bool> wake_ok{true};
-    std::atomic<size_t> total_bytes_all{0};
-    ctx.parallel_for_ranks([&](int rank) {
-        (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
-        hipStream_t st = ctx.dma_streams[rank] ? ctx.dma_streams[rank] : ctx.main_streams[rank];
-        const auto& slab = host_weight_slab_[rank];
-        size_t off = 0;
-        bool ok = true;
-        for (const auto& rec : weight_slots_[rank]) {
-            if (rec.bytes == 0) continue;
-            if (off + rec.bytes > slab.size()) {
-                ok = false;
-                break;
-            }
-            void* p = gpu_alloc(rec.bytes, false, rank, "qwen4_wake");
-            if (p == nullptr) {
-                ok = false;
-                break;
-            }
-            rec.set(rec.slot, p);
-            if (hipMemcpyAsync(p, slab.data() + off, rec.bytes,
-                               hipMemcpyHostToDevice, st) != hipSuccess) {
-                ok = false;
-                break;
-            }
-            off += rec.bytes;
-        }
-        if (ok && hipStreamSynchronize(st) != hipSuccess) ok = false;
-        if (!ok) {
-            wake_ok.store(false, std::memory_order_release);
-            return;
-        }
-        total_bytes_all.fetch_add(off, std::memory_order_relaxed);
-    });
-
-    if (!wake_ok.load()) {
-        ctx.parallel_for_ranks([&](int rank) {
-            (void)hipSetDevice(ctx.cfg.device_ids[static_cast<size_t>(rank)]);
-            for (const auto& rec : weight_slots_[rank]) {
-                void* p = rec.get(rec.slot);
-                if (p != nullptr) {
-                    (void)hipFree(p);
-                    rec.set(rec.slot, nullptr);
-                }
-            }
-        });
-        return false;
-    }
-
-    rebuild_ple_ptrs(ctx);
-    for (int r = 0; r < total_ranks_ && r < kMaxTp; ++r) {
-        std::vector<uint8_t>().swap(host_weight_slab_[r]);
-    }
-    sleep_level_ = 0;
-    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[sybila][qwen4] Wake L1 complete in %.2fs (%.2f GiB restored to GPU)\n",
-                 dt, static_cast<double>(total_bytes_all.load()) / (1024.0 * 1024.0 * 1024.0));
-    return true;
+    return sleep_mgr_.wake(ctx, "qwen4", total_ranks_, ckpt_for_l2,
+                           [&](GpuContext& c, SafetensorsIndex& ck) { return load_weights(c, ck); },
+                           models_common::NoopRankHook{},
+                           [&]() { rebuild_ple_ptrs(ctx); });
 }
 
 int32_t* Qwen4Arch::block_table_dev(int rank) const { return states_[rank].block_table; }
@@ -1967,31 +1603,42 @@ void Qwen4Arch::run_qsa_paged(
 void Qwen4Arch::run_moe_sublayer(
     GpuContext& ctx, int rank, const MoeWeights& moe,
     int num_tokens, bool overlap_shared, int ev_slot,
-    hipStream_t s, hipStream_t aux)
+    hipStream_t s, hipStream_t aux,
+    int layer_idx, const LoraRuntimeView* lora)
 {
     auto& ar = arch_arena_[rank];
     const bool ep_active      = (ep_size_ > 1 && ep_size_ == ctx.tp_size);
     const int  shared_inter_l = kSharedInterSize / ctx.tp_size;
     const int  routed_inter_l = ep_active ? kMoeInterSize : (kMoeInterSize / ctx.tp_size);
     const int  routed_n_sc_l  = moe_scale_n_blocks(routed_inter_l);
-    hipStream_t sh_s          = overlap_shared ? aux : s;
+    const bool shared_has_lora =
+        (lora != nullptr && lora->active && layer_idx >= 0 && lora->has_ffn_lora(layer_idx));
+    hipStream_t sh_s          = (overlap_shared && !shared_has_lora) ? aux : s;
 
-    if (overlap_shared) {
+    if (overlap_shared && !shared_has_lora) {
         hipEvent_t fev = ctx.aux_fork_ev_ring[rank][ev_slot & 63];
         (void)hipEventRecord(fev, s);
         (void)hipStreamWaitEvent(aux, fev, 0);
     }
 
-    if (!overlap_shared && num_tokens <= 8) {
+    if (!overlap_shared && !shared_has_lora && num_tokens <= 8) {
         sybila_shared_expert_fused_bf16(
             ar.sublayer_in, moe.shared_gu, moe.shared_dn, moe.shared_gate,
             ar.shared_inter, ar.shared_out, num_tokens, kHiddenSize, shared_inter_l, s);
     } else {
         bf16_gemm(ctx, rank, ar.sublayer_in, moe.shared_gu, ar.shared_gu_out,
                   num_tokens, 2 * shared_inter_l, kHiddenSize, false, true, sh_s);
+        if (shared_has_lora) {
+            lora->apply_packed_gate_up(layer_idx, ar.sublayer_in, ar.shared_gu_out,
+                                       num_tokens, kHiddenSize, shared_inter_l, sh_s);
+        }
         sybila_swiglu_bf16(ar.shared_gu_out, ar.shared_inter, num_tokens, shared_inter_l, 0.0f, sh_s);
         bf16_gemm(ctx, rank, ar.shared_inter, moe.shared_dn, ar.shared_out,
                   num_tokens, kHiddenSize, shared_inter_l, false, true, sh_s);
+        if (shared_has_lora) {
+            lora->apply(layer_idx, LoraTarget::kDownProj, ar.shared_inter, shared_inter_l, 0,
+                        ar.shared_out, kHiddenSize, 0, num_tokens, shared_inter_l, kHiddenSize, false, sh_s);
+        }
         sybila_shared_expert_gate_mul(ar.sublayer_in, moe.shared_gate, ar.shared_out,
                                       num_tokens, kHiddenSize, sh_s);
     }
@@ -2001,33 +1648,24 @@ void Qwen4Arch::run_moe_sublayer(
         num_tokens, kHiddenSize, kNumExperts, kTopK,
         SYBILA_ROUTER_SOFTMAX, ctx.manifest.qwen4.norm_topk_prob ? 1 : 0, 1.0f, s);
 
-    if (ep_active) {
-        const ExpertRange er = ep_expert_range(kNumExperts, ep_size_, ctx.tp_rank_of(rank));
-        if (num_tokens <= 24) {
-            sybila_moe_plan_groups_ep(
-                ar.topk_ids, num_tokens, kTopK,
-                er.start, er.count,
-                ar.ep_local_topk_ids,
-                nullptr, nullptr, nullptr,
-                nullptr, nullptr, nullptr, nullptr,
-                0, s);
+    const MoePlanBuffers mbuf{
+        ar.topk_ids, ar.ep_local_topk_ids,
+        ar.moe_exp_cnt, ar.moe_exp_off, ar.moe_sorted,
+        ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles,
+        ar.moe_out_f32
+    };
+    dispatch_moe_ep_or_tp<24>(
+        mbuf, ep_active, num_tokens, kHiddenSize, kNumExperts, ep_size_, ctx.tp_rank_of(rank),
+        kTopK, s,
+        [&](const int32_t* ids) {
             sybila_moe_fp8_g1_swiglu(
-                ar.sublayer_in, moe.w13_fp8, moe.s13_f32, ar.ep_local_topk_ids, ar.moe_inter,
+                ar.sublayer_in, moe.w13_fp8, moe.s13_f32, ids, ar.moe_inter,
                 num_tokens, kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
             sybila_moe_fp8_g2_reduce(
-                ar.moe_inter, moe.w2_fp8, moe.s2_f32, ar.ep_local_topk_ids, ar.topk_weights, ar.moe_out_f32,
+                ar.moe_inter, moe.w2_fp8, moe.s2_f32, ids, ar.topk_weights, ar.moe_out_f32,
                 num_tokens, kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
-        } else {
-            (void)hipMemsetAsync(ar.moe_out_f32, 0,
-                                 static_cast<size_t>(num_tokens) * kHiddenSize * sizeof(float), s);
-            sybila_moe_plan_groups_ep(
-                ar.topk_ids, num_tokens, kTopK,
-                er.start, er.count,
-                ar.ep_local_topk_ids,
-                ar.moe_exp_cnt, ar.moe_exp_off, ar.moe_sorted,
-                ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles,
-                /*tile_m=*/32, s);
-            const int max_tiles = (num_tokens * kTopK + 31) / 32 + er.count;
+        },
+        [&](int max_tiles) {
             sybila_moe_fp8_grouped_g1_swiglu(
                 ar.sublayer_in, moe.w13_fp8, moe.s13_f32,
                 ar.moe_sorted, ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt,
@@ -2038,36 +1676,9 @@ void Qwen4Arch::run_moe_sublayer(
                 ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt,
                 ar.moe_num_tiles, max_tiles, ar.moe_out_f32,
                 kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
-        }
-    } else if (num_tokens <= 24) {
-        sybila_moe_fp8_g1_swiglu(
-            ar.sublayer_in, moe.w13_fp8, moe.s13_f32, ar.topk_ids, ar.moe_inter,
-            num_tokens, kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
-        sybila_moe_fp8_g2_reduce(
-            ar.moe_inter, moe.w2_fp8, moe.s2_f32, ar.topk_ids, ar.topk_weights, ar.moe_out_f32,
-            num_tokens, kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
-    } else {
-        (void)hipMemsetAsync(ar.moe_out_f32, 0,
-                             static_cast<size_t>(num_tokens) * kHiddenSize * sizeof(float), s);
-        sybila_moe_plan_groups(
-            ar.topk_ids, num_tokens, kTopK, kNumExperts,
-            ar.moe_exp_cnt, ar.moe_exp_off, ar.moe_sorted,
-            ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt, ar.moe_num_tiles,
-            /*tile_m=*/32, s);
-        const int max_tiles = (num_tokens * kTopK + 31) / 32 + kNumExperts;
-        sybila_moe_fp8_grouped_g1_swiglu(
-            ar.sublayer_in, moe.w13_fp8, moe.s13_f32,
-            ar.moe_sorted, ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt,
-            ar.moe_num_tiles, max_tiles, ar.moe_inter,
-            kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
-        sybila_moe_fp8_grouped_g2_reduce(
-            ar.moe_inter, moe.w2_fp8, moe.s2_f32, ar.moe_sorted, ar.topk_weights,
-            ar.moe_tile_exp, ar.moe_tile_st, ar.moe_tile_cnt,
-            ar.moe_num_tiles, max_tiles, ar.moe_out_f32,
-            kHiddenSize, routed_inter_l, routed_n_sc_l, kTopK, s);
-    }
+        });
 
-    if (overlap_shared) {
+    if (overlap_shared && !shared_has_lora) {
         hipEvent_t jev = ctx.aux_join_ev_ring[rank][ev_slot & 63];
         (void)hipEventRecord(jev, aux);
         (void)hipStreamWaitEvent(s, jev, 0);
@@ -2243,11 +1854,20 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                 lw.linear_attn.norm_w, ar.gdn_norm_out, num_tokens, gdn_v_heads_l, eps, s);
             bf16_gemm(ctx, rank, ar.gdn_norm_out, lw.linear_attn.out_proj, ar.sublayer_out,
                       num_tokens, kHiddenSize, gdn_val_dim_l, false, true, s);
+            if (args.lora && args.lora->active) {
+                args.lora->apply(l, LoraTarget::kOProj, ar.gdn_norm_out, gdn_val_dim_l, 0,
+                                 ar.sublayer_out, kHiddenSize, 0, num_tokens, gdn_val_dim_l, kHiddenSize, false, s);
+            }
             timer.mark(StageTag::LinearAttn);
         } else {
             const int fa_idx = full_attn_layer_ordinal(l);
             bf16_gemm(ctx, rank, ar.sublayer_in, lw.full_attn.qkv_proj, ar.attn_qkv,
                       num_tokens, qkv_r, kHiddenSize, false, true, s);
+            if (args.lora && args.lora->active) {
+                args.lora->apply_packed_qkv(
+                    l, ar.sublayer_in, ar.attn_qkv, num_tokens, kHiddenSize,
+                    2 * q_heads_l * kAttnHeadDim, kv_heads_l * kAttnHeadDim, s);
+            }
 
             sybila_qsa_qkv_norm_rope_kv_insert(
                 ar.attn_qkv, qkv_r,
@@ -2289,6 +1909,10 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
             }
             bf16_gemm(ctx, rank, ar.attn_out, lw.full_attn.o_proj, ar.sublayer_out,
                       num_tokens, kHiddenSize, q_heads_l * kAttnHeadDim, false, true, s);
+            if (args.lora && args.lora->active) {
+                args.lora->apply(l, LoraTarget::kOProj, ar.attn_out, q_heads_l * kAttnHeadDim, 0,
+                                 ar.sublayer_out, kHiddenSize, 0, num_tokens, q_heads_l * kAttnHeadDim, kHiddenSize, false, s);
+            }
             timer.mark(StageTag::FullAttn);
         }
 
@@ -2304,7 +1928,7 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         timer.mark(StageTag::HcAr);
 
         const bool overlap_shared_l = overlap_shared && !(l == 0 && overlap_ple);
-        run_moe_sublayer(ctx, rank, lw.moe, num_tokens, overlap_shared_l, l, s, aux);
+        run_moe_sublayer(ctx, rank, lw.moe, num_tokens, overlap_shared_l, l, s, aux, l, args.lora);
         timer.mark(StageTag::Moe);
 
         const void* next_norm_w = nullptr;
@@ -2354,28 +1978,9 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
         const uint16_t* x_lm = static_cast<const uint16_t*>(ar.sublayer_in) +
                                static_cast<size_t>(args.lm_head_tok_offset) * kHiddenSize;
         const int vocab_local = ctx.cfg.vocab_local(m);
-        if (!args.output_full_logits) {
-            sybila_lm_head_greedy_argmax_f32(
-                x_lm, w.lm_head, ca.lm_row_best,
-                args.lm_head_num_toks, kHiddenSize, vocab_local, tp_rank * vocab_local, s);
-            sybila_xgmi_argmax_reduce(
-                &ctx.xgmi_peers[rank], ca.lm_row_best, ca.pred_tokens,
-                args.lm_head_num_toks, ctx.xgmi[rank].seq_cnt, s);
-        } else {
-            if (args.lm_head_num_toks <= 8) {
-                sybila_lm_head_logits_f32(
-                    x_lm, w.lm_head, ca.local_logits_f32,
-                    args.lm_head_num_toks, kHiddenSize, vocab_local, s);
-            } else if (args.lm_head_num_toks <= 32) {
-                sybila_gemm_bf16_small_m(
-                    x_lm, w.lm_head, ca.local_logits_f32,
-                    args.lm_head_num_toks, vocab_local, kHiddenSize, 1, 1, s);
-            } else {
-                ctx.rocblas[rank].gemm_bf16_nt(
-                    x_lm, w.lm_head, ca.local_logits_f32,
-                    args.lm_head_num_toks, vocab_local, kHiddenSize, true);
-            }
-        }
+        dispatch_lm_head_bf16(
+            ctx, rank, x_lm, w.lm_head, args.lm_head_num_toks, kHiddenSize,
+            vocab_local, tp_rank * vocab_local, args.output_full_logits, ca.pred_tokens, s);
         timer.mark(StageTag::LmHead);
     }
 
@@ -2545,28 +2150,9 @@ void Qwen4Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
         }
 
         const int vocab_local = ctx.cfg.vocab_local(m);
-        if (!args.output_full_logits) {
-            sybila_lm_head_greedy_argmax_f32(
-                x_lm, w.lm_head, ca.lm_row_best,
-                lm_rows, kHiddenSize, vocab_local, tp_rank * vocab_local, s);
-            sybila_xgmi_argmax_reduce(
-                &ctx.xgmi_peers[rank], ca.lm_row_best, args.preds_out_dev,
-                lm_rows, ctx.xgmi[rank].seq_cnt, s);
-        } else {
-            if (lm_rows <= 8) {
-                sybila_lm_head_logits_f32(
-                    x_lm, w.lm_head, ca.local_logits_f32,
-                    lm_rows, kHiddenSize, vocab_local, s);
-            } else if (lm_rows <= 32) {
-                sybila_gemm_bf16_small_m(
-                    x_lm, w.lm_head, ca.local_logits_f32,
-                    lm_rows, vocab_local, kHiddenSize, 1, 1, s);
-            } else {
-                ctx.rocblas[rank].gemm_bf16_nt(
-                    x_lm, w.lm_head, ca.local_logits_f32,
-                    lm_rows, vocab_local, kHiddenSize, true);
-            }
-        }
+        dispatch_lm_head_bf16(
+            ctx, rank, x_lm, w.lm_head, lm_rows, kHiddenSize,
+            vocab_local, tp_rank * vocab_local, args.output_full_logits, args.preds_out_dev, s);
     }
 }
 
@@ -2622,54 +2208,29 @@ void Qwen4Arch::reset_req_recurrent_state_rank(
     (void)hipMemsetAsync(st.req_seq_lens   + req_slot, 0, sizeof(int32_t), stream);
 }
 
+template <typename Fn>
+void Qwen4Arch::for_each_kv_pool(int rank, Fn&& fn) const {
+    const auto& st = states_[rank];
+    for (int i = 0; i < kNumFullAttnLayers; ++i) {
+        fn(st.k_cache[i], st.kv_block_bytes);
+        fn(st.v_cache[i], st.kv_block_bytes);
+    }
+    fn(st.mtp_k_cache, st.kv_block_bytes);
+    fn(st.mtp_v_cache, st.kv_block_bytes);
+    if (st.qsa_block_bytes > 0) {
+        for (int i = 0; i < kNumFullAttnLayers; ++i) {
+            fn(st.qsa_k_comp[i], st.qsa_block_bytes);
+        }
+        fn(st.mtp_qsa_k_comp, st.qsa_block_bytes);
+    }
+}
+
 void Qwen4Arch::copy_kv_block_rank(
     GpuContext& /*ctx*/, int rank,
     int32_t src_phys_block, int32_t dst_phys_block, hipStream_t stream)
 {
-    auto& st = states_[rank];
-    if (src_phys_block < 0 || dst_phys_block < 0 || src_phys_block == dst_phys_block) return;
-
-    const size_t s_kv = static_cast<size_t>(src_phys_block) * st.kv_block_bytes;
-    const size_t d_kv = static_cast<size_t>(dst_phys_block) * st.kv_block_bytes;
-    for (int i = 0; i < kNumFullAttnLayers; ++i) {
-        if (st.k_cache[i] != nullptr) {
-            (void)hipMemcpyAsync(static_cast<uint8_t*>(st.k_cache[i]) + d_kv,
-                                 static_cast<const uint8_t*>(st.k_cache[i]) + s_kv,
-                                 st.kv_block_bytes, hipMemcpyDeviceToDevice, stream);
-        }
-        if (st.v_cache[i] != nullptr) {
-            (void)hipMemcpyAsync(static_cast<uint8_t*>(st.v_cache[i]) + d_kv,
-                                 static_cast<const uint8_t*>(st.v_cache[i]) + s_kv,
-                                 st.kv_block_bytes, hipMemcpyDeviceToDevice, stream);
-        }
-    }
-    if (st.mtp_k_cache != nullptr) {
-        (void)hipMemcpyAsync(static_cast<uint8_t*>(st.mtp_k_cache) + d_kv,
-                             static_cast<const uint8_t*>(st.mtp_k_cache) + s_kv,
-                             st.kv_block_bytes, hipMemcpyDeviceToDevice, stream);
-    }
-    if (st.mtp_v_cache != nullptr) {
-        (void)hipMemcpyAsync(static_cast<uint8_t*>(st.mtp_v_cache) + d_kv,
-                             static_cast<const uint8_t*>(st.mtp_v_cache) + s_kv,
-                             st.kv_block_bytes, hipMemcpyDeviceToDevice, stream);
-    }
-
-    if (st.qsa_block_bytes > 0) {
-        const size_t s_q = static_cast<size_t>(src_phys_block) * st.qsa_block_bytes;
-        const size_t d_q = static_cast<size_t>(dst_phys_block) * st.qsa_block_bytes;
-        for (int i = 0; i < kNumFullAttnLayers; ++i) {
-            if (st.qsa_k_comp[i]) {
-                (void)hipMemcpyAsync(static_cast<uint8_t*>(st.qsa_k_comp[i]) + d_q,
-                                     static_cast<const uint8_t*>(st.qsa_k_comp[i]) + s_q,
-                                     st.qsa_block_bytes, hipMemcpyDeviceToDevice, stream);
-            }
-        }
-        if (st.mtp_qsa_k_comp) {
-            (void)hipMemcpyAsync(static_cast<uint8_t*>(st.mtp_qsa_k_comp) + d_q,
-                                 static_cast<const uint8_t*>(st.mtp_qsa_k_comp) + s_q,
-                                 st.qsa_block_bytes, hipMemcpyDeviceToDevice, stream);
-        }
-    }
+    copy_kv_block_from_pools(states_[rank].max_blocks, src_phys_block, dst_phys_block, stream,
+                             [&](auto&& cb) { for_each_kv_pool(rank, cb); });
 }
 
 void Qwen4Arch::snapshot_prefix_slot_rank(
@@ -2816,44 +2377,8 @@ void Qwen4Arch::get_block_offload_slices(
     int rank, int32_t phys_block,
     std::vector<void*>& ptrs, std::vector<size_t>& sizes) const
 {
-    ptrs.clear();
-    sizes.clear();
-    const auto& st = states_[rank];
-    if (phys_block < 0 || phys_block >= st.max_blocks) return;
-
-    const size_t kv_off = static_cast<size_t>(phys_block) * st.kv_block_bytes;
-    for (int i = 0; i < kNumFullAttnLayers; ++i) {
-        if (st.k_cache[i] != nullptr) {
-            ptrs.push_back(static_cast<uint8_t*>(st.k_cache[i]) + kv_off);
-            sizes.push_back(st.kv_block_bytes);
-        }
-        if (st.v_cache[i] != nullptr) {
-            ptrs.push_back(static_cast<uint8_t*>(st.v_cache[i]) + kv_off);
-            sizes.push_back(st.kv_block_bytes);
-        }
-    }
-    if (st.mtp_k_cache != nullptr) {
-        ptrs.push_back(static_cast<uint8_t*>(st.mtp_k_cache) + kv_off);
-        sizes.push_back(st.kv_block_bytes);
-    }
-    if (st.mtp_v_cache != nullptr) {
-        ptrs.push_back(static_cast<uint8_t*>(st.mtp_v_cache) + kv_off);
-        sizes.push_back(st.kv_block_bytes);
-    }
-
-    if (st.qsa_block_bytes > 0) {
-        const size_t q_off = static_cast<size_t>(phys_block) * st.qsa_block_bytes;
-        for (int i = 0; i < kNumFullAttnLayers; ++i) {
-            if (st.qsa_k_comp[i]) {
-                ptrs.push_back(static_cast<uint8_t*>(st.qsa_k_comp[i]) + q_off);
-                sizes.push_back(st.qsa_block_bytes);
-            }
-        }
-        if (st.mtp_qsa_k_comp) {
-            ptrs.push_back(static_cast<uint8_t*>(st.mtp_qsa_k_comp) + q_off);
-            sizes.push_back(st.qsa_block_bytes);
-        }
-    }
+    collect_kv_offload_slices(states_[rank].max_blocks, phys_block, ptrs, sizes,
+                              [&](auto&& cb) { for_each_kv_pool(rank, cb); });
 }
 
 } // namespace sybila

@@ -163,6 +163,12 @@ set(SYBILA_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/sybila/kv_cache.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/sybila/model_if.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/sybila/engine.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/sybila/lora.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/sybila/spec_grammar.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/sybila/mixed_batch.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/sybila/generic_transformer.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/sybila/dsv41_ep_dedup.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/sybila/dp_ep.hpp
 )
 
 set(SYBILA_KERNEL_CORE_HEADERS
@@ -171,6 +177,10 @@ set(SYBILA_KERNEL_CORE_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/arch_traits.cuh
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/math_safe.cuh
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/quant_codecs.cuh
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/xgmi_protocol.cuh
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/cdna_intrinsics.cuh
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/dispatch_utils.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/detail/sampling_mtp_impl.cuh
 )
 
 # ============================================================================
@@ -183,10 +193,12 @@ set(SYBILA_EARLY_ENV_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/early_roc
 
 set(SYBILA_GENERIC_HIP_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/comm/xgmi_p2p.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/comm/xgmi_alltoall.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/gemm/gemm_bf16.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/gemm/gemm_mxfp8.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/moe/moe_mxfp4.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/moe/moe_fp8.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/moe/dsv41_ep_dedup.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/memory/norm_residual.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/memory/ple.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/memory/engram.hip
@@ -196,6 +208,8 @@ set(SYBILA_GENERIC_HIP_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/attn/gdn.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/attn/qsa.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/attn/mla.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/attn/standard_gqa.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/lora/lora_ops.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/vision/vision_kernels.hip
 )
 
@@ -431,6 +445,9 @@ set(SYBILA_CPU_CORE_CANDIDATES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/arch_detect.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/sliding_k.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/ngram_spec.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/lora_manager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/mixed_batch.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/dp_ep.cpp
 )
 
 set(SYBILA_CPU_CORE_SRCS "")
@@ -462,6 +479,9 @@ set(SYBILA_REQUIRED_GPU_CORE_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kv/shm_arc_offload.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/sliding_k.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/ngram_spec.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/lora_manager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/mixed_batch.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/dp_ep.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/unified_graph.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/scheduler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/sybila_engine.cpp
@@ -472,11 +492,13 @@ set(SYBILA_OPTIONAL_CORE_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nemochonk/nemochonk_arch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4/qwen4_arch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/models/dsv41/dsv41_arch.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/models/generic/generic_arch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tokenizer_tekken.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tokenizer_tiktoken.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tokenizer_hf_bpe.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/chat_tools.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/grammar.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/spec_grammar.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/presets.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/vision_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/pixtral_vit.cpp
@@ -664,7 +686,43 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gateway_cpu.cpp")
     target_link_libraries(test_gateway_cpu PRIVATE Threads::Threads)
 endif()
 
-foreach(gpu_test test_common_kernels_gpu test_arch_kernels_gpu)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lora_cpu.cpp" AND TARGET sybila_cpu_core)
+    add_executable(test_lora_cpu tests/test_lora_cpu.cpp)
+    target_compile_options(test_lora_cpu PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter -fno-fast-math)
+    target_link_libraries(test_lora_cpu PRIVATE sybila_cpu_core)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spec_grammar_mixed_cpu.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/grammar.cpp" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/spec_grammar.cpp" AND
+   TARGET sybila_cpu_core)
+    add_executable(test_spec_grammar_mixed_cpu
+        tests/test_spec_grammar_mixed_cpu.cpp
+        src/frontend/grammar.cpp
+        src/frontend/spec_grammar.cpp
+    )
+    target_compile_options(test_spec_grammar_mixed_cpu PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter -fno-fast-math)
+    target_include_directories(test_spec_grammar_mixed_cpu PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    )
+    target_link_libraries(test_spec_grammar_mixed_cpu PRIVATE sybila_cpu_core)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_generic_arch_cpu.cpp" AND TARGET sybila_cpu_core)
+    add_executable(test_generic_arch_cpu tests/test_generic_arch_cpu.cpp)
+    target_compile_options(test_generic_arch_cpu PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter -fno-fast-math)
+    target_link_libraries(test_generic_arch_cpu PRIVATE sybila_cpu_core)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dp_ep_cpu.cpp" AND TARGET sybila_cpu_core)
+    add_executable(test_dp_ep_cpu tests/test_dp_ep_cpu.cpp)
+    target_compile_options(test_dp_ep_cpu PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter -fno-fast-math)
+    target_link_libraries(test_dp_ep_cpu PRIVATE sybila_cpu_core)
+endif()
+
+foreach(gpu_test test_common_kernels_gpu test_arch_kernels_gpu test_lora_gpu test_generic_gqa_gpu test_dsv41_ep_dedup_gpu test_dp_ep_gpu)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${gpu_test}.cpp" AND SYBILA_HAS_KERNELS)
         add_executable(${gpu_test} tests/${gpu_test}.cpp)
         add_dependencies(${gpu_test} sybila_kernels_target)

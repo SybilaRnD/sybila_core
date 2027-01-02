@@ -1,4 +1,8 @@
 #include "sybila/kv_cache.hpp"
+#include "sybila/detail/dtype_conv.hpp"
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#include "models/common/hip_mem.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -31,32 +35,26 @@ namespace {
 
 std::atomic<uint64_t> g_shm_instance_seq{0};
 
-inline size_t align_up_4096(size_t n) noexcept {
-    return (n + 4095ULL) & ~4095ULL;
-}
-
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-struct HipDeviceGuard {
-    int  prev_dev = -1;
-    bool switched = false;
-
-    explicit HipDeviceGuard(int target_dev) {
-        if (hipGetDevice(&prev_dev) == hipSuccess) {
-            if (prev_dev != target_dev && hipSetDevice(target_dev) == hipSuccess) {
-                switched = true;
-            }
-        } else {
-            prev_dev = -1;
-            (void)hipSetDevice(target_dev);
-        }
-    }
-    ~HipDeviceGuard() {
-        if (switched && prev_dev >= 0) (void)hipSetDevice(prev_dev);
-    }
-    HipDeviceGuard(const HipDeviceGuard&) = delete;
-    HipDeviceGuard& operator=(const HipDeviceGuard&) = delete;
-};
+using models_common::HipDeviceGuard;
 #endif
+
+template <typename PtrT>
+bool validate_slice_payload_bytes(const std::vector<PtrT>& ptrs,
+                                  const std::vector<size_t>& sizes,
+                                  size_t max_block_bytes,
+                                  size_t& out_total_bytes) noexcept
+{
+    out_total_bytes = 0;
+    if (ptrs.size() != sizes.size() || ptrs.empty()) return false;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const size_t sz = sizes[i];
+        if (sz > 0 && ptrs[i] == nullptr) return false;
+        if (sz > max_block_bytes - out_total_bytes) return false;
+        out_total_bytes += sz;
+    }
+    return out_total_bytes > 0;
+}
 
 struct BounceBuffer {
     uint8_t* ptr          = nullptr;
@@ -379,7 +377,7 @@ bool ShmArcOffload::init(uint64_t cpu_bytes,
     }
     if (block_payload_bytes > std::numeric_limits<size_t>::max() - 4095ULL) return false;
 
-    const size_t stride = align_up_4096(block_payload_bytes);
+    const size_t stride = align_up(block_payload_bytes, 4096ULL);
     if (stride == 0) return false;
     const uint64_t cap = cpu_bytes / static_cast<uint64_t>(stride);
     if (cap == 0) return false;
@@ -513,18 +511,11 @@ bool ShmArcOffload::enqueue_store_from_gpu0(uint64_t block_hash,
                                             uint64_t* out_ticket,
                                             const Digest256* mm_tag) {
     if (out_ticket) *out_ticket = 0;
-    if (!enabled_ || !impl_ || gpu0_ptrs.size() != sizes.size() || gpu0_ptrs.empty()) {
+    size_t total_bytes = 0;
+    if (!enabled_ || !impl_ ||
+        !validate_slice_payload_bytes(gpu0_ptrs, sizes, block_bytes_, total_bytes)) {
         return false;
     }
-
-    size_t total_bytes = 0;
-    for (size_t i = 0; i < sizes.size(); ++i) {
-        const size_t sz = sizes[i];
-        if (sz > 0 && gpu0_ptrs[i] == nullptr) return false;
-        if (sz > block_bytes_ - total_bytes) return false;
-        total_bytes += sz;
-    }
-    if (total_bytes == 0) return false;
 
     const Digest256 tag = (mm_tag != nullptr) ? *mm_tag : kZeroDigest256;
 
@@ -727,16 +718,10 @@ bool ShmArcOffload::load_block_to_gpu(int device_id,
                                       hipStream_t stream) {
     if (!enabled_ || !impl_) return false;
     if (cpu_block_id < 0 || static_cast<uint64_t>(cpu_block_id) >= total_cpu_blocks_) return false;
-    if (dst_ptrs.size() != sizes.size() || dst_ptrs.empty()) return false;
-
     size_t total_bytes = 0;
-    for (size_t i = 0; i < sizes.size(); ++i) {
-        const size_t sz = sizes[i];
-        if (sz > 0 && dst_ptrs[i] == nullptr) return false;
-        if (sz > block_bytes_ - total_bytes) return false;
-        total_bytes += sz;
+    if (!validate_slice_payload_bytes(dst_ptrs, sizes, block_bytes_, total_bytes)) {
+        return false;
     }
-    if (total_bytes == 0) return false;
 
     const uint8_t* src_base = impl_->shm_base + static_cast<size_t>(cpu_block_id) * impl_->slot_stride;
 

@@ -1,4 +1,5 @@
 #include "sybila/tokenizer.hpp"
+#include "tokenizer_common.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,11 @@
 namespace sybila {
 
 namespace {
+
+using tokenizer_detail::decode_utf8_cp;
+using tokenizer_detail::is_directory_path;
+using tokenizer_detail::read_file_to_string;
+using tokenizer_detail::StreamJson;
 
 // ============================================================================
 // Exact Unicode 16.0 Classification Table for DeepSeek-V4.1 Pre-Tokenizer
@@ -437,33 +443,6 @@ inline uint8_t classify_cp(uint32_t cp) {
     return 0;
 }
 
-inline void decode_utf8_cp(const uint8_t* s, size_t len, size_t pos,
-                           uint32_t& cp, size_t& clen) {
-    uint8_t b0 = s[pos];
-    if (b0 < 0x80u) { cp = b0; clen = 1; return; }
-    if ((b0 & 0xE0u) == 0xC0u && pos + 1 < len && (s[pos + 1] & 0xC0u) == 0x80u) {
-        uint32_t v = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) |
-                     static_cast<uint32_t>(s[pos + 1] & 0x3Fu);
-        if (v >= 0x80u) { cp = v; clen = 2; return; }
-    } else if ((b0 & 0xF0u) == 0xE0u && pos + 2 < len &&
-               (s[pos + 1] & 0xC0u) == 0x80u && (s[pos + 2] & 0xC0u) == 0x80u) {
-        uint32_t v = (static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
-                     (static_cast<uint32_t>(s[pos + 1] & 0x3Fu) << 6) |
-                     static_cast<uint32_t>(s[pos + 2] & 0x3Fu);
-        if (v >= 0x800u && (v < 0xD800u || v > 0xDFFFu)) { cp = v; clen = 3; return; }
-    } else if ((b0 & 0xF8u) == 0xF0u && pos + 3 < len &&
-               (s[pos + 1] & 0xC0u) == 0x80u && (s[pos + 2] & 0xC0u) == 0x80u &&
-               (s[pos + 3] & 0xC0u) == 0x80u) {
-        uint32_t v = (static_cast<uint32_t>(b0 & 0x07u) << 18) |
-                     (static_cast<uint32_t>(s[pos + 1] & 0x3Fu) << 12) |
-                     (static_cast<uint32_t>(s[pos + 2] & 0x3Fu) << 6) |
-                     static_cast<uint32_t>(s[pos + 3] & 0x3Fu);
-        if (v >= 0x10000u && v <= 0x10FFFFu) { cp = v; clen = 4; return; }
-    }
-    cp = 0xFFFDu;
-    clen = 1;
-}
-
 inline bool is_ascii_letter(uint32_t cp) {
     return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
 }
@@ -541,221 +520,6 @@ inline uint64_t hash_u64(uint64_t x) {
     x ^= x >> 33;
     return x;
 }
-
-bool is_directory_path(const std::string& p) {
-    struct stat st{};
-    return (::stat(p.c_str(), &st) == 0) && S_ISDIR(st.st_mode);
-}
-
-bool read_file_to_string(const std::string& path, std::string& out) {
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) return false;
-    std::streamsize sz = ifs.tellg();
-    if (sz < 0) return false;
-    out.resize(static_cast<size_t>(sz));
-    ifs.seekg(0, std::ios::beg);
-    if (sz > 0 && !ifs.read(out.data(), sz)) return false;
-    return true;
-}
-
-// ============================================================================
-// Zero-DOM Streaming JSON Reader for HuggingFace tokenizer.json (~6-20 MB)
-// ============================================================================
-struct StreamJson {
-    const char* s = nullptr;
-    size_t n = 0;
-    size_t i = 0;
-
-    void skip_ws() {
-        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
-    }
-
-    bool consume(char c) {
-        skip_ws();
-        if (i < n && s[i] == c) { ++i; return true; }
-        return false;
-    }
-
-    static void append_utf8(std::string& out, uint32_t cp) {
-        if (cp < 0x80u) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800u) {
-            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp < 0x10000u) {
-            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else {
-            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        }
-    }
-
-    bool parse_hex4(uint32_t& out) {
-        if (i + 4 > n) return false;
-        uint32_t v = 0;
-        for (int k = 0; k < 4; ++k) {
-            char c = s[i++];
-            v <<= 4;
-            if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
-            else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
-            else return false;
-        }
-        out = v;
-        return true;
-    }
-
-    bool parse_string(std::string& out) {
-        skip_ws();
-        if (i >= n || s[i] != '"') return false;
-        ++i;
-        out.clear();
-        const size_t start = i;
-        while (i < n && static_cast<unsigned char>(s[i]) >= 0x20u && s[i] != '"' && s[i] != '\\') {
-            ++i;
-        }
-        if (i < n && s[i] == '"') {
-            out.assign(s + start, i - start);
-            ++i;
-            return true;
-        }
-        out.assign(s + start, i - start);
-        while (i < n) {
-            char c = s[i++];
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (i >= n) return false;
-                char e = s[i++];
-                switch (e) {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'b': out.push_back('\b'); break;
-                    case 'f': out.push_back('\f'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'u': {
-                        uint32_t u1 = 0;
-                        if (!parse_hex4(u1)) return false;
-                        if (u1 >= 0xD800u && u1 <= 0xDBFFu &&
-                            i + 2 <= n && s[i] == '\\' && s[i + 1] == 'u') {
-                            i += 2;
-                            uint32_t u2 = 0;
-                            if (!parse_hex4(u2)) return false;
-                            if (u2 >= 0xDC00u && u2 <= 0xDFFFu) {
-                                uint32_t cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
-                                append_utf8(out, cp);
-                                break;
-                            }
-                        }
-                        append_utf8(out, u1);
-                        break;
-                    }
-                    default: return false;
-                }
-            } else {
-                out.push_back(c);
-            }
-        }
-        return false;
-    }
-
-    bool parse_int64(int64_t& out) {
-        skip_ws();
-        if (i >= n) return false;
-        bool neg = false;
-        if (s[i] == '-') { neg = true; ++i; }
-        if (i >= n || s[i] < '0' || s[i] > '9') return false;
-        uint64_t uv = 0;
-        const uint64_t lim = neg ? (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)
-                                 : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-        while (i < n && s[i] >= '0' && s[i] <= '9') {
-            uint64_t d = static_cast<uint64_t>(s[i++] - '0');
-            if (uv > (lim - d) / 10ULL) return false;
-            uv = uv * 10ULL + d;
-        }
-        if (i < n && s[i] == '.') { ++i; while (i < n && s[i] >= '0' && s[i] <= '9') ++i; }
-        if (i < n && (s[i] == 'e' || s[i] == 'E')) {
-            ++i;
-            if (i < n && (s[i] == '+' || s[i] == '-')) ++i;
-            while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
-        }
-        if (neg) {
-            out = (uv == static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)
-                ? std::numeric_limits<int64_t>::min()
-                : -static_cast<int64_t>(uv);
-        } else {
-            out = static_cast<int64_t>(uv);
-        }
-        return true;
-    }
-
-    bool parse_bool(bool& out) {
-        skip_ws();
-        if (i + 4 <= n && std::memcmp(s + i, "true", 4) == 0) { i += 4; out = true; return true; }
-        if (i + 5 <= n && std::memcmp(s + i, "false", 5) == 0) { i += 5; out = false; return true; }
-        return false;
-    }
-
-    bool skip_string() {
-        skip_ws();
-        if (i >= n || s[i] != '"') return false;
-        ++i;
-        while (i < n) {
-            char c = s[i++];
-            if (c == '"') return true;
-            if (c == '\\') { if (i >= n) return false; ++i; }
-        }
-        return false;
-    }
-
-    bool skip_value(int depth = 0) {
-        if (depth > 128) return false;
-        skip_ws();
-        if (i >= n) return false;
-        char c = s[i];
-        if (c == '"') return skip_string();
-        if (c == '{') {
-            ++i;
-            skip_ws();
-            if (i < n && s[i] == '}') { ++i; return true; }
-            while (i < n) {
-                if (!skip_string() || !consume(':') || !skip_value(depth + 1)) return false;
-                skip_ws();
-                if (i < n && s[i] == ',') { ++i; continue; }
-                if (i < n && s[i] == '}') { ++i; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (c == '[') {
-            ++i;
-            skip_ws();
-            if (i < n && s[i] == ']') { ++i; return true; }
-            while (i < n) {
-                if (!skip_value(depth + 1)) return false;
-                skip_ws();
-                if (i < n && s[i] == ',') { ++i; continue; }
-                if (i < n && s[i] == ']') { ++i; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (c == 't' && i + 4 <= n && std::memcmp(s + i, "true", 4) == 0) { i += 4; return true; }
-        if (c == 'f' && i + 5 <= n && std::memcmp(s + i, "false", 5) == 0) { i += 5; return true; }
-        if (c == 'n' && i + 4 <= n && std::memcmp(s + i, "null", 4) == 0) { i += 4; return true; }
-        if (c == '-' || (c >= '0' && c <= '9')) {
-            int64_t dummy = 0;
-            return parse_int64(dummy);
-        }
-        return false;
-    }
-};
 
 // ============================================================================
 // DeepSeek-V4.1 Stage-3 Split Matcher (exact match to tokenizer.json R3)
@@ -1386,37 +1150,9 @@ std::vector<int32_t> HfBpeTokenizer::encode(std::string_view text,
     ids.reserve(text.size() / 3 + 8);
     if (add_bos && bos_id_ >= 0) ids.push_back(bos_id_);
 
-    if (!text.empty()) {
-        if (!allow_special || added_list_.empty()) {
-            encode_plain_segment(text, ids);
-        } else {
-            size_t plain_start = 0;
-            size_t i = 0;
-            const size_t n = text.size();
-            while (i < n) {
-                const auto& bucket = added_buckets_[static_cast<uint8_t>(text[i])];
-                bool matched = false;
-                for (size_t idx : bucket) {
-                    const std::string& tok = added_list_[idx].first;
-                    const size_t tlen = tok.size();
-                    if (i + tlen <= n && std::memcmp(text.data() + i, tok.data(), tlen) == 0) {
-                        if (i > plain_start) {
-                            encode_plain_segment(text.substr(plain_start, i - plain_start), ids);
-                        }
-                        ids.push_back(added_list_[idx].second);
-                        i += tlen;
-                        plain_start = i;
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) ++i;
-            }
-            if (plain_start < n) {
-                encode_plain_segment(text.substr(plain_start), ids);
-            }
-        }
-    }
+    tokenizer_detail::encode_with_special_buckets(
+        text, allow_special, added_list_, added_buckets_, ids,
+        [this](std::string_view seg, std::vector<int32_t>& out) { encode_plain_segment(seg, out); });
 
     if (add_eos && eos_id_ >= 0) ids.push_back(eos_id_);
     return ids;

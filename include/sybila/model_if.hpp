@@ -11,6 +11,8 @@
 
 namespace sybila {
 
+struct LoraRuntimeView;
+
 // ============================================================================
 // Pluggable Zero-Overhead Model Architecture Interface (IModelArch)
 //
@@ -63,6 +65,7 @@ struct TargetForwardArgs {
     int           pp_stage                = 0;     // Hybrid PP x TP stage index [0 .. ctx.pp_size - 1]
     void*         pp_in_dev               = nullptr; // stages 1..pp_size-1: [num_tokens, pp_act_dim] BF16 input
     void*         pp_out_dev              = nullptr; // stages 0..pp_size-2: [num_tokens, pp_act_dim] BF16 output
+    const LoraRuntimeView* lora           = nullptr; // nullptr when no LoRA active in batch (0 overhead!)
     StageProfile* prof                    = nullptr;
 };
 

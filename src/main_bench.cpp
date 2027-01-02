@@ -35,6 +35,7 @@ struct CliOpts {
     std::string kernel_backend = "auto";
     int tp_size              = 2;
     int pp_size              = 1;
+    int dp_size              = 1;
     int ep_size              = 1;
     std::vector<int> devices;
     int spec_k               = -1; // -1 = model default
@@ -148,6 +149,7 @@ void apply_preset_to_bench_opts(const sybila::PresetConfig& p, CliOpts& o) {
     if (p.kernel_backend)        o.kernel_backend        = *p.kernel_backend;
     if (p.tp_size)               o.tp_size               = *p.tp_size;
     if (p.pp_size)               o.pp_size               = *p.pp_size;
+    if (p.dp_size)               o.dp_size               = *p.dp_size;
     if (p.ep_size)               o.ep_size               = *p.ep_size;
     if (p.devices)               o.devices               = *p.devices;
     if (p.spec_k)                o.spec_k                = *p.spec_k;
@@ -248,6 +250,7 @@ bool parse_args(int argc, char** argv, CliOpts& o, int visible_dev_count, size_t
         else if (a == "--kernel-backend") { auto* v = need("--kernel-backend"); if (!v) return false; o.kernel_backend = v; }
         else if (a == "--tp") { auto* v = need("--tp"); if (!v) return false; o.tp_size = std::atoi(v); }
         else if (a == "--pp") { auto* v = need("--pp"); if (!v) return false; o.pp_size = std::atoi(v); }
+        else if (a == "--dp") { auto* v = need("--dp"); if (!v) return false; o.dp_size = std::atoi(v); }
         else if (a == "--ep") { auto* v = need("--ep"); if (!v) return false; o.ep_size = std::atoi(v); }
         else if (a == "--devices") { auto* v = need("--devices"); if (!v) return false; o.devices = parse_csv_ints(v); cli_devices_explicit = true; }
         else if (a == "--spec-k" || a == "--mtp-k") { auto* v = need(a.c_str()); if (!v) return false; o.spec_k = std::atoi(v); }
@@ -317,27 +320,12 @@ bool parse_args(int argc, char** argv, CliOpts& o, int visible_dev_count, size_t
         std::fprintf(stderr, "ERROR: --model <dir> (or a rack --preset <name>) is required\n");
         return false;
     }
-    if (o.tp_size != 1 && o.tp_size != 2 && o.tp_size != 4 && o.tp_size != 8) {
-        std::fprintf(stderr, "ERROR: Invalid --tp (must be 1, 2, 4, or 8)\n");
+    std::string topo_err;
+    if (!sybila::validate_parallel_topology(o.dp_size, o.tp_size, o.ep_size, o.pp_size, &topo_err, /*cli_names=*/true)) {
+        std::fprintf(stderr, "ERROR: %s\n", topo_err.c_str());
         return false;
     }
-    if (o.pp_size != 1 && o.pp_size != 2 && o.pp_size != 4 && o.pp_size != 8) {
-        std::fprintf(stderr, "ERROR: Invalid --pp (must be 1, 2, 4, or 8)\n");
-        return false;
-    }
-    if (o.ep_size != 1 && o.ep_size != 2 && o.ep_size != 4 && o.ep_size != 8) {
-        std::fprintf(stderr, "ERROR: Invalid --ep (must be 1, 2, 4, or 8)\n");
-        return false;
-    }
-    if (o.ep_size > 1 && o.ep_size != o.tp_size) {
-        std::fprintf(stderr, "ERROR: --ep (>1) must equal --tp (Zero-All-to-All TP+EP, DP=1)\n");
-        return false;
-    }
-    const int total_ranks = o.pp_size * o.tp_size;
-    if (total_ranks > sybila::kMaxTp) {
-        std::fprintf(stderr, "ERROR: pp_size * tp_size exceeds max 8 GPUs\n");
-        return false;
-    }
+    const int total_ranks = (o.dp_size > 1) ? (o.dp_size * o.tp_size) : (o.pp_size * o.tp_size);
     if (!cli_devices_explicit && !o.devices.empty() && visible_dev_count > 0 && visible_dev_count >= total_ranks) {
         bool out_of_range = false;
         for (int d : o.devices) {
@@ -431,6 +419,7 @@ int main(int argc, char** argv) {
     cfg.kernel_backend = opt.kernel_backend;
     cfg.tp_size        = opt.tp_size;
     cfg.pp_size        = opt.pp_size;
+    cfg.dp_size        = opt.dp_size;
     cfg.ep_size        = opt.ep_size;
     const int total_ranks = cfg.total_ranks();
     if (!select_safe_default_devices(total_ranks, dev_cnt, opt.devices, cfg.device_ids, &err)) {

@@ -36,6 +36,8 @@ struct OpTable {
     struct QsaOps      { SYBILA_OPS_QSA(SYBILA_OPTABLE_FIELD)      } qsa;
     struct MlaOps      { SYBILA_OPS_MLA(SYBILA_OPTABLE_FIELD)      } mla;
     struct VisionOps   { SYBILA_OPS_VISION(SYBILA_OPTABLE_FIELD)   } vision;
+    struct StdOps      { SYBILA_OPS_STD(SYBILA_OPTABLE_FIELD)      } std;
+    struct LoraOps     { SYBILA_OPS_LORA(SYBILA_OPTABLE_FIELD)     } lora;
 };
 
 #undef SYBILA_OPTABLE_FIELD

@@ -1,3 +1,4 @@
+#include "sybila/detail/http_common.hpp"
 #include "sybila/server.hpp"
 #include "sybila/anthropic_proto.hpp"
 #include "sybila/chat_tools.hpp"
@@ -116,6 +117,11 @@ void print_usage(const char* prog) {
         "  --default-top-p <F>         Override default top_p when client omits it\n"
         "  --default-top-k <I>         Override default top_k when client omits it\n"
         "  --default-min-p <F>         Override default min_p when client omits it\n"
+        "  --lora <name=dir|dir>       Pre-load HF PEFT LoRA adapter (repeatable; hot-load via /admin/lora/load)\n"
+        "  --lora-dir <dir>            Auto-discover & load all HF PEFT LoRA subdirectories\n"
+        "  --lora-merge <dir>          Merge a single PEFT LoRA into BF16 base weights at startup (0%% overhead)\n"
+        "  --max-loras <N>             Max concurrent dynamic LoRA adapters (default: 8, 0=disable)\n"
+        "  --max-lora-rank <N>         Max supported LoRA rank r (default: 64)\n"
         "  --verbose                   Verbose startup/request diagnostics\n",
         prog);
 }
@@ -831,6 +837,15 @@ void handle_chat_completions(int fd, const HttpRequest& req, ServerContext& sctx
     areq.priority    = req_priority;
     areq.n           = req_n;
 
+    std::string response_model_name;
+    if (!resolve_requested_lora(
+            root, sctx.opt.served_model_name,
+            [&](std::string_view nm) { return sctx.engine.has_lora(nm); },
+            areq.lora_name, response_model_name, opt_err)) {
+        send_error_json(fd, 404, opt_err, "model_not_found");
+        return;
+    }
+
     if (!attach_optional_grammar(root, sctx, ropts, areq, opt_err)) {
         send_error_json(fd, 400, opt_err);
         return;
@@ -906,7 +921,7 @@ void handle_chat_completions(int fd, const HttpRequest& req, ServerContext& sctx
     const std::string req_id = std::string("chatcmpl-") + sybila::model_family_name(sctx.manifest.family) +
                                "-" + std::to_string(rid_num);
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
-    const std::string& model_name = sctx.opt.served_model_name;
+    const std::string& model_name = response_model_name;
     const uint64_t tc_seed = g_tool_seed.fetch_add(static_cast<uint64_t>(req_n) * 100ULL, std::memory_order_relaxed);
 
     std::fprintf(stderr,
@@ -1207,6 +1222,15 @@ void handle_completions(int fd, const HttpRequest& req, ServerContext& sctx) {
     areq.priority    = req_priority;
     areq.n           = req_n;
 
+    std::string response_model_name;
+    if (!resolve_requested_lora(
+            root, sctx.opt.served_model_name,
+            [&](std::string_view nm) { return sctx.engine.has_lora(nm); },
+            areq.lora_name, response_model_name, sp_err)) {
+        send_error_json(fd, 404, sp_err, "model_not_found");
+        return;
+    }
+
     sybila::proto::ChatRenderOptions dummy_ropts;
     if (!attach_optional_grammar(root, sctx, dummy_ropts, areq, sp_err)) {
         send_error_json(fd, 400, sp_err);
@@ -1272,7 +1296,7 @@ void handle_completions(int fd, const HttpRequest& req, ServerContext& sctx) {
     const std::string req_id = std::string("cmpl-") + sybila::model_family_name(sctx.manifest.family) +
                                "-" + std::to_string(rid_num);
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
-    const std::string& model_name = sctx.opt.served_model_name;
+    const std::string& model_name = response_model_name;
 
     std::fprintf(stderr,
         "[sybila_server] req=%s /v1/completions stream=%d n=%d prio=%d grammar=%d logprobs=%d prompt=%d max_new=%d temp=%.3f top_p=%.3f top_k=%d min_p=%.4f\n",
@@ -1498,6 +1522,15 @@ void handle_anthropic_messages(int fd, const HttpRequest& req, ServerContext& sc
     areq.priority    = req_priority;
     areq.n           = 1;
 
+    std::string response_model_name;
+    if (!resolve_requested_lora(
+            root, sctx.opt.served_model_name,
+            [&](std::string_view nm) { return sctx.engine.has_lora(nm); },
+            areq.lora_name, response_model_name, terr)) {
+        send_anthropic_error_json(fd, 404, "not_found_error", terr);
+        return;
+    }
+
     if (!attach_optional_grammar(root, sctx, ropts, areq, terr)) {
         send_anthropic_error_json(fd, 400, "invalid_request_error", terr);
         return;
@@ -1580,7 +1613,7 @@ void handle_anthropic_messages(int fd, const HttpRequest& req, ServerContext& sc
 
     const uint64_t rid_num    = g_req_counter.fetch_add(1, std::memory_order_relaxed);
     const std::string msg_id  = sybila::anthropic::make_message_id(rid_num);
-    const std::string& model_name = sctx.opt.served_model_name;
+    const std::string& model_name = response_model_name;
     const uint64_t tc_seed    = g_tool_seed.fetch_add(100, std::memory_order_relaxed);
 
     std::fprintf(stderr,
@@ -1745,6 +1778,15 @@ void handle_openai_responses(int fd, const HttpRequest& req, ServerContext& sctx
     areq.priority    = req_priority;
     areq.n           = 1;
 
+    std::string response_model_name;
+    if (!resolve_requested_lora(
+            root, sctx.opt.served_model_name,
+            [&](std::string_view nm) { return sctx.engine.has_lora(nm); },
+            areq.lora_name, response_model_name, terr)) {
+        send_error_json(fd, 404, terr, "model_not_found");
+        return;
+    }
+
     if (!attach_optional_grammar(root, sctx, ropts, areq, terr)) {
         send_error_json(fd, 400, terr);
         return;
@@ -1793,7 +1835,7 @@ void handle_openai_responses(int fd, const HttpRequest& req, ServerContext& sctx
     const uint64_t rid_num     = g_req_counter.fetch_add(1, std::memory_order_relaxed);
     const std::string resp_id  = sybila::responses::make_response_id(rid_num);
     const int64_t created_at   = static_cast<int64_t>(std::time(nullptr));
-    const std::string& model_name = sctx.opt.served_model_name;
+    const std::string& model_name = response_model_name;
     const uint64_t tc_seed     = g_tool_seed.fetch_add(100, std::memory_order_relaxed);
 
     std::fprintf(stderr,
@@ -1980,6 +2022,7 @@ void handle_connection(int fd, ServerContext& sctx) {
             ",\"model\":" + json_quote(sctx.opt.served_model_name) +
             ",\"preset\":" + json_quote(sctx.opt.preset_name) +
             ",\"pp\":" + std::to_string(sctx.opt.pp_size) +
+            ",\"dp\":" + std::to_string(c.dp_size) +
             ",\"tp\":" + std::to_string(c.tp_size) +
             ",\"ep\":" + std::to_string(c.ep_size) +
             ",\"spec_k\":" + std::to_string(c.spec_k) +
@@ -1996,7 +2039,17 @@ void handle_connection(int fd, ServerContext& sctx) {
             ",\"kv_blocks_used\":" + std::to_string(m.kv_blocks_used) +
             ",\"kv_blocks_total\":" + std::to_string(m.kv_blocks_total) +
             ",\"shm_rx_transfers\":" + std::to_string(g_shm_rx_transfers.load(std::memory_order_relaxed)) +
-            ",\"shm_rx_bytes\":" + std::to_string(g_shm_rx_bytes.load(std::memory_order_relaxed)) + "}";
+            ",\"shm_rx_bytes\":" + std::to_string(g_shm_rx_bytes.load(std::memory_order_relaxed)) +
+            ",\"loras\":[";
+        const auto active_loras = sctx.engine.list_loras();
+        bool first_l = true;
+        for (const auto& li : active_loras) {
+            if (li.unloading) continue;
+            if (!first_l) b.push_back(',');
+            first_l = false;
+            b += json_quote(li.name);
+        }
+        b += "]}";
         send_json_response(fd, 200, b);
         ::close(fd);
         return;
@@ -2036,8 +2089,126 @@ void handle_connection(int fd, ServerContext& sctx) {
         std::string b = "{\"object\":\"list\",\"data\":[{\"id\":" +
             json_quote(sctx.opt.served_model_name) +
             ",\"object\":\"model\",\"created\":" + std::to_string(sctx.boot_ts) +
-            ",\"owned_by\":\"sybila_core\"}]}";
+            ",\"owned_by\":\"sybila_core\"}";
+        for (const auto& li : sctx.engine.list_loras()) {
+            if (li.unloading) continue;
+            const std::string full_id = sctx.opt.served_model_name + ":" + li.name;
+            b += ",{\"id\":" + json_quote(full_id) +
+                 ",\"object\":\"model\",\"created\":" + std::to_string(sctx.boot_ts) +
+                 ",\"owned_by\":\"sybila_core\",\"parent\":" + json_quote(sctx.opt.served_model_name) +
+                 ",\"root\":" + json_quote(sctx.opt.served_model_name) + "}";
+        }
+        b += "]}";
         send_json_response(fd, 200, b);
+    } else if (req.method == "GET" && req.path == "/admin/lora/list") {
+        if (!peer_local) {
+            send_error_json(fd, 403, "Admin endpoints are restricted to localhost loopback or AF_UNIX", "permission_error");
+            ::close(fd);
+            return;
+        }
+        const auto adapters = sctx.engine.list_loras();
+        std::string b = "{\"model\":" + json_quote(sctx.opt.served_model_name) +
+                        ",\"max_loras\":" + std::to_string(sctx.engine.lora_manager().max_loras()) +
+                        ",\"max_rank\":" + std::to_string(sctx.engine.lora_manager().max_rank()) +
+                        ",\"loras\":[";
+        for (size_t i = 0; i < adapters.size(); ++i) {
+            const auto& li = adapters[i];
+            if (i > 0) b.push_back(',');
+            b += "{\"name\":" + json_quote(li.name) +
+                 ",\"model_id\":" + json_quote(sctx.opt.served_model_name + ":" + li.name) +
+                 ",\"path\":" + json_quote(li.path) +
+                 ",\"slot_id\":" + std::to_string(li.slot_id) +
+                 ",\"uid\":" + std::to_string(li.uid) +
+                 ",\"rank\":" + std::to_string(li.rank) +
+                 ",\"alpha\":" + fmt_json_float(li.alpha) +
+                 ",\"scale\":" + fmt_json_float(li.scale) +
+                 ",\"use_rslora\":" + (li.use_rslora ? "true" : "false") +
+                 ",\"active_requests\":" + std::to_string(li.active_requests) +
+                 ",\"num_modules\":" + std::to_string(li.num_modules) +
+                 ",\"vram_bytes\":" + std::to_string(li.vram_bytes) +
+                 ",\"unloading\":" + (li.unloading ? "true" : "false") + "}";
+        }
+        b += "]}";
+        send_json_response(fd, 200, b);
+    } else if (req.method == "POST" && req.path == "/admin/lora/load") {
+        if (!peer_local) {
+            send_error_json(fd, 403, "Admin endpoints are restricted to localhost loopback or AF_UNIX", "permission_error");
+            ::close(fd);
+            return;
+        }
+        if (!read_http_body(fd, req, allow_scm_rights, raw_hdr_buf, body_start, rx_body_fd,
+                            is_chunked, clen, err_status, err_msg)) {
+            send_error_json(fd, err_status, err_msg);
+            ::close(fd);
+            return;
+        }
+        JsonValue body_j;
+        std::string jerr;
+        const std::string_view bv = req.body_view();
+        if (!sybila::json::parse(bv.data(), bv.size(), body_j, &jerr) || !body_j.is_object()) {
+            send_error_json(fd, 400, "Invalid JSON body: " + jerr);
+            ::close(fd);
+            return;
+        }
+        std::string lpath, lname;
+        if (const auto* jp = body_j.get("path"); jp && jp->is_string()) lpath = jp->sval;
+        else if (const auto* jp2 = body_j.get("lora_path"); jp2 && jp2->is_string()) lpath = jp2->sval;
+        if (const auto* jn = body_j.get("name"); jn && jn->is_string()) lname = jn->sval;
+        else if (const auto* jn2 = body_j.get("lora_name"); jn2 && jn2->is_string()) lname = jn2->sval;
+        if (lpath.empty()) {
+            send_error_json(fd, 400, "Missing 'path' (HF PEFT adapter directory)");
+            ::close(fd);
+            return;
+        }
+        if (lname.empty()) {
+            lname = sybila::derive_lora_name_from_path(lpath);
+        }
+        std::string lerr;
+        if (!sctx.engine.load_lora(lname, lpath, &lerr)) {
+            send_error_json(fd, 400, lerr);
+        } else {
+            send_json_response(fd, 200,
+                "{\"status\":\"loaded\",\"name\":" + json_quote(lname) +
+                ",\"model_id\":" + json_quote(sctx.opt.served_model_name + ":" + lname) +
+                ",\"path\":" + json_quote(lpath) + "}");
+        }
+    } else if (req.method == "POST" && req.path == "/admin/lora/unload") {
+        if (!peer_local) {
+            send_error_json(fd, 403, "Admin endpoints are restricted to localhost loopback or AF_UNIX", "permission_error");
+            ::close(fd);
+            return;
+        }
+        if (!read_http_body(fd, req, allow_scm_rights, raw_hdr_buf, body_start, rx_body_fd,
+                            is_chunked, clen, err_status, err_msg)) {
+            send_error_json(fd, err_status, err_msg);
+            ::close(fd);
+            return;
+        }
+        std::string lname;
+        if (const auto qn = parse_query_string_param(req.target, "name"); qn && !qn->empty()) {
+            lname = *qn;
+        } else {
+            const std::string_view bv = req.body_view();
+            if (!bv.empty()) {
+                JsonValue body_j;
+                if (sybila::json::parse(bv.data(), bv.size(), body_j, nullptr) && body_j.is_object()) {
+                    if (const auto* jn = body_j.get("name"); jn && jn->is_string()) lname = jn->sval;
+                    else if (const auto* jn2 = body_j.get("lora_name"); jn2 && jn2->is_string()) lname = jn2->sval;
+                }
+            }
+        }
+        if (lname.empty()) {
+            send_error_json(fd, 400, "Missing adapter 'name' in JSON body or ?name= query");
+            ::close(fd);
+            return;
+        }
+        std::string lerr;
+        if (!sctx.engine.unload_lora(lname, &lerr)) {
+            send_error_json(fd, 404, lerr, "not_found");
+        } else {
+            send_json_response(fd, 200,
+                "{\"status\":\"unloaded\",\"name\":" + json_quote(lname) + "}");
+        }
     } else if (req.method == "POST" && req.path == "/admin/sleep") {
         if (!peer_local) {
             send_error_json(fd, 403, "Admin endpoints are restricted to localhost loopback or AF_UNIX", "permission_error");
@@ -2114,84 +2285,11 @@ void handle_connection(int fd, ServerContext& sctx) {
     ::close(fd);
 }
 
-// Bounded joinable HTTP worker pool (Audit Fix Q4: zero detached threads, <1s clean shutdown!)
-class HttpWorkerPool {
-public:
-    HttpWorkerPool(int n_workers, ServerContext& sctx) : sctx_(sctx) {
-        workers_.reserve(static_cast<size_t>(n_workers));
-        for (int i = 0; i < n_workers; ++i) {
-            workers_.emplace_back([this]() { worker_loop(); });
-        }
-    }
-
-    ~HttpWorkerPool() { stop(); }
-
-    void enqueue(int fd) {
-        bool overflow = false;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (stopping_) { ::close(fd); return; }
-            if (fds_.size() >= kMaxQueuedConns) overflow = true;
-            else fds_.push_back(fd);
-        }
-        if (overflow) {
-            struct timeval tv{0, 200000};
-            (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            send_error_json(fd, 503, "Server busy: HTTP connection queue full");
-            ::close(fd);
-            return;
-        }
-        cv_.notify_one();
-    }
-
-    void stop() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (stopping_) return;
-            stopping_ = true;
-            while (!fds_.empty()) {
-                ::close(fds_.front());
-                fds_.pop_front();
-            }
-        }
-        cv_.notify_all();
-        for (auto& th : workers_) {
-            if (th.joinable()) th.join();
-        }
-        workers_.clear();
-    }
-
-private:
-    void worker_loop() {
-        while (true) {
-            int fd = -1;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&]() { return stopping_ || !fds_.empty(); });
-                if (stopping_ && fds_.empty()) return;
-                fd = fds_.front();
-                fds_.pop_front();
-            }
-            if (fd >= 0) {
-                try {
-                    handle_connection(fd, sctx_);
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[sybila_server] ERROR: unhandled exception in HTTP worker: %s\n", e.what());
-                    ::close(fd);
-                } catch (...) {
-                    ::close(fd);
-                }
-            }
-        }
-    }
-
-    ServerContext&          sctx_;
-    std::mutex              mu_;
-    std::condition_variable cv_;
-    std::deque<int>         fds_;
-    bool                    stopping_ = false;
-    std::vector<std::thread> workers_;
-};
+void send_server_busy(int fd) {
+    struct timeval tv{0, 200000};
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    send_error_json(fd, 503, "Server busy: HTTP connection queue full");
+}
 
 } // namespace
 
@@ -2273,6 +2371,7 @@ int main(int argc, char** argv) {
     cfg.kernel_backend = sctx.opt.kernel_backend;
     cfg.tp_size        = sctx.opt.tp_size;
     cfg.pp_size        = sctx.opt.pp_size;
+    cfg.dp_size        = sctx.opt.dp_size;
     cfg.ep_size        = sctx.opt.ep_size;
     const int total_ranks = cfg.total_ranks();
     if (!select_safe_default_devices(total_ranks, dev_cnt, sctx.opt.devices, cfg.device_ids, &err)) {
@@ -2306,6 +2405,11 @@ int main(int argc, char** argv) {
     cfg.ngram_spec_k           = sctx.opt.ngram_spec_k;
     cfg.adaptive_prefill_chunk = sctx.opt.adaptive_prefill_chunk;
     cfg.burst_steps            = sctx.opt.burst_steps;
+    cfg.max_loras              = sctx.opt.max_loras;
+    cfg.max_lora_rank          = sctx.opt.max_lora_rank;
+    cfg.initial_loras          = sctx.opt.loras;
+    cfg.lora_dir               = sctx.opt.lora_dir;
+    cfg.lora_merge_path        = sctx.opt.lora_merge_path;
 
     // 4. PRE-ALLOCATE Vision weights + VisionScratch BEFORE engine.init() (Audit Fix Q10!)
     if (sctx.opt.load_vision && sctx.manifest.has_vision) {
@@ -2426,14 +2530,17 @@ int main(int argc, char** argv) {
     }
     g_listen_fd.store(lfd, std::memory_order_release);
 
-    HttpWorkerPool pool(sctx.opt.http_workers, sctx);
+    sybila::http_detail::BoundedSocketWorkerPool pool(
+        sctx.opt.http_workers, kMaxQueuedConns, "sybila_server",
+        [&sctx](int fd) { handle_connection(fd, sctx); },
+        send_server_busy);
     std::fprintf(stderr,
-        "[sybila_server] Listening on %s (preset=%s, family=%s, model=%s, PP=%d, TP=%d, EP=%d, spec_k=%d, sliding_k=%d, ngram=%d, grammar=%s, vision=%s, auth=%s, default_sampling[%s]: temp=%.3f top_p=%.3f top_k=%d min_p=%.4f)\n",
+        "[sybila_server] Listening on %s (preset=%s, family=%s, model=%s, PP=%d, DP=%d, TP=%d, EP=%d, spec_k=%d, sliding_k=%d, ngram=%d, grammar=%s, vision=%s, auth=%s, default_sampling[%s]: temp=%.3f top_p=%.3f top_k=%d min_p=%.4f)\n",
         listen_endpoint.c_str(),
         sctx.opt.preset_name.empty() ? "custom" : sctx.opt.preset_name.c_str(),
         sybila::model_family_name(sctx.manifest.family),
         sctx.opt.served_model_name.c_str(),
-        sctx.opt.pp_size, cfg.tp_size, cfg.ep_size, sctx.engine.config().spec_k,
+        sctx.opt.pp_size, cfg.dp_size, cfg.tp_size, cfg.ep_size, sctx.engine.config().spec_k,
         cfg.enable_sliding_k ? 1 : 0, cfg.enable_ngram_spec ? 1 : 0,
         sctx.vocab_index.is_built() ? "on" : "off",
         sctx.vision.is_loaded() ? "on" : "off",

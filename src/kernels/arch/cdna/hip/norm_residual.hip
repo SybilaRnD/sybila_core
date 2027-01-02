@@ -26,6 +26,7 @@
 
 #include "sybila/ops.h"
 #include "kernels/core/arch_traits.cuh"
+#include "kernels/core/math_safe.cuh"
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
@@ -124,11 +125,11 @@ __device__ __forceinline__ void store_u4_as_u2_lds(uint16_t* dst, uint4 v) {
 }
 
 __device__ __forceinline__ float sigmoid_f32(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return sybila::kernels::core::safe_sigmoid_f32(x);
 }
 
 __device__ __forceinline__ float silu_f32(float x) {
-    return x / (1.0f + expf(-x));
+    return sybila::kernels::core::safe_silu_f32(x);
 }
 
 __device__ __forceinline__ float fast_rcp_nr(float x) {

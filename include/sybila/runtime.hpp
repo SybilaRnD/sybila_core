@@ -303,6 +303,11 @@ struct GpuContext {
     bool is_first_stage(int rank) const noexcept { return stage_of(rank) == 0; }
     bool is_last_stage(int rank) const noexcept { return stage_of(rank) == (pp_size - 1); }
     bool is_pp_enabled() const noexcept { return pp_size > 1; }
+    hipStream_t decode_stream(int rank, bool use_dec = true) const noexcept {
+        return (use_dec && cfg.enable_track_a_cumask && track_a_streams_ready && main_dec_streams[rank])
+            ? main_dec_streams[rank]
+            : main_streams[rank];
+    }
 
     // Initializes PP x TP worker threads (NUMA-pinned spin workers), all-pairs P2P UVA, per-stage
     // Direct-Link xGMI topology, optional Track-A-v2 CU-mask streams, rocBLAS warmup, and arenas.

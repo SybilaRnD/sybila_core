@@ -41,10 +41,6 @@ inline void cpu_pause() noexcept {
 #endif
 }
 
-inline size_t align_up(size_t n, size_t a) noexcept {
-    return (n + a - 1) & ~(a - 1);
-}
-
 // ============================================================================
 // Dynamic librocblas.so.5 Function Table (zero rocBLAS header dependency!)
 // ============================================================================
@@ -1086,7 +1082,8 @@ bool GpuContext::alloc_root_staging_buffers() {
         return cur;
     };
 
-    const size_t bm_bytes       = static_cast<size_t>(max_reqs) * static_cast<size_t>(bm_words) * sizeof(uint32_t);
+    const int bm_rows           = std::max(max_reqs, max_dec_toks);
+    const size_t bm_bytes       = static_cast<size_t>(bm_rows) * static_cast<size_t>(bm_words) * sizeof(uint32_t);
     const size_t off_bm         = plan(bm_bytes);
     const size_t off_bias_ids   = plan(static_cast<size_t>(max_reqs) * static_cast<size_t>(max_logit_bias_per_req) * sizeof(int32_t));
     const size_t off_bias_vals  = plan(static_cast<size_t>(max_reqs) * static_cast<size_t>(max_logit_bias_per_req) * sizeof(float));

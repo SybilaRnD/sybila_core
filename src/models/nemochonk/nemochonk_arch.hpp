@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/weight_sleep.hpp"
 #include "sybila/model_if.hpp"
 #include "sybila/config.hpp"
 #include "sybila/runtime.hpp"
@@ -13,23 +14,6 @@ namespace sybila {
 
 class NemoChonkArch final : public IModelArch {
 public:
-    struct TrackedWeightBuf {
-        void* (*get)(void* slot) = nullptr;
-        void  (*set)(void* slot, void* p) = nullptr;
-        void*  slot  = nullptr;
-        size_t bytes = 0;
-
-        template <typename T>
-        static TrackedWeightBuf make(T*& field, size_t nbytes) noexcept {
-            TrackedWeightBuf rec;
-            rec.get = [](void* s) -> void* { return static_cast<void*>(*static_cast<T**>(s)); };
-            rec.set = [](void* s, void* p) { *static_cast<T**>(s) = static_cast<T*>(p); };
-            rec.slot  = static_cast<void*>(&field);
-            rec.bytes = nbytes;
-            return rec;
-        }
-    };
-
     NemoChonkArch();
     ~NemoChonkArch() override;
 
@@ -53,7 +37,7 @@ public:
     void free_resources(GpuContext& ctx) override;
     bool sleep_weights(GpuContext& ctx, int level) override;
     bool wake_weights(GpuContext& ctx, SafetensorsIndex* ckpt_for_l2 = nullptr) override;
-    bool weights_sleeping() const noexcept override { return sleep_level_ != 0; }
+    bool weights_sleeping() const noexcept override { return sleep_mgr_.is_sleeping(); }
 
     int32_t* block_table_dev(int rank) const override;
     int32_t* committed_slot_dev(int rank) const override;
@@ -252,10 +236,21 @@ private:
         void*    mtp_concat_local      = nullptr;
     };
 
+    template <typename Fn>
+    void for_each_kv_pool(int rank, Fn&& fn) const {
+        const auto& st = states_[rank];
+        for (int d = 0; d < kNemoChonkNumDsaLayers; ++d) {
+            fn(st.dsa_kv_cache[d], st.target_kv_blk_bytes);
+            fn(st.dsa_idx_k_cache[d], st.idx_blk_bytes);
+        }
+        fn(st.mtp_kv_cache, st.mtp_kv_blk_bytes);
+        fn(st.mtp_idx_k_cache, st.idx_blk_bytes);
+    }
+
     void free_weights(GpuContext& ctx);
-    void carve_arch_arena(const EngineConfig& cfg, const ModelManifest& m,
-                          void* base, int max_toks, int max_dec_toks,
-                          RankArchArena& out) const;
+    size_t carve_arch_arena(const EngineConfig& cfg, const ModelManifest& m,
+                            void* base, int max_toks, int max_dec_toks,
+                            RankArchArena& out) const;
 
     void run_routed_moe_trunk(GpuContext& ctx, int rank, const LatentMoeWeights& moe,
                               const void* shortcut_in_bf16, int num_tokens, hipStream_t s);
@@ -265,24 +260,23 @@ private:
                           void* kv_cache, void* idx_k_cache, const void* x_in_bf16,
                           const int64_t* positions_dev, const int64_t* kv_slots_dev,
                           const int32_t* tok_req_slot_dev, int num_tokens, int max_ctx_len,
-                          bool is_prefill, int kv_fp8, int idx_fp8, hipStream_t s);
+                          bool is_prefill, int kv_fp8, int idx_fp8, hipStream_t s,
+                          int layer_idx = -1, const LoraRuntimeView* lora = nullptr);
     void run_lm_head_rank(GpuContext& ctx, int rank, const void* x_lm_bf16,
                           int lm_rows, bool output_full_logits, int32_t* preds_out_dev,
                           bool is_draft_mtp, hipStream_t s);
 
-    ModelCapabilities             caps_{};
-    int                           tp_size_     = 0;
-    int                           pp_size_     = 1;
-    int                           ep_size_     = 1;
-    int                           total_ranks_    = 0;
-    int                           sleep_level_    = 0;
-    bool                          weights_loaded_ = false;
-    bool                          spec_loaded_    = false;
-    RankWeights                   weights_[kMaxTp];
-    RankStates                    states_[kMaxTp];
-    RankArchArena                 arch_arena_[kMaxTp];
-    std::vector<TrackedWeightBuf> weight_slots_[kMaxTp];
-    std::vector<uint8_t>          host_weight_slab_[kMaxTp];
+    ModelCapabilities                 caps_{};
+    int                               tp_size_        = 0;
+    int                               pp_size_        = 1;
+    int                               ep_size_        = 1;
+    int                               total_ranks_    = 0;
+    bool                              weights_loaded_ = false;
+    bool                              spec_loaded_    = false;
+    RankWeights                       weights_[kMaxTp];
+    RankStates                        states_[kMaxTp];
+    RankArchArena                     arch_arena_[kMaxTp];
+    models_common::WeightSleepManager sleep_mgr_;
 };
 
 } // namespace sybila
