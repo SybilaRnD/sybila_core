@@ -7,8 +7,10 @@
 
 #define SYBILA_SAMPLING_DETAIL_NS     sybila_cdna_sampling
 #define SYBILA_SAMPLING_EXPORT_NS     cdna
+#define SYBILA_CDNA_SAMPLING          1
 #define SYBILA_SAMPLING_PUBLISH_FENCE() asm volatile("s_waitcnt vmcnt(0)" ::: "memory")
 #include "kernels/core/detail/sampling_mtp_impl.cuh"
 #undef SYBILA_SAMPLING_PUBLISH_FENCE
+#undef SYBILA_CDNA_SAMPLING
 #undef SYBILA_SAMPLING_EXPORT_NS
 #undef SYBILA_SAMPLING_DETAIL_NS

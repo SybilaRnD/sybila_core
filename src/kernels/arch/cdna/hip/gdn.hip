@@ -212,18 +212,17 @@ void gdn_fused_conv_delta_v4_kernel(
     const bool owns_qk_write = (vt == 0) && ((hv % v_per_k) == 0);
     const int v_col          = vt * 4 + v_sub;
 
-    const int q_ch0 = hk * 128 + lane;
-    const int q_ch1 = hk * 128 + lane + 64;
-    const int k_ch0 = kd_l + hk * 128 + lane;
-    const int k_ch1 = kd_l + hk * 128 + lane + 64;
+    const int d2    = lane * 2; // adjacent pair [d2, d2+1] -> coalesced uint32_t Q/K & conv_state!
+    const int q_ch2 = hk * 128 + d2;
+    const int k_ch2 = kd_l + hk * 128 + d2;
     const int v_ch  = 2 * kd_l + hv * 128 + v_col;
     const int a_col = 2 * kd_l + 2 * vd_l + hv;
     const int b_col = 2 * kd_l + 2 * vd_l + v_heads_local + hv;
 
-    const uint2 wq0 = conv1d_w_u2[q_ch0];
-    const uint2 wq1 = conv1d_w_u2[q_ch1];
-    const uint2 wk0 = conv1d_w_u2[k_ch0];
-    const uint2 wk1 = conv1d_w_u2[k_ch1];
+    const uint2 wq0 = conv1d_w_u2[q_ch2];
+    const uint2 wq1 = conv1d_w_u2[q_ch2 + 1];
+    const uint2 wk0 = conv1d_w_u2[k_ch2];
+    const uint2 wk1 = conv1d_w_u2[k_ch2 + 1];
     const uint2 wv  = (k_sub == 0) ? conv1d_w_u2[v_ch] : make_uint2(0u, 0u);
 
     const float neg_exp_a = neg_exp_A_f32[hv];
@@ -262,14 +261,17 @@ void gdn_fused_conv_delta_v4_kernel(
         sb[0] = sb_v.x; sb[1] = sb_v.y; sb[2] = sb_v.z; sb[3] = sb_v.w;
 
         const uint16_t* c_in = conv_state_pool + c_req_base + int64_t(base_slot) * c_slot_stride;
-        const int q0_off = q_ch0 * 3, q1_off = q_ch1 * 3;
-        const int k0_off = k_ch0 * 3, k1_off = k_ch1 * 3;
-        cq_t0 = uint32_t(c_in[q0_off + 0]) | (uint32_t(c_in[q1_off + 0]) << 16);
-        cq_t1 = uint32_t(c_in[q0_off + 1]) | (uint32_t(c_in[q1_off + 1]) << 16);
-        cq_t2 = uint32_t(c_in[q0_off + 2]) | (uint32_t(c_in[q1_off + 2]) << 16);
-        ck_t0 = uint32_t(c_in[k0_off + 0]) | (uint32_t(c_in[k1_off + 0]) << 16);
-        ck_t1 = uint32_t(c_in[k0_off + 1]) | (uint32_t(c_in[k1_off + 1]) << 16);
-        ck_t2 = uint32_t(c_in[k0_off + 2]) | (uint32_t(c_in[k1_off + 2]) << 16);
+        // Coalesced 3 x uint32_t (12 contiguous bytes = 6 BF16 taps for [d2, d2+1]) + v_perm_b32 unpack!
+        const uint32_t* qp = reinterpret_cast<const uint32_t*>(c_in + int64_t(q_ch2) * 3);
+        const uint32_t* kp = reinterpret_cast<const uint32_t*>(c_in + int64_t(k_ch2) * 3);
+        const uint32_t qp0 = qp[0], qp1 = qp[1], qp2 = qp[2];
+        const uint32_t kp0 = kp[0], kp1 = kp[1], kp2 = kp[2];
+        cq_t0 = __builtin_amdgcn_perm(qp1, qp0, 0x07060100u);
+        cq_t1 = __builtin_amdgcn_perm(qp2, qp0, 0x05040302u);
+        cq_t2 = __builtin_amdgcn_perm(qp2, qp1, 0x07060100u);
+        ck_t0 = __builtin_amdgcn_perm(kp1, kp0, 0x07060100u);
+        ck_t1 = __builtin_amdgcn_perm(kp2, kp0, 0x05040302u);
+        ck_t2 = __builtin_amdgcn_perm(kp2, kp1, 0x07060100u);
         if (k_sub == 0) {
             const int v_off = v_ch * 3;
             cv_0 = c_in[v_off + 0]; cv_1 = c_in[v_off + 1]; cv_2 = c_in[v_off + 2];
@@ -282,8 +284,8 @@ void gdn_fused_conv_delta_v4_kernel(
         const int tok = tok_start + j;
         const uint16_t* row = qkvz_ab_bf16 + int64_t(tok) * in_proj_rows;
 
-        const uint32_t xq_cur = uint32_t(row[q_ch0]) | (uint32_t(row[q_ch1]) << 16);
-        const uint32_t xk_cur = uint32_t(row[k_ch0]) | (uint32_t(row[k_ch1]) << 16);
+        const uint32_t xq_cur = *reinterpret_cast<const uint32_t*>(row + q_ch2);
+        const uint32_t xk_cur = *reinterpret_cast<const uint32_t*>(row + k_ch2);
         const float a_f32     = bf16_to_f32(row[a_col]);
         const float b_f32     = bf16_to_f32(row[b_col]);
 
@@ -309,10 +311,8 @@ void gdn_fused_conv_delta_v4_kernel(
         const float log_g = fmaxf(neg_exp_a * fast_softplus(a_f32 + dt_b), -104.0f);
         const float decay = fast_expf(log_g);
 
-        s_q[lane]      = q0 * q_inv;
-        s_q[lane + 64] = q1 * q_inv;
-        s_k[lane]      = k0 * k_inv;
-        s_k[lane + 64] = k1 * k_inv;
+        reinterpret_cast<float2*>(s_q)[lane] = make_float2(q0 * q_inv, q1 * q_inv);
+        reinterpret_cast<float2*>(s_k)[lane] = make_float2(k0 * k_inv, k1 * k_inv);
         __builtin_amdgcn_wave_barrier();
 
         const float4 ka   = s_k_f4[k_sub];
@@ -374,20 +374,14 @@ void gdn_fused_conv_delta_v4_kernel(
 
             uint16_t* c_out = conv_state_pool + c_req_base + int64_t(dst_slot) * c_slot_stride;
             if (owns_qk_write) {
-                const int q0_off = q_ch0 * 3, q1_off = q_ch1 * 3;
-                const int k0_off = k_ch0 * 3, k1_off = k_ch1 * 3;
-                c_out[q0_off + 0] = uint16_t(cq_t0 & 0xFFFFu);
-                c_out[q0_off + 1] = uint16_t(cq_t1 & 0xFFFFu);
-                c_out[q0_off + 2] = uint16_t(cq_t2 & 0xFFFFu);
-                c_out[q1_off + 0] = uint16_t(cq_t0 >> 16);
-                c_out[q1_off + 1] = uint16_t(cq_t1 >> 16);
-                c_out[q1_off + 2] = uint16_t(cq_t2 >> 16);
-                c_out[k0_off + 0] = uint16_t(ck_t0 & 0xFFFFu);
-                c_out[k0_off + 1] = uint16_t(ck_t1 & 0xFFFFu);
-                c_out[k0_off + 2] = uint16_t(ck_t2 & 0xFFFFu);
-                c_out[k1_off + 0] = uint16_t(ck_t0 >> 16);
-                c_out[k1_off + 1] = uint16_t(ck_t1 >> 16);
-                c_out[k1_off + 2] = uint16_t(ck_t2 >> 16);
+                uint32_t* qd = reinterpret_cast<uint32_t*>(c_out + int64_t(q_ch2) * 3);
+                uint32_t* kd = reinterpret_cast<uint32_t*>(c_out + int64_t(k_ch2) * 3);
+                qd[0] = __builtin_amdgcn_perm(cq_t1, cq_t0, 0x05040100u);
+                qd[1] = __builtin_amdgcn_perm(cq_t0, cq_t2, 0x07060100u);
+                qd[2] = __builtin_amdgcn_perm(cq_t2, cq_t1, 0x07060302u);
+                kd[0] = __builtin_amdgcn_perm(ck_t1, ck_t0, 0x05040100u);
+                kd[1] = __builtin_amdgcn_perm(ck_t0, ck_t2, 0x07060100u);
+                kd[2] = __builtin_amdgcn_perm(ck_t2, ck_t1, 0x07060302u);
             }
             if (k_sub == 0) {
                 const int v_off = v_ch * 3;
@@ -405,20 +399,14 @@ void gdn_fused_conv_delta_v4_kernel(
 
         uint16_t* c_out = conv_state_pool + c_req_base + int64_t(dst_slot) * c_slot_stride;
         if (owns_qk_write) {
-            const int q0_off = q_ch0 * 3, q1_off = q_ch1 * 3;
-            const int k0_off = k_ch0 * 3, k1_off = k_ch1 * 3;
-            c_out[q0_off + 0] = uint16_t(cq_t0 & 0xFFFFu);
-            c_out[q0_off + 1] = uint16_t(cq_t1 & 0xFFFFu);
-            c_out[q0_off + 2] = uint16_t(cq_t2 & 0xFFFFu);
-            c_out[q1_off + 0] = uint16_t(cq_t0 >> 16);
-            c_out[q1_off + 1] = uint16_t(cq_t1 >> 16);
-            c_out[q1_off + 2] = uint16_t(cq_t2 >> 16);
-            c_out[k0_off + 0] = uint16_t(ck_t0 & 0xFFFFu);
-            c_out[k0_off + 1] = uint16_t(ck_t1 & 0xFFFFu);
-            c_out[k0_off + 2] = uint16_t(ck_t2 & 0xFFFFu);
-            c_out[k1_off + 0] = uint16_t(ck_t0 >> 16);
-            c_out[k1_off + 1] = uint16_t(ck_t1 >> 16);
-            c_out[k1_off + 2] = uint16_t(ck_t2 >> 16);
+            uint32_t* qd = reinterpret_cast<uint32_t*>(c_out + int64_t(q_ch2) * 3);
+            uint32_t* kd = reinterpret_cast<uint32_t*>(c_out + int64_t(k_ch2) * 3);
+            qd[0] = __builtin_amdgcn_perm(cq_t1, cq_t0, 0x05040100u);
+            qd[1] = __builtin_amdgcn_perm(cq_t0, cq_t2, 0x07060100u);
+            qd[2] = __builtin_amdgcn_perm(cq_t2, cq_t1, 0x07060302u);
+            kd[0] = __builtin_amdgcn_perm(ck_t1, ck_t0, 0x05040100u);
+            kd[1] = __builtin_amdgcn_perm(ck_t0, ck_t2, 0x07060100u);
+            kd[2] = __builtin_amdgcn_perm(ck_t2, ck_t1, 0x07060302u);
         }
         if (k_sub == 0) {
             const int v_off = v_ch * 3;
@@ -622,10 +610,10 @@ void gdn_wy_s1_prep_v4_kernel(
             const uint32_t t0 = load_tap2(seq_len - 3, ch);
             const uint32_t t1 = load_tap2(seq_len - 2, ch);
             const uint32_t t2 = load_tap2(seq_len - 1, ch);
-            const int64_t off0 = int64_t(ch) * 3;
-            const int64_t off1 = int64_t(ch + 1) * 3;
-            c_out[off0 + 0] = uint16_t(t0 & 0xFFFFu); c_out[off0 + 1] = uint16_t(t1 & 0xFFFFu); c_out[off0 + 2] = uint16_t(t2 & 0xFFFFu);
-            c_out[off1 + 0] = uint16_t(t0 >> 16);     c_out[off1 + 1] = uint16_t(t1 >> 16);     c_out[off1 + 2] = uint16_t(t2 >> 16);
+            uint32_t* dst32 = reinterpret_cast<uint32_t*>(c_out + int64_t(ch) * 3);
+            dst32[0] = __builtin_amdgcn_perm(t1, t0, 0x05040100u);
+            dst32[1] = __builtin_amdgcn_perm(t0, t2, 0x07060100u);
+            dst32[2] = __builtin_amdgcn_perm(t2, t1, 0x07060302u);
         };
         store_final2(v_ch);
         if (owns_qk) {
@@ -777,76 +765,63 @@ void gdn_wy_s2_solve_v4_kernel(
     __syncthreads();
 
     // Step 2: 2 off-diagonal 16x16 blocks (T10 = -D1 * A10 * D0, T32 = -D3 * A32 * D2)
-    // Wave 0,1 -> block (1,0); Wave 2,3 -> block (3,2)
-    {
-        const int pair = wave >> 1; // 0 -> (1,0), 1 -> (3,2)
-        const int sub  = wave & 1;  // 0 -> rows 0..7, 1 -> rows 8..15
-        const int r_base = pair * 32 + 16;
-        const int c_base = pair * 32;
-        const int r_l = sub * 8 + (lane >> 4); // 0..15? Wait: 64/16 = 4 rows/wave -> 2 passes of 4!
-        const int c_l = lane & 15;
-        // First compute tmp = A_ij * D_j into s_aux.tmp32[pair*16 + r][c]
+    // Exact FP32 MFMA (v_mfma_f32_16x16x4f32, matching gdp.hip)!
+    if (wave == 0 || wave == 1) {
+        const int row_b = (wave == 0) ? 16 : 48;
+        const int col_b = (wave == 0) ? 0  : 32;
+        f32x4_t m = {0,0,0,0};
         #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int rr = sub * 8 + p * 4 + (lane >> 4);
-            float sum = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < 16; ++k) {
-                sum = fmaf(s_main.T[r_base + rr][c_base + k], s_main.T[c_base + k][c_base + c_l], sum);
-            }
-            s_aux.tmp32[pair * 16 + rr][c_l] = sum;
+        for (int ks = 0; ks < 16; ks += 4) {
+            m = __builtin_amdgcn_mfma_f32_16x16x4f32(
+                s_main.T[row_b + lcol][col_b + ks + lgrp],
+                s_main.T[col_b + ks + lgrp][col_b + lcol], m, 0, 0, 0);
         }
-        (void)r_l;
+        const int dst_r = (wave == 0) ? 0 : 16;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) s_aux.tmp32[dst_r + lgrp * 4 + r][lcol] = m[r];
     }
     __syncthreads();
-    {
-        const int pair = wave >> 1;
-        const int sub  = wave & 1;
-        const int r_base = pair * 32 + 16;
-        const int c_base = pair * 32;
-        const int c_l = lane & 15;
+    if (wave == 0 || wave == 1) {
+        const int row_b = (wave == 0) ? 16 : 48;
+        const int col_b = (wave == 0) ? 0  : 32;
+        const int src_r = (wave == 0) ? 0  : 16;
+        f32x4_t t = {0,0,0,0};
         #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int rr = sub * 8 + p * 4 + (lane >> 4);
-            float sum = 0.0f;
-            for (int k = 0; k <= rr; ++k) {
-                sum = fmaf(s_main.T[r_base + rr][r_base + k], s_aux.tmp32[pair * 16 + k][c_l], sum);
-            }
-            s_main.T[r_base + rr][c_base + c_l] = -sum;
+        for (int ks = 0; ks < 16; ks += 4) {
+            t = __builtin_amdgcn_mfma_f32_16x16x4f32(
+                s_main.T[row_b + lcol][row_b + ks + lgrp],
+                s_aux.tmp32[src_r + ks + lgrp][lcol], t, 0, 0, 0);
         }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) s_main.T[row_b + lgrp * 4 + r][col_b + lcol] = -t[r];
     }
     __syncthreads();
 
-    // Step 3: 32x32 bottom-left Schur block: T_BL = -D_B * A_BL * D_T
-    // First tmp32[32][32] = A_BL[32x32] * D_T[32x32] (4 waves -> 8 rows/wave, 32 cols -> 2x16!)
+    // Step 3: 32x32 bottom-left Schur block: T_BL = -D_B * A_BL * D_T (exact FP32 MFMA across 4 waves!)
     {
-        const int c_l = lane & 31; // 0..31
-        const int r_s = lane >> 5; // 0..1
+        const int br = wave >> 1, bc = wave & 1;
+        f32x4_t m = {0,0,0,0};
         #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int rr = wave * 8 + p * 2 + r_s;
-            float sum = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < 32; ++k) {
-                sum = fmaf(s_main.T[32 + rr][k], s_main.T[k][c_l], sum);
-            }
-            s_aux.tmp32[rr][c_l] = sum;
+        for (int ks = 0; ks < 32; ks += 4) {
+            m = __builtin_amdgcn_mfma_f32_16x16x4f32(
+                s_main.T[32 + br * 16 + lcol][ks + lgrp],
+                s_main.T[ks + lgrp][bc * 16 + lcol], m, 0, 0, 0);
         }
-    }
-    __syncthreads();
-    {
-        const int c_l = lane & 31;
-        const int r_s = lane >> 5;
         #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int rr = wave * 8 + p * 2 + r_s;
-            float sum = 0.0f;
-            for (int k = 0; k <= rr; ++k) {
-                sum = fmaf(s_main.T[32 + rr][32 + k], s_aux.tmp32[k][c_l], sum);
-            }
-            s_main.T[32 + rr][c_l] = -sum;
+        for (int r = 0; r < 4; ++r) s_aux.tmp32[br * 16 + lgrp * 4 + r][bc * 16 + lcol] = m[r];
+        __syncthreads();
+
+        f32x4_t t = {0,0,0,0};
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 4) {
+            t = __builtin_amdgcn_mfma_f32_16x16x4f32(
+                s_main.T[32 + br * 16 + lcol][32 + ks + lgrp],
+                s_aux.tmp32[ks + lgrp][bc * 16 + lcol], t, 0, 0, 0);
         }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) s_main.T[32 + br * 16 + lgrp * 4 + r][bc * 16 + lcol] = -t[r];
     }
+    if (tid < 64) s_g[tid] = s_beta[tid] * fast_expf(s_g[tid]);
     __syncthreads();
 
     // Convert exact FP32 s_main.T -> BF16 s_aux.t_bf16[64][68]
@@ -858,14 +833,14 @@ void gdn_wy_s2_solve_v4_kernel(
 
     const int k_end = (wave + 1) * 16;
 
-    // W = T @ diag(beta * exp(g)) @ K  (2 passes of 64 cols)
+    // W = T @ diag(beta * exp(g)) @ K  (2 passes of 64 cols, coalesced uint4 stores via LDS staging!)
     #pragma unroll
     for (int d_blk = 0; d_blk < 128; d_blk += 64) {
         const int r0 = tid >> 3, c8 = (tid & 7) * 8;
         #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const int rr = p * 32 + r0;
-            const float sc = s_beta[rr] * fast_expf(s_g[rr]);
+            const float sc = s_g[rr];
             const uint4 kv = *reinterpret_cast<const uint4*>(&K_c[rr * 128 + d_blk + c8]);
             s_main.tile_T[c8 + 0][rr] = f32_to_bf16_fast(bf16_lo_to_f32(kv.x) * sc);
             s_main.tile_T[c8 + 1][rr] = f32_to_bf16_fast(bf16_hi_to_f32(kv.x) * sc);
@@ -890,18 +865,27 @@ void gdn_wy_s2_solve_v4_kernel(
             w2 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b2, w2, 0,0,0);
             w3 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b3, w3, 0,0,0);
         }
+        __syncthreads();
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int out_row = wave*16 + lgrp*4 + r;
-            W_c[out_row*128 + d_blk +  0 + lcol] = f32_to_bf16_fast(w0[r]);
-            W_c[out_row*128 + d_blk + 16 + lcol] = f32_to_bf16_fast(w1[r]);
-            W_c[out_row*128 + d_blk + 32 + lcol] = f32_to_bf16_fast(w2[r]);
-            W_c[out_row*128 + d_blk + 48 + lcol] = f32_to_bf16_fast(w3[r]);
+            s_main.tile_T[out_row][ 0 + lcol] = f32_to_bf16_fast(w0[r]);
+            s_main.tile_T[out_row][16 + lcol] = f32_to_bf16_fast(w1[r]);
+            s_main.tile_T[out_row][32 + lcol] = f32_to_bf16_fast(w2[r]);
+            s_main.tile_T[out_row][48 + lcol] = f32_to_bf16_fast(w3[r]);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int rr = p * 32 + r0;
+            const uint2 lo = *reinterpret_cast<const uint2*>(&s_main.tile_T[rr][c8 + 0]);
+            const uint2 hi = *reinterpret_cast<const uint2*>(&s_main.tile_T[rr][c8 + 4]);
+            *reinterpret_cast<uint4*>(&W_c[rr * 128 + d_blk + c8]) = make_uint4(lo.x, lo.y, hi.x, hi.y);
         }
         __syncthreads();
     }
 
-    // U = T @ diag(beta) @ V  (in-place into V_c)
+    // U = T @ diag(beta) @ V  (in-place into V_c, coalesced uint4 stores via LDS staging!)
     #pragma unroll
     for (int d_blk = 0; d_blk < 128; d_blk += 64) {
         const int r0 = tid >> 3, c8 = (tid & 7) * 8;
@@ -933,13 +917,22 @@ void gdn_wy_s2_solve_v4_kernel(
             u2 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b2, u2, 0,0,0);
             u3 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b3, u3, 0,0,0);
         }
+        __syncthreads();
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int out_row = wave*16 + lgrp*4 + r;
-            V_c[out_row*128 + d_blk +  0 + lcol] = f32_to_bf16_fast(u0[r]);
-            V_c[out_row*128 + d_blk + 16 + lcol] = f32_to_bf16_fast(u1[r]);
-            V_c[out_row*128 + d_blk + 32 + lcol] = f32_to_bf16_fast(u2[r]);
-            V_c[out_row*128 + d_blk + 48 + lcol] = f32_to_bf16_fast(u3[r]);
+            s_main.tile_T[out_row][ 0 + lcol] = f32_to_bf16_fast(u0[r]);
+            s_main.tile_T[out_row][16 + lcol] = f32_to_bf16_fast(u1[r]);
+            s_main.tile_T[out_row][32 + lcol] = f32_to_bf16_fast(u2[r]);
+            s_main.tile_T[out_row][48 + lcol] = f32_to_bf16_fast(u3[r]);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int rr = p * 32 + r0;
+            const uint2 lo = *reinterpret_cast<const uint2*>(&s_main.tile_T[rr][c8 + 0]);
+            const uint2 hi = *reinterpret_cast<const uint2*>(&s_main.tile_T[rr][c8 + 4]);
+            *reinterpret_cast<uint4*>(&V_c[rr * 128 + d_blk + c8]) = make_uint4(lo.x, lo.y, hi.x, hi.y);
         }
         __syncthreads();
     }
@@ -1311,6 +1304,7 @@ void gdn_wy_s4_fused_out_v4_128w_kernel(
     }
     __syncthreads();
 
+    const bool out_u4_ok = ((reinterpret_cast<uintptr_t>(core_out_bf16) & 15u) == 0u);
     const int k_end = (wave + 1) * 16;
     for (int ks = 0; ks < k_end; ks += 16) {
         bf16x4_t a  = __builtin_bit_cast(bf16x4_t, *reinterpret_cast<const uint2*>(&s_QK[wave * 16 + lcol][ks + lgrp * 4]));
@@ -1323,15 +1317,34 @@ void gdn_wy_s4_fused_out_v4_128w_kernel(
         o2 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b2, o2, 0, 0, 0);
         o3 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b3, o3, 0, 0, 0);
     }
+    __syncthreads();
+
+    // Stage BF16 half 0 through s_buf.v_T[64][68] -> coalesced 16B uint4 global stores!
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        const int tok = c * 64 + wave * 16 + lgrp * 4 + r;
+        const int local_row = wave * 16 + lgrp * 4 + r;
+        s_buf.v_T[local_row][ 0 + lcol] = f32_to_bf16_rne(o0[r]);
+        s_buf.v_T[local_row][16 + lcol] = f32_to_bf16_rne(o1[r]);
+        s_buf.v_T[local_row][32 + lcol] = f32_to_bf16_rne(o2[r]);
+        s_buf.v_T[local_row][48 + lcol] = f32_to_bf16_rne(o3[r]);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int rr  = p * 32 + r0;
+        const int tok = c * 64 + rr;
         if (tok < seq_len) {
-            const int64_t out_idx = int64_t(tok) * vd_l + int64_t(hv) * 128;
-            core_out_bf16[out_idx +  0 + lcol] = f32_to_bf16_rne(o0[r]);
-            core_out_bf16[out_idx + 16 + lcol] = f32_to_bf16_rne(o1[r]);
-            core_out_bf16[out_idx + 32 + lcol] = f32_to_bf16_rne(o2[r]);
-            core_out_bf16[out_idx + 48 + lcol] = f32_to_bf16_rne(o3[r]);
+            const uint2 lo = *reinterpret_cast<const uint2*>(&s_buf.v_T[rr][c8 + 0]);
+            const uint2 hi = *reinterpret_cast<const uint2*>(&s_buf.v_T[rr][c8 + 4]);
+            uint16_t* dst = core_out_bf16 + int64_t(tok) * vd_l + int64_t(hv) * 128 + c8;
+            if (out_u4_ok) {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            } else {
+                const uint4 ov = make_uint4(lo.x, lo.y, hi.x, hi.y);
+                const uint16_t* oh = reinterpret_cast<const uint16_t*>(&ov);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) dst[i] = oh[i];
+            }
         }
     }
     __syncthreads();
@@ -1359,15 +1372,34 @@ void gdn_wy_s4_fused_out_v4_128w_kernel(
         o6 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b2, o6, 0, 0, 0);
         o7 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b3, o7, 0, 0, 0);
     }
+    __syncthreads();
+
+    // Stage BF16 half 1 through s_buf.v_T[64][68] -> coalesced 16B uint4 global stores!
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        const int tok = c * 64 + wave * 16 + lgrp * 4 + r;
+        const int local_row = wave * 16 + lgrp * 4 + r;
+        s_buf.v_T[local_row][ 0 + lcol] = f32_to_bf16_rne(o4[r]);
+        s_buf.v_T[local_row][16 + lcol] = f32_to_bf16_rne(o5[r]);
+        s_buf.v_T[local_row][32 + lcol] = f32_to_bf16_rne(o6[r]);
+        s_buf.v_T[local_row][48 + lcol] = f32_to_bf16_rne(o7[r]);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int rr  = p * 32 + r0;
+        const int tok = c * 64 + rr;
         if (tok < seq_len) {
-            const int64_t out_idx = int64_t(tok) * vd_l + int64_t(hv) * 128 + 64;
-            core_out_bf16[out_idx +  0 + lcol] = f32_to_bf16_rne(o4[r]);
-            core_out_bf16[out_idx + 16 + lcol] = f32_to_bf16_rne(o5[r]);
-            core_out_bf16[out_idx + 32 + lcol] = f32_to_bf16_rne(o6[r]);
-            core_out_bf16[out_idx + 48 + lcol] = f32_to_bf16_rne(o7[r]);
+            const uint2 lo = *reinterpret_cast<const uint2*>(&s_buf.v_T[rr][c8 + 0]);
+            const uint2 hi = *reinterpret_cast<const uint2*>(&s_buf.v_T[rr][c8 + 4]);
+            uint16_t* dst = core_out_bf16 + int64_t(tok) * vd_l + int64_t(hv) * 128 + 64 + c8;
+            if (out_u4_ok) {
+                *reinterpret_cast<uint4*>(dst) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            } else {
+                const uint4 ov = make_uint4(lo.x, lo.y, hi.x, hi.y);
+                const uint16_t* oh = reinterpret_cast<const uint16_t*>(&ov);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) dst[i] = oh[i];
+            }
         }
     }
 }

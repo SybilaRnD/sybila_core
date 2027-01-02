@@ -35,14 +35,35 @@ __device__ __forceinline__ float silu_f32(float x) {
     return core::safe_silu_f32(x);
 }
 
+__device__ __forceinline__ float readlane_f32(float v, int src_lane) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), src_lane));
+}
+
 __device__ __forceinline__ float warp_sum_f32(float v) {
-    v += __shfl_xor(v, 32, 64);
-    v += __shfl_xor(v, 16, 64);
-    v += __shfl_xor(v, 8, 64);
-    v += __shfl_xor(v, 4, 64);
-    v += __shfl_xor(v, 2, 64);
-    v += __shfl_xor(v, 1, 64);
-    return v;
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x0B1, 0xF, 0xF, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x04E, 0xF, 0xF, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x141, 0xF, 0xF, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x140, 0xF, 0xF, true));
+    return (readlane_f32(v, 0) + readlane_f32(v, 16)) +
+           (readlane_f32(v, 32) + readlane_f32(v, 48));
+}
+
+static inline int32_t query_device_cu_count() noexcept {
+    static int32_t s_cu_cache[64] = {};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void)hipGetLastError();
+        return 64;
+    }
+    int32_t cus = __atomic_load_n(&s_cu_cache[dev], __ATOMIC_RELAXED);
+    if (cus > 0) return cus;
+    int val = 0;
+    if (hipDeviceGetAttribute(&val, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && val > 0) {
+        __atomic_store_n(&s_cu_cache[dev], static_cast<int32_t>(val), __ATOMIC_RELAXED);
+        return static_cast<int32_t>(val);
+    }
+    (void)hipGetLastError();
+    return 64;
 }
 
 __device__ __forceinline__ float block_sum_256(float v, float* s_wave) {
@@ -253,8 +274,91 @@ void ple_hash_gather_varlen_kernel(
 // ============================================================================
 // 2. Fused PLE Gate + Dilated Causal Conv1d (k=4, d=3, state_len=9, SiLU)
 //    + Residual Add to h + Optional Next L1 Grouped Gemma RMSNorm
-//    Grid: dim3(num_reqs, 4), Block: dim3(256)
+//    Grid: dim3(num_reqs, 4, nwork), Block: dim3(256)
+//    - Decode (prefill_mode == 0): nwork=1 serial across qlen_uniform (1..4).
+//    - Prefill (prefill_mode in {1, 2}): parallel across tokens L via dynamic
+//      cu_count-scaled nwork with exact 9-token causal halo warmup -> bit-exact
+//      equivalence with serial for ALL L >= 1 (L=1, L=2..3, L>=4)!
 // ============================================================================
+__device__ __forceinline__ void ple_compute_gvn_token(
+    const uint16_t* __restrict__ kv_proj_bf16,
+    const uint16_t* __restrict__ h_in_bf16,
+    int32_t                      tok,
+    int                          c_base,
+    int                          d_base,
+    const uint16_t*              w_nk_h,
+    const uint16_t*              w_nq_h,
+    const uint16_t*              w_nc_h,
+    int                          wave,
+    int                          lane,
+    float*                       s_wave0,
+    float*                       s_wave1,
+    float                        hif[8],
+    float                        gv[8],
+    uint16_t                     gvn_b[8]
+) {
+    constexpr float kInvSqrt2048 = 0.02209708691207961f;
+
+    const uint4 key_u4 = reinterpret_cast<const uint4*>(kv_proj_bf16 + int64_t(tok) * 10240 + c_base)[0];
+    const uint4 val_u4 = reinterpret_cast<const uint4*>(kv_proj_bf16 + int64_t(tok) * 10240 + 8192 + d_base)[0];
+    const uint4 hin_u4 = reinterpret_cast<const uint4*>(h_in_bf16 + int64_t(tok) * 8192 + c_base)[0];
+
+    const uint16_t* kh  = reinterpret_cast<const uint16_t*>(&key_u4);
+    const uint16_t* vh  = reinterpret_cast<const uint16_t*>(&val_u4);
+    const uint16_t* hih = reinterpret_cast<const uint16_t*>(&hin_u4);
+
+    float kf[8], vf[8];
+    float sq_k = 0.0f;
+    float sq_q = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        kf[i]  = bf16_to_f32(kh[i]);
+        vf[i]  = bf16_to_f32(vh[i]);
+        hif[i] = bf16_to_f32(hih[i]);
+        sq_k += kf[i] * kf[i];
+        sq_q += hif[i] * hif[i];
+    }
+
+    const float wk = warp_sum_f32(sq_k);
+    const float wq = warp_sum_f32(sq_q);
+    if (lane == 0) {
+        s_wave0[wave] = wk;
+        s_wave1[wave] = wq;
+    }
+    __syncthreads();
+    const float tot_sq_k = (s_wave0[0] + s_wave0[1]) + (s_wave0[2] + s_wave0[3]);
+    const float tot_sq_q = (s_wave1[0] + s_wave1[1]) + (s_wave1[2] + s_wave1[3]);
+    __syncthreads();
+    const float inv_k = rsqrtf(tot_sq_k * (1.0f / 2048.0f) + 1.0e-6f);
+    const float inv_q = rsqrtf(tot_sq_q * (1.0f / 2048.0f) + 1.0e-6f);
+
+    float local_dot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float kn = bf16_to_f32(f32_to_bf16_rne((kf[i] * inv_k) * (1.0f + bf16_to_f32(w_nk_h[i]))));
+        const float qn = bf16_to_f32(f32_to_bf16_rne((hif[i] * inv_q) * (1.0f + bf16_to_f32(w_nq_h[i]))));
+        local_dot += kn * qn;
+    }
+    const float tot_dot = block_sum_256(local_dot, s_wave0);
+    const float dot     = tot_dot * kInvSqrt2048;
+    const float sgn     = (dot > 0.0f) ? 1.0f : ((dot < 0.0f) ? -1.0f : 0.0f);
+    const float gate    = sqrtf(fmaxf(fabsf(dot), 1.0e-6f)) * sgn;
+    const float sig_g   = sigmoid_f32(gate);
+
+    float sq_gv = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        gv[i] = bf16_to_f32(f32_to_bf16_rne(sig_g * vf[i]));
+        sq_gv += gv[i] * gv[i];
+    }
+    const float inv_gv = rsqrtf(block_sum_256(sq_gv, s_wave0) * (1.0f / 2048.0f) + 1.0e-6f);
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        gvn_b[i] = f32_to_bf16_rne((gv[i] * inv_gv) * (1.0f + bf16_to_f32(w_nc_h[i])));
+    }
+}
+
 __global__ __launch_bounds__(256, 2)
 void ple_gate_conv_add_norm_kernel(
     const uint16_t* __restrict__ kv_proj_bf16,
@@ -274,16 +378,16 @@ void ple_gate_conv_add_norm_kernel(
     const uint16_t* __restrict__ l1_hc_norm_w,
     uint16_t*       __restrict__ h_norm_out_bf16
 ) {
-    constexpr float kInvSqrt2048 = 0.02209708691207961f;
-
     __shared__ float s_wave0[4];
     __shared__ float s_wave1[4];
 
-    const int r    = int(blockIdx.x); // request 0..B-1
-    const int s    = int(blockIdx.y); // stream 0..3
-    const int tid  = int(threadIdx.x);
-    const int wave = tid >> 6;
-    const int lane = tid & 63;
+    const int r      = int(blockIdx.x); // request 0..B-1
+    const int s      = int(blockIdx.y); // stream 0..3
+    const int worker = int(blockIdx.z); // token chunk worker 0..nwork-1
+    const int nwork  = int(gridDim.z);
+    const int tid    = int(threadIdx.x);
+    const int wave   = tid >> 6;
+    const int lane   = tid & 63;
 
     const int d_base = tid * 8;
     const int c_base = s * 2048 + d_base;
@@ -294,6 +398,24 @@ void ple_gate_conv_add_norm_kernel(
     const int32_t L = (q_start_loc != nullptr) ? (q_start_loc[r + 1] - tok_start) : qlen_uniform;
     if (req_slot < 0 || tok_start < 0) return;
     if (L <= 0 && prefill_mode == 2) return;
+
+    // Partition L tokens across active_workers when prefill_mode != 0 and nwork > 1
+    int32_t active_workers = 1;
+    if (prefill_mode != 0 && nwork > 1 && L > 8) {
+        constexpr int32_t kMinChunkPerWorker = 8;
+        active_workers = (L + kMinChunkPerWorker - 1) / kMinChunkPerWorker;
+        if (active_workers > nwork) active_workers = nwork;
+        if (active_workers < 1)     active_workers = 1;
+    }
+    if (worker >= active_workers) return;
+
+    const int32_t j_start = (active_workers == 1)
+        ? 0
+        : static_cast<int32_t>((int64_t(L) * worker) / active_workers);
+    const int32_t j_end = (active_workers == 1)
+        ? L
+        : static_cast<int32_t>((int64_t(L) * (worker + 1)) / active_workers);
+    const bool is_last_worker = (worker == active_workers - 1);
 
     const uint4 w_nk_u4 = reinterpret_cast<const uint4*>(norm_key_w + c_base)[0];
     const uint4 w_nq_u4 = reinterpret_cast<const uint4*>(norm_query_w + c_base)[0];
@@ -321,90 +443,67 @@ void ple_gate_conv_add_norm_kernel(
 
     uint32_t st[4][9];
     int32_t base = 0;
-    if (prefill_mode == 1) {
+    if (prefill_mode != 1) {
+        base = committed_slot[req_slot] % state_pool_slots;
+        if (base < 0) base += state_pool_slots;
+    }
+
+    // Only workers with j_start < 9 depend on pre-sequence conv state (state_len = 9 for k=4, d=3)!
+    if (j_start < 9) {
+        if (prefill_mode == 1) {
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                #pragma unroll
+                for (int k = 0; k < 9; ++k) st[p][k] = 0u;
+            }
+        } else {
+            const int64_t pool_base = (int64_t(req_slot) * int64_t(state_pool_slots) + base) * 8192;
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const uint16_t* s0 = ple_conv_pool + (pool_base + c_base + p * 2 + 0) * 9;
+                const uint16_t* s1 = ple_conv_pool + (pool_base + c_base + p * 2 + 1) * 9;
+                #pragma unroll
+                for (int k = 0; k < 9; ++k) {
+                    st[p][k] = uint32_t(s0[k]) | (uint32_t(s1[k]) << 16);
+                }
+            }
+        }
+    } else {
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
             #pragma unroll
             for (int k = 0; k < 9; ++k) st[p][k] = 0u;
         }
-    } else {
-        base = committed_slot[req_slot] % state_pool_slots;
-        if (base < 0) base += state_pool_slots;
-        const int64_t pool_base = (int64_t(req_slot) * int64_t(state_pool_slots) + base) * 8192;
-        #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const uint16_t* s0 = ple_conv_pool + (pool_base + c_base + p * 2 + 0) * 9;
-            const uint16_t* s1 = ple_conv_pool + (pool_base + c_base + p * 2 + 1) * 9;
+    }
+
+    // Causal halo warmup for parallel prefill workers (at most 9 tokens: max(0, j_start-9) .. j_start-1)
+    if (j_start > 0) {
+        const int32_t halo_start = (j_start > 9) ? (j_start - 9) : 0;
+        for (int32_t j = halo_start; j < j_start; ++j) {
+            float hif[8], gv[8];
+            uint16_t gvn_b[8];
+            ple_compute_gvn_token(
+                kv_proj_bf16, h_in_bf16, tok_start + j, c_base, d_base,
+                w_nk_h, w_nq_h, w_nc_h, wave, lane, s_wave0, s_wave1,
+                hif, gv, gvn_b);
             #pragma unroll
-            for (int k = 0; k < 9; ++k) {
-                st[p][k] = uint32_t(s0[k]) | (uint32_t(s1[k]) << 16);
+            for (int p = 0; p < 4; ++p) {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) st[p][k] = st[p][k + 1];
+                st[p][8] = uint32_t(gvn_b[p * 2 + 0]) | (uint32_t(gvn_b[p * 2 + 1]) << 16);
             }
         }
     }
 
-    for (int32_t j = 0; j < L; ++j) {
+    for (int32_t j = j_start; j < j_end; ++j) {
         const int32_t t = tok_start + j;
 
-        const uint4 key_u4 = reinterpret_cast<const uint4*>(kv_proj_bf16 + int64_t(t) * 10240 + c_base)[0];
-        const uint4 val_u4 = reinterpret_cast<const uint4*>(kv_proj_bf16 + int64_t(t) * 10240 + 8192 + d_base)[0];
-        const uint4 hin_u4 = reinterpret_cast<const uint4*>(h_in_bf16 + int64_t(t) * 8192 + c_base)[0];
-
-        const uint16_t* kh  = reinterpret_cast<const uint16_t*>(&key_u4);
-        const uint16_t* vh  = reinterpret_cast<const uint16_t*>(&val_u4);
-        const uint16_t* hih = reinterpret_cast<const uint16_t*>(&hin_u4);
-
-        float kf[8], vf[8], hif[8];
-        float sq_k = 0.0f;
-        float sq_q = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            kf[i]  = bf16_to_f32(kh[i]);
-            vf[i]  = bf16_to_f32(vh[i]);
-            hif[i] = bf16_to_f32(hih[i]);
-            sq_k += kf[i] * kf[i];
-            sq_q += hif[i] * hif[i];
-        }
-
-        const float wk = warp_sum_f32(sq_k);
-        const float wq = warp_sum_f32(sq_q);
-        if (lane == 0) {
-            s_wave0[wave] = wk;
-            s_wave1[wave] = wq;
-        }
-        __syncthreads();
-        const float tot_sq_k = (s_wave0[0] + s_wave0[1]) + (s_wave0[2] + s_wave0[3]);
-        const float tot_sq_q = (s_wave1[0] + s_wave1[1]) + (s_wave1[2] + s_wave1[3]);
-        __syncthreads();
-        const float inv_k = rsqrtf(tot_sq_k * (1.0f / 2048.0f) + 1.0e-6f);
-        const float inv_q = rsqrtf(tot_sq_q * (1.0f / 2048.0f) + 1.0e-6f);
-
-        float local_dot = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float kn = bf16_to_f32(f32_to_bf16_rne((kf[i] * inv_k) * (1.0f + bf16_to_f32(w_nk_h[i]))));
-            const float qn = bf16_to_f32(f32_to_bf16_rne((hif[i] * inv_q) * (1.0f + bf16_to_f32(w_nq_h[i]))));
-            local_dot += kn * qn;
-        }
-        const float tot_dot = block_sum_256(local_dot, s_wave0);
-        const float dot     = tot_dot * kInvSqrt2048;
-        const float sgn     = (dot > 0.0f) ? 1.0f : ((dot < 0.0f) ? -1.0f : 0.0f);
-        const float gate    = sqrtf(fmaxf(fabsf(dot), 1.0e-6f)) * sgn;
-        const float sig_g   = sigmoid_f32(gate);
-
-        float gv[8];
-        float sq_gv = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            gv[i] = bf16_to_f32(f32_to_bf16_rne(sig_g * vf[i]));
-            sq_gv += gv[i] * gv[i];
-        }
-        const float inv_gv = rsqrtf(block_sum_256(sq_gv, s_wave0) * (1.0f / 2048.0f) + 1.0e-6f);
-
+        float hif[8], gv[8];
         uint16_t gvn_b[8];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            gvn_b[i] = f32_to_bf16_rne((gv[i] * inv_gv) * (1.0f + bf16_to_f32(w_nc_h[i])));
-        }
+        ple_compute_gvn_token(
+            kv_proj_bf16, h_in_bf16, t, c_base, d_base,
+            w_nk_h, w_nq_h, w_nc_h, wave, lane, s_wave0, s_wave1,
+            hif, gv, gvn_b);
 
         float conv_act[8];
         #pragma unroll
@@ -483,7 +582,7 @@ void ple_gate_conv_add_norm_kernel(
         }
     }
 
-    if (prefill_mode != 0) {
+    if (prefill_mode != 0 && is_last_worker) {
         const int32_t dst_slot  = (prefill_mode == 1 || state_pool_slots < 2) ? 0 : ((base == 0) ? 1 : 0);
         const int64_t pool_base = (int64_t(req_slot) * int64_t(state_pool_slots) + dst_slot) * 8192;
         #pragma unroll
@@ -563,7 +662,25 @@ void sybila_ple_gate_conv_add_norm(
     if (num_reqs <= 0 || state_pool_slots <= 0) return;
     if (prefill_mode != 1 && committed_slot == nullptr) return;
     if (q_start_loc == nullptr && qlen_uniform <= 0) return;
-    sybila_ple_k::ple_gate_conv_add_norm_kernel<<<dim3(static_cast<unsigned>(num_reqs), 4u), dim3(256), 0, stream>>>(
+
+    // Parallelize across tokens L during prefill when no read/write state-slot collision exists
+    // (prefill_mode == 1 never reads pool; prefill_mode == 2 with state_pool_slots >= 2 writes to dst_slot != base).
+    unsigned int nwork = 1u;
+    const bool can_parallel_prefill =
+        (prefill_mode == 1) || (prefill_mode == 2 && state_pool_slots >= 2);
+    if (can_parallel_prefill && (q_start_loc != nullptr || qlen_uniform > 8)) {
+        const int32_t cu_count = sybila_ple_k::query_device_cu_count();
+        int32_t w = (2 * cu_count) / (4 * num_reqs);
+        if (q_start_loc == nullptr) {
+            const int32_t max_by_len = (qlen_uniform + 7) / 8;
+            if (w > max_by_len) w = max_by_len;
+        }
+        if (w < 1)  w = 1;
+        if (w > 64) w = 64;
+        nwork = static_cast<unsigned int>(w);
+    }
+
+    sybila_ple_k::ple_gate_conv_add_norm_kernel<<<dim3(static_cast<unsigned>(num_reqs), 4u, nwork), dim3(256), 0, stream>>>(
         reinterpret_cast<const uint16_t*>(kv_proj_bf16),
         reinterpret_cast<const uint16_t*>(h_in_bf16),
         reinterpret_cast<const uint16_t*>(norm_key_w),

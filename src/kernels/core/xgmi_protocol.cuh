@@ -28,12 +28,66 @@ inline constexpr int kU64A2aOffVal    = 456; // [456..463] per-receiver base off
 inline constexpr int kU64A2aDataFlag  = 464; // [464..471] per-peer data ready seq
 inline constexpr int kU64A2aExitFlag  = 472; // [472..479] per-peer exit barrier seq
 
-inline constexpr int kMaxA2aRanks     = 8;
+inline constexpr int kMaxA2aRanks         = 8;
+inline constexpr int kMaxCdnaA2aDispCtas  = 24;
+inline constexpr int kMaxCdnaA2aCombCtas  = 64;
 
 struct A2aPeerTable {
     uint8_t*  buf[kMaxA2aRanks];
     uint64_t* flags[kMaxA2aRanks];
 };
+
+// Zero-spill register-resident 8-slot int32 accessors (100% VGPR/SGPR, 0 B scratch!)
+__device__ __forceinline__ int32_t get_r8(
+    int32_t v0, int32_t v1, int32_t v2, int32_t v3,
+    int32_t v4, int32_t v5, int32_t v6, int32_t v7,
+    int idx)
+{
+    switch (idx) {
+        case 0:  return v0;
+        case 1:  return v1;
+        case 2:  return v2;
+        case 3:  return v3;
+        case 4:  return v4;
+        case 5:  return v5;
+        case 6:  return v6;
+        default: return v7;
+    }
+}
+
+__device__ __forceinline__ void set_r8(
+    int32_t& v0, int32_t& v1, int32_t& v2, int32_t& v3,
+    int32_t& v4, int32_t& v5, int32_t& v6, int32_t& v7,
+    int idx, int32_t val)
+{
+    switch (idx) {
+        case 0:  v0 = val; break;
+        case 1:  v1 = val; break;
+        case 2:  v2 = val; break;
+        case 3:  v3 = val; break;
+        case 4:  v4 = val; break;
+        case 5:  v5 = val; break;
+        case 6:  v6 = val; break;
+        default: v7 = val; break;
+    }
+}
+
+__device__ __forceinline__ int32_t get_and_inc_r8(
+    int32_t& v0, int32_t& v1, int32_t& v2, int32_t& v3,
+    int32_t& v4, int32_t& v5, int32_t& v6, int32_t& v7,
+    int idx)
+{
+    switch (idx) {
+        case 0:  return v0++;
+        case 1:  return v1++;
+        case 2:  return v2++;
+        case 3:  return v3++;
+        case 4:  return v4++;
+        case 5:  return v5++;
+        case 6:  return v6++;
+        default: return v7++;
+    }
+}
 
 // Compile-time constant index switch guarantees 100% SGPR/VGPR register promotion (0 B spill!).
 template <typename T>
@@ -129,6 +183,28 @@ __device__ __forceinline__ int32_t unpack_src_k(uint64_t meta) {
 
 __device__ __forceinline__ int32_t unpack_src_tok(uint64_t meta) {
     return static_cast<int32_t>(meta & 0xFFFFFFFFULL);
+}
+
+// Internal staging metadata extension for zero-overhead (tok, dst_rank) x_bf16 dedup:
+//   src_rank is strictly in [0..7] (bits [50:48]), leaving bits [63:51] (13 bits, 0..8191)
+//   available inside internal dispatch_meta staging to encode `dup_delta = idx - first_idx`.
+//   Receiver strips bits [63:51] before writing caller-visible recv_src_meta!
+inline constexpr uint64_t kA2aCleanMetaMask = 0x0007FFFFFFFFFFFFULL;
+inline constexpr int32_t  kA2aMaxDupDelta   = 8191;
+
+__device__ __forceinline__ uint64_t pack_a2a_stage_meta(
+    int32_t src_rank, int32_t src_tok, int32_t src_k, int32_t dup_delta)
+{
+    return (pack_src_meta(src_rank, src_tok, src_k) & kA2aCleanMetaMask) |
+           (static_cast<uint64_t>(static_cast<uint32_t>(dup_delta) & 0x1FFFu) << 51);
+}
+
+__device__ __forceinline__ int32_t unpack_a2a_stage_dup_delta(uint64_t stage_meta) {
+    return static_cast<int32_t>((stage_meta >> 51) & 0x1FFFULL);
+}
+
+__device__ __forceinline__ uint64_t strip_a2a_stage_meta(uint64_t stage_meta) {
+    return stage_meta & kA2aCleanMetaMask;
 }
 
 // Exact inverse of ep_expert_range(num_experts, ep_size, ep_rank)

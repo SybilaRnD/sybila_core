@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -33,10 +35,69 @@ constexpr int kRingMaxToks      = 64;              // burst ring max steps/token
 constexpr int kRingMinRows      = 512;             // minimum scratch rows for ring/decode arenas
 constexpr size_t kIndexerScratchBytes = 32ULL * 1024ULL * 1024ULL; // 32 MiB unified indexer scratch
 
-// Physical MI250 NUMA affinity on 4x MI250 (8 GCDs)
-// Note: on AS-4124GQ-TNMI, node 2 has 0 MB RAM -> memory allocations fall back to node 1.
-constexpr int kGpuCpuNuma[kMaxTp] = {3, 3, 2, 2, 7, 7, 6, 6};
-constexpr int kGpuMemNuma[kMaxTp] = {3, 3, 1, 0, 7, 7, 6, 6};
+// Dynamic PCI BDF -> NUMA node lookup (/sys/bus/pci/devices/<bdf>/numa_node).
+// Returns NUMA node >= 0 when available on Linux, or -1 if unavailable/unknown.
+// Zero hardcoded cluster/rack NUMA tables!
+inline int query_pci_numa_node(const char* pci_bdf) noexcept {
+#ifdef __linux__
+    if (pci_bdf == nullptr || pci_bdf[0] == '\0') return -1;
+    char lower_bdf[32];
+    size_t len = 0;
+    for (; pci_bdf[len] != '\0' && len + 1 < sizeof(lower_bdf); ++len) {
+        lower_bdf[len] = static_cast<char>(std::tolower(static_cast<unsigned char>(pci_bdf[len])));
+    }
+    lower_bdf[len] = '\0';
+    char path[96];
+    const int n = std::snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/numa_node", lower_bdf);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) return -1;
+    std::FILE* fp = std::fopen(path, "r");
+    if (!fp) return -1;
+    int node = -1;
+    const int ok = std::fscanf(fp, "%d", &node);
+    std::fclose(fp);
+    return (ok == 1 && node >= 0) ? node : -1;
+#else
+    (void)pci_bdf;
+    return -1;
+#endif
+}
+
+inline int query_pci_numa_node(int domain, int bus, int dev, int func = 0) noexcept {
+#ifdef __linux__
+    if (domain < 0 || bus < 0 || dev < 0 || func < 0) return -1;
+    char bdf[32];
+    const int n = std::snprintf(bdf, sizeof(bdf), "%04x:%02x:%02x.%x",
+                                domain & 0xFFFF, bus & 0xFF, dev & 0xFF, func & 0xF);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(bdf)) return -1;
+    return query_pci_numa_node(bdf);
+#else
+    (void)domain;
+    (void)bus;
+    (void)dev;
+    (void)func;
+    return -1;
+#endif
+}
+
+// xGMI SybilaXgmiPeers::topo_mode bitfield encoding (100% backward-compatible with 0/1/2):
+//   bits [3:0]: base topology mode
+//     0 = Auto (probe via KFD sysfs + HIP P2P attributes)
+//     1 = Force Tree4 (asymmetric 2-OAM bridge)
+//     2 = Force Butterfly / Symmetric Hypercube
+//     3 = Full Mesh (all-pairs direct 1-hop xGMI -> 1-shot direct all-to-all push)
+//     4 = Tree4 Hub (asymmetric TP=4: this rank is an inter-OAM hub)
+//     5 = Tree4 Leaf (asymmetric TP=4: this rank is an intra-OAM leaf)
+//   bit 4 (0x10): has valid 3-bit RS+AG hypercube coordinate in bits [7:5] (c2<<2 | c1<<1 | c0)
+constexpr int32_t kXgmiTopoMask         = 0x0F;
+constexpr int32_t kXgmiTopoAuto         = 0;
+constexpr int32_t kXgmiTopoForceTree4   = 1;
+constexpr int32_t kXgmiTopoButterfly    = 2;
+constexpr int32_t kXgmiTopoFullMesh     = 3;
+constexpr int32_t kXgmiTopoTree4Hub     = 4;
+constexpr int32_t kXgmiTopoTree4Leaf    = 5;
+constexpr int32_t kXgmiTopoHasCubeCoord = 0x10;
+constexpr int32_t kXgmiTopoCoordShift   = 5;
+constexpr int32_t kXgmiTopoCoordMask    = 0x07;
 
 enum class ModelFamily : uint8_t {
     kUnknown   = 0,

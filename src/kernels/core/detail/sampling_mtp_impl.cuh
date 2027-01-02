@@ -38,6 +38,9 @@
 #include "kernels/core/arch_traits.cuh"
 #include "kernels/core/math_safe.cuh"
 #include "kernels/core/quant_codecs.cuh"
+#if defined(SYBILA_CDNA_SAMPLING)
+#include "kernels/core/cdna_intrinsics.cuh"
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -46,10 +49,32 @@
 namespace SYBILA_SAMPLING_DETAIL_NS {
 
 namespace core = sybila::kernels::core;
+#if defined(SYBILA_CDNA_SAMPLING)
+namespace cdna_core = sybila::kernels::cdna_core;
+#endif
 
 // ============================================================================
-// Exact IEEE-754 Helpers, Wave32+Wave64 Reductions & Generalized KV Slot Mapping
+// Exact IEEE-754 Helpers, Wave32+Wave64 Reductions (CDNA DPP Accelerated)
+// & Generalized KV Slot Mapping
 // ============================================================================
+
+inline int query_device_cu_count() noexcept {
+    static int s_cu_cache[64] = {};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void)hipGetLastError();
+        return 64;
+    }
+    const int cached = __atomic_load_n(&s_cu_cache[dev], __ATOMIC_RELAXED);
+    if (cached > 0) return cached;
+    int cus = 0;
+    if (hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && cus > 0) {
+        __atomic_store_n(&s_cu_cache[dev], cus, __ATOMIC_RELAXED);
+        return cus;
+    }
+    (void)hipGetLastError();
+    return 64;
+}
 
 __device__ __forceinline__ bool is_nan_f32(float x) {
     return (__builtin_bit_cast(uint32_t, x) & 0x7FFFFFFFu) > 0x7F800000u;
@@ -70,6 +95,157 @@ __device__ __forceinline__ uint32_t f32_to_ordered_u32(float x) {
     return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
 }
 
+#if defined(SYBILA_CDNA_SAMPLING)
+
+template <int DppCtrl>
+__device__ __forceinline__ uint32_t dpp_mov_u32(uint32_t v) {
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_mov_dpp(static_cast<int>(v), DppCtrl, 0xF, 0xF, true));
+}
+
+__device__ __forceinline__ uint32_t readlane_u32(uint32_t v, int src_lane) {
+    return static_cast<uint32_t>(
+        __builtin_amdgcn_readlane(static_cast<int>(v), src_lane));
+}
+
+template <int DppCtrl>
+__device__ __forceinline__ double dpp_mov_f64(double v) {
+    const uint64_t u  = __builtin_bit_cast(uint64_t, v);
+    const uint32_t lo = dpp_mov_u32<DppCtrl>(static_cast<uint32_t>(u & 0xFFFFFFFFull));
+    const uint32_t hi = dpp_mov_u32<DppCtrl>(static_cast<uint32_t>(u >> 32));
+    return __builtin_bit_cast(double, (uint64_t(hi) << 32) | uint64_t(lo));
+}
+
+__device__ __forceinline__ double readlane_f64(double v, int src_lane) {
+    const uint64_t u  = __builtin_bit_cast(uint64_t, v);
+    const uint32_t lo = readlane_u32(static_cast<uint32_t>(u & 0xFFFFFFFFull), src_lane);
+    const uint32_t hi = readlane_u32(static_cast<uint32_t>(u >> 32), src_lane);
+    return __builtin_bit_cast(double, (uint64_t(hi) << 32) | uint64_t(lo));
+}
+
+template <int DppCtrl>
+__device__ __forceinline__ void dpp_argmax_step(float& val, int32_t& id) {
+    const float   ov = cdna_core::dpp_mov_f32<DppCtrl>(val);
+    const int32_t oi = static_cast<int32_t>(dpp_mov_u32<DppCtrl>(static_cast<uint32_t>(id)));
+    if (ov > val || (ov == val && oi < id)) { val = ov; id = oi; }
+}
+
+template <int DppCtrl>
+__device__ __forceinline__ void dpp_argmax_idx_step(float& val, int32_t& id, int32_t& idx) {
+    const float   ov = cdna_core::dpp_mov_f32<DppCtrl>(val);
+    const int32_t oi = static_cast<int32_t>(dpp_mov_u32<DppCtrl>(static_cast<uint32_t>(id)));
+    const int32_t ox = static_cast<int32_t>(dpp_mov_u32<DppCtrl>(static_cast<uint32_t>(idx)));
+    if (ox >= 0 && (idx < 0 || ov > val || (ov == val && oi < id))) {
+        val = ov;
+        id  = oi;
+        idx = ox;
+    }
+}
+
+__device__ __forceinline__ double shfl_up1_f64_or_zero(double v, int lane) {
+    double prev = dpp_mov_f64<0x111>(v);
+    const double r0 = readlane_f64(v, 15);
+    const double r1 = readlane_f64(v, 31);
+    const double r2 = readlane_f64(v, 47);
+    if (lane == 16)      prev = r0;
+    else if (lane == 32) prev = r1;
+    else if (lane == 48) prev = r2;
+    return prev;
+}
+
+__device__ __forceinline__ double warp_sum_f64(double v) {
+    v += dpp_mov_f64<0x0B1>(v);
+    v += dpp_mov_f64<0x04E>(v);
+    v += dpp_mov_f64<0x141>(v);
+    v += dpp_mov_f64<0x140>(v);
+    const double r0 = readlane_f64(v, 0);
+    const double r1 = readlane_f64(v, 16);
+    const double r2 = readlane_f64(v, 32);
+    const double r3 = readlane_f64(v, 48);
+    return (r0 + r1) + (r2 + r3);
+}
+
+__device__ __forceinline__ double warp_inclusive_scan_f64(double v, int lane) {
+    v += dpp_mov_f64<0x111>(v);
+    v += dpp_mov_f64<0x112>(v);
+    v += dpp_mov_f64<0x114>(v);
+    v += dpp_mov_f64<0x118>(v);
+    const double r0 = readlane_f64(v, 15);
+    const double r1 = readlane_f64(v, 31);
+    const double r2 = readlane_f64(v, 47);
+    const double off = (lane >= 48) ? ((r0 + r1) + r2)
+                     : (lane >= 32) ? (r0 + r1)
+                     : (lane >= 16) ? r0
+                                    : 0.0;
+    return v + off;
+}
+
+__device__ __forceinline__ uint32_t warp_inclusive_scan_u32(uint32_t v, int lane) {
+    v += dpp_mov_u32<0x111>(v);
+    v += dpp_mov_u32<0x112>(v);
+    v += dpp_mov_u32<0x114>(v);
+    v += dpp_mov_u32<0x118>(v);
+    const uint32_t r0 = readlane_u32(v, 15);
+    const uint32_t r1 = readlane_u32(v, 31);
+    const uint32_t r2 = readlane_u32(v, 47);
+    const uint32_t off = (lane >= 48) ? (r0 + r1 + r2)
+                       : (lane >= 32) ? (r0 + r1)
+                       : (lane >= 16) ? r0
+                                      : 0u;
+    return v + off;
+}
+
+__device__ __forceinline__ float warp_max_f32_fast(float v) {
+    return cdna_core::wave64_max_dpp(v);
+}
+
+__device__ __forceinline__ void warp_argmax_f32(float& val, int32_t& id) {
+    dpp_argmax_step<0x0B1>(val, id);
+    dpp_argmax_step<0x04E>(val, id);
+    dpp_argmax_step<0x141>(val, id);
+    dpp_argmax_step<0x140>(val, id);
+    float   v0 = cdna_core::readlane_f32(val, 0);
+    int32_t i0 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(id), 0));
+    const float   v1 = cdna_core::readlane_f32(val, 16);
+    const int32_t i1 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(id), 16));
+    if (v1 > v0 || (v1 == v0 && i1 < i0)) { v0 = v1; i0 = i1; }
+    const float   v2 = cdna_core::readlane_f32(val, 32);
+    const int32_t i2 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(id), 32));
+    if (v2 > v0 || (v2 == v0 && i2 < i0)) { v0 = v2; i0 = i2; }
+    const float   v3 = cdna_core::readlane_f32(val, 48);
+    const int32_t i3 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(id), 48));
+    if (v3 > v0 || (v3 == v0 && i3 < i0)) { v0 = v3; i0 = i3; }
+    val = v0;
+    id  = i0;
+}
+
+__device__ __forceinline__ void warp_argmax_idx_f32(float& val, int32_t& id, int32_t& idx) {
+    dpp_argmax_idx_step<0x0B1>(val, id, idx);
+    dpp_argmax_idx_step<0x04E>(val, id, idx);
+    dpp_argmax_idx_step<0x141>(val, id, idx);
+    dpp_argmax_idx_step<0x140>(val, id, idx);
+    float   v0 = cdna_core::readlane_f32(val, 0);
+    int32_t i0 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(id), 0));
+    int32_t x0 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(idx), 0));
+    const float   v1 = cdna_core::readlane_f32(val, 16);
+    const int32_t i1 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(id), 16));
+    const int32_t x1 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(idx), 16));
+    if (x1 >= 0 && (x0 < 0 || v1 > v0 || (v1 == v0 && i1 < i0))) { v0 = v1; i0 = i1; x0 = x1; }
+    const float   v2 = cdna_core::readlane_f32(val, 32);
+    const int32_t i2 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(id), 32));
+    const int32_t x2 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(idx), 32));
+    if (x2 >= 0 && (x0 < 0 || v2 > v0 || (v2 == v0 && i2 < i0))) { v0 = v2; i0 = i2; x0 = x2; }
+    const float   v3 = cdna_core::readlane_f32(val, 48);
+    const int32_t i3 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(id), 48));
+    const int32_t x3 = static_cast<int32_t>(readlane_u32(static_cast<uint32_t>(idx), 48));
+    if (x3 >= 0 && (x0 < 0 || v3 > v0 || (v3 == v0 && i3 < i0))) { v0 = v3; i0 = i3; x0 = x3; }
+    val = v0;
+    id  = i0;
+    idx = x0;
+}
+
+#else
+
 __device__ __forceinline__ double shfl_xor_f64(double v, int mask) {
     const uint64_t u   = __builtin_bit_cast(uint64_t, v);
     const uint32_t lo  = __shfl_xor(static_cast<uint32_t>(u & 0xFFFFFFFFull), mask, core::kWarpSize);
@@ -84,6 +260,11 @@ __device__ __forceinline__ double shfl_up_f64(double v, int delta) {
     const uint32_t hi  = __shfl_up(static_cast<uint32_t>(u >> 32), delta, core::kWarpSize);
     const uint64_t out = (uint64_t(hi) << 32) | uint64_t(lo);
     return __builtin_bit_cast(double, out);
+}
+
+__device__ __forceinline__ double shfl_up1_f64_or_zero(double v, int lane) {
+    const double prev = shfl_up_f64(v, 1);
+    return (lane > 0) ? prev : 0.0;
 }
 
 __device__ __forceinline__ double warp_sum_f64(double v) {
@@ -103,6 +284,19 @@ __device__ __forceinline__ double warp_inclusive_scan_f64(double v, int lane) {
     return v;
 }
 
+__device__ __forceinline__ uint32_t warp_inclusive_scan_u32(uint32_t v, int lane) {
+    #pragma unroll
+    for (int off = 1; off < core::kWarpSize; off <<= 1) {
+        const uint32_t prev = __shfl_up(v, off, core::kWarpSize);
+        if (lane >= off) v += prev;
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max_f32_fast(float v) {
+    return core::warp_max_f32(v);
+}
+
 __device__ __forceinline__ void warp_argmax_f32(float& val, int32_t& id) {
     #pragma unroll
     for (int off = core::kWarpSize >> 1; off >= 1; off >>= 1) {
@@ -112,6 +306,51 @@ __device__ __forceinline__ void warp_argmax_f32(float& val, int32_t& id) {
             val = o_val;
             id  = o_id;
         }
+    }
+}
+
+__device__ __forceinline__ void warp_argmax_idx_f32(float& val, int32_t& id, int32_t& idx) {
+    #pragma unroll
+    for (int off = core::kWarpSize >> 1; off >= 1; off >>= 1) {
+        const float   o_val = __shfl_xor(val, off, core::kWarpSize);
+        const int32_t o_id  = __shfl_xor(id,  off, core::kWarpSize);
+        const int32_t o_idx = __shfl_xor(idx, off, core::kWarpSize);
+        if (o_idx >= 0 && (idx < 0 || o_val > val || (o_val == val && o_id < id))) {
+            val = o_val;
+            id  = o_id;
+            idx = o_idx;
+        }
+    }
+}
+
+#endif
+
+__device__ __forceinline__ void load_f32x4_checked(
+    const float* ptr, int32_t v0, int32_t v_end, bool aligned4,
+    float& x0, float& x1, float& x2, float& x3
+) {
+    if (aligned4 && (v0 + 3 < v_end)) {
+        const float4 fv = *reinterpret_cast<const float4*>(ptr + v0);
+        x0 = fv.x; x1 = fv.y; x2 = fv.z; x3 = fv.w;
+    } else {
+        x0 = (v0     < v_end) ? ptr[v0]     : -INFINITY;
+        x1 = (v0 + 1 < v_end) ? ptr[v0 + 1] : -INFINITY;
+        x2 = (v0 + 2 < v_end) ? ptr[v0 + 2] : -INFINITY;
+        x3 = (v0 + 3 < v_end) ? ptr[v0 + 3] : -INFINITY;
+    }
+}
+
+__device__ __forceinline__ void store_f32x4_checked(
+    float* ptr, int32_t v0, int32_t v_end, bool aligned4,
+    float x0, float x1, float x2, float x3
+) {
+    if (aligned4 && (v0 + 3 < v_end)) {
+        *reinterpret_cast<float4*>(ptr + v0) = make_float4(x0, x1, x2, x3);
+    } else {
+        if (v0     < v_end) ptr[v0]     = x0;
+        if (v0 + 1 < v_end) ptr[v0 + 1] = x1;
+        if (v0 + 2 < v_end) ptr[v0 + 2] = x2;
+        if (v0 + 3 < v_end) ptr[v0 + 3] = x3;
     }
 }
 
@@ -198,13 +437,33 @@ __device__ __forceinline__ double philox_u01(
 }
 
 // ============================================================================
-// Block-Wide Deterministic Categorical Sampler (1024 threads, FP64 scan)
+// Block-Wide Deterministic Categorical Sampler (1024 threads, float4 + FP64 scan)
 // ============================================================================
 struct DirectProbFn {
     const float* p;
-    __device__ __forceinline__ double operator()(int v) const {
-        const float val = p[v];
-        return (val > 0.0f) ? double(val) : 0.0;
+    __device__ __forceinline__ bool is_aligned4() const {
+        return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+    }
+    __device__ __forceinline__ void eval4(
+        int v0, int vocab_size, bool aligned4,
+        double& p0, double& p1, double& p2, double& p3
+    ) const {
+        if (aligned4 && (v0 + 3 < vocab_size)) {
+            const float4 fv = *reinterpret_cast<const float4*>(p + v0);
+            p0 = (fv.x > 0.0f) ? double(fv.x) : 0.0;
+            p1 = (fv.y > 0.0f) ? double(fv.y) : 0.0;
+            p2 = (fv.z > 0.0f) ? double(fv.z) : 0.0;
+            p3 = (fv.w > 0.0f) ? double(fv.w) : 0.0;
+        } else {
+            const float f0 = (v0     < vocab_size) ? p[v0]     : 0.0f;
+            const float f1 = (v0 + 1 < vocab_size) ? p[v0 + 1] : 0.0f;
+            const float f2 = (v0 + 2 < vocab_size) ? p[v0 + 2] : 0.0f;
+            const float f3 = (v0 + 3 < vocab_size) ? p[v0 + 3] : 0.0f;
+            p0 = (f0 > 0.0f) ? double(f0) : 0.0;
+            p1 = (f1 > 0.0f) ? double(f1) : 0.0;
+            p2 = (f2 > 0.0f) ? double(f2) : 0.0;
+            p3 = (f3 > 0.0f) ? double(f3) : 0.0;
+        }
     }
 };
 
@@ -212,9 +471,31 @@ struct ResidualProbFn {
     const float* p;
     const float* q;
     double       inv_res;
-    __device__ __forceinline__ double operator()(int v) const {
-        const double diff = double(p[v]) - double(q[v]);
-        return (diff > 0.0) ? (diff * inv_res) : 0.0;
+    __device__ __forceinline__ bool is_aligned4() const {
+        return ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) &&
+               ((reinterpret_cast<uintptr_t>(q) & 15u) == 0u);
+    }
+    __device__ __forceinline__ void eval4(
+        int v0, int vocab_size, bool aligned4,
+        double& p0, double& p1, double& p2, double& p3
+    ) const {
+        if (aligned4 && (v0 + 3 < vocab_size)) {
+            const float4 fp = *reinterpret_cast<const float4*>(p + v0);
+            const float4 fq = *reinterpret_cast<const float4*>(q + v0);
+            const double d0 = double(fp.x) - double(fq.x); p0 = (d0 > 0.0) ? (d0 * inv_res) : 0.0;
+            const double d1 = double(fp.y) - double(fq.y); p1 = (d1 > 0.0) ? (d1 * inv_res) : 0.0;
+            const double d2 = double(fp.z) - double(fq.z); p2 = (d2 > 0.0) ? (d2 * inv_res) : 0.0;
+            const double d3 = double(fp.w) - double(fq.w); p3 = (d3 > 0.0) ? (d3 * inv_res) : 0.0;
+        } else {
+            const double d0 = (v0     < vocab_size) ? (double(p[v0])     - double(q[v0]))     : 0.0;
+            const double d1 = (v0 + 1 < vocab_size) ? (double(p[v0 + 1]) - double(q[v0 + 1])) : 0.0;
+            const double d2 = (v0 + 2 < vocab_size) ? (double(p[v0 + 2]) - double(q[v0 + 2])) : 0.0;
+            const double d3 = (v0 + 3 < vocab_size) ? (double(p[v0 + 3]) - double(q[v0 + 3])) : 0.0;
+            p0 = (d0 > 0.0) ? (d0 * inv_res) : 0.0;
+            p1 = (d1 > 0.0) ? (d1 * inv_res) : 0.0;
+            p2 = (d2 > 0.0) ? (d2 * inv_res) : 0.0;
+            p3 = (d3 > 0.0) ? (d3 * inv_res) : 0.0;
+        }
     }
 };
 
@@ -237,24 +518,42 @@ __device__ __forceinline__ int32_t block_categorical_sample_1024(
     CategoricalScratch& smem
 ) {
     constexpr int kWaves = core::kWavesPerBlock<1024>;
-    const int tid  = int(threadIdx.x);
-    const int wave = tid >> core::kWarpShift;
-    const int lane = tid & core::kWarpMask;
+    const int tid      = int(threadIdx.x);
+    const int wave     = tid >> core::kWarpShift;
+    const int lane     = tid & core::kWarpMask;
+    const bool aligned = prob_fn.is_aligned4();
 
     if (tid == 0) smem.last_pos_v = -1;
     __syncthreads();
 
     double running_cdf = 0.0;
-    for (int base = 0; base < vocab_size; base += 1024) {
-        const int v = base + tid;
-        const double p = (v < vocab_size) ? prob_fn(v) : 0.0;
+    for (int base = 0; base < vocab_size; base += 4096) {
+        const int v0 = base + (tid << 2);
+        double p0 = 0.0, p1 = 0.0, p2 = 0.0, p3 = 0.0;
+        if (v0 < vocab_size) {
+            prob_fn.eval4(v0, vocab_size, aligned, p0, p1, p2, p3);
+        }
 
-        const uint64_t pos_mask = __ballot(p > 0.0);
-        const int32_t wave_last = (pos_mask != 0ULL)
-            ? (base + wave * core::kWarpSize + (63 - __builtin_clzll(pos_mask)))
-            : -1;
+        const double q0 = p0;
+        const double q1 = q0 + p1;
+        const double q2 = q1 + p2;
+        const double q3 = q2 + p3;
 
-        const double my_wave_incl = warp_inclusive_scan_f64(p, lane);
+        int32_t my_last = -1;
+        if (p3 > 0.0)      my_last = v0 + 3;
+        else if (p2 > 0.0) my_last = v0 + 2;
+        else if (p1 > 0.0) my_last = v0 + 1;
+        else if (p0 > 0.0) my_last = v0;
+
+        const uint64_t pos_mask = __ballot(my_last >= 0);
+        int32_t wave_last = -1;
+        if (pos_mask != 0ULL) {
+            const int last_lane = 63 - __builtin_clzll(pos_mask);
+            wave_last = __shfl(my_last, last_lane, core::kWarpSize);
+        }
+
+        const double my_wave_incl   = warp_inclusive_scan_f64(q3, lane);
+        const double prev_wave_incl = shfl_up1_f64_or_zero(my_wave_incl, lane);
         if (lane == core::kWarpMask) smem.wave_sum[wave] = my_wave_incl;
         if (lane == 0)               smem.wave_last_pos[wave] = wave_last;
         __syncthreads();
@@ -271,14 +570,26 @@ __device__ __forceinline__ int32_t block_categorical_sample_1024(
         }
         __syncthreads();
 
-        const double my_global_incl = smem.wave_off[wave] + my_wave_incl;
-        const bool hit = (v < vocab_size) && (p > 0.0) && (my_global_incl > target_u);
-        const uint64_t hit_mask = __ballot(hit);
-        if (lane == 0) {
-            smem.wave_hit[wave] = (hit_mask != 0ULL)
-                ? (base + wave * core::kWarpSize + __builtin_ctzll(hit_mask))
-                : -1;
+        // Uniform fast-skip across all 1024 threads when chunk cannot contain target_u.
+        if (smem.next_running_cdf < target_u - 1e-9) {
+            running_cdf = smem.next_running_cdf;
+            continue;
         }
+
+        const double base_cdf = smem.wave_off[wave] + prev_wave_incl;
+        int32_t my_hit = -1;
+        if (p0 > 0.0 && (base_cdf + q0) > target_u)      my_hit = v0;
+        else if (p1 > 0.0 && (base_cdf + q1) > target_u) my_hit = v0 + 1;
+        else if (p2 > 0.0 && (base_cdf + q2) > target_u) my_hit = v0 + 2;
+        else if (p3 > 0.0 && (base_cdf + q3) > target_u) my_hit = v0 + 3;
+
+        const uint64_t hit_mask = __ballot(my_hit >= 0);
+        int32_t wh = -1;
+        if (hit_mask != 0ULL) {
+            const int first_lane = __builtin_ctzll(hit_mask);
+            wh = __shfl(my_hit, first_lane, core::kWarpSize);
+        }
+        if (lane == 0) smem.wave_hit[wave] = wh;
         __syncthreads();
 
         if (tid == 0) {
@@ -402,15 +713,23 @@ void apply_vocab_bitmask_kernel(
 
     float*          row_logits = full_logits_f32 + int64_t(row_idx) * vocab_size;
     const uint32_t* mask_row   = vocab_bitmask_u32 + int64_t(slot) * bitmask_words_per_req;
-    const int32_t   stride     = int32_t(gridDim.y) * 256;
+    const int32_t   stride4    = int32_t(gridDim.y) * 1024;
+    const bool      aligned4   = (reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0u;
+    const float4    ninf4      = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
 
-    for (int32_t v = int32_t(blockIdx.y) * 256 + int32_t(threadIdx.x); v < vocab_size; v += stride) {
-        const int32_t  widx = v >> 5;
+    for (int32_t v0 = (int32_t(blockIdx.y) * 256 + int32_t(threadIdx.x)) << 2;
+         v0 < vocab_size; v0 += stride4) {
+        const int32_t  widx = v0 >> 5;
         const uint32_t word = (widx < bitmask_words_per_req) ? mask_row[widx] : 0u;
-        if (word != 0xFFFFFFFFu) {
-            if (((word >> (v & 31)) & 1u) == 0u) {
-                row_logits[v] = -INFINITY;
-            }
+        const uint32_t nib  = (word >> (v0 & 31)) & 0xFu;
+        if (nib == 0xFu) continue;
+        if (nib == 0u && aligned4 && (v0 + 3 < vocab_size)) {
+            *reinterpret_cast<float4*>(row_logits + v0) = ninf4;
+        } else {
+            if ((nib & 1u) == 0u) row_logits[v0] = -INFINITY;
+            if ((nib & 2u) == 0u && (v0 + 1 < vocab_size)) row_logits[v0 + 1] = -INFINITY;
+            if ((nib & 4u) == 0u && (v0 + 2 < vocab_size)) row_logits[v0 + 2] = -INFINITY;
+            if ((nib & 8u) == 0u && (v0 + 3 < vocab_size)) row_logits[v0 + 3] = -INFINITY;
         }
     }
 }
@@ -468,7 +787,7 @@ __device__ __forceinline__ float block_max_512_f32(
     const int tid  = int(threadIdx.x);
     const int wave = tid >> core::kWarpShift;
     const int lane = tid & core::kWarpMask;
-    const float wm = core::warp_max_f32(v);
+    const float wm = warp_max_f32_fast(v);
     if (lane == 0) s_wave_max[wave] = wm;
     __syncthreads();
     if (tid == 0) {
@@ -503,20 +822,6 @@ __device__ __forceinline__ double block_sum_512_f64(
     return *s_out_total;
 }
 
-__device__ __forceinline__ void warp_argmax_idx_f32(float& val, int32_t& id, int32_t& idx) {
-    #pragma unroll
-    for (int off = core::kWarpSize >> 1; off >= 1; off >>= 1) {
-        const float   o_val = __shfl_xor(val, off, core::kWarpSize);
-        const int32_t o_id  = __shfl_xor(id,  off, core::kWarpSize);
-        const int32_t o_idx = __shfl_xor(idx, off, core::kWarpSize);
-        if (o_idx >= 0 && (idx < 0 || o_val > val || (o_val == val && o_id < id))) {
-            val = o_val;
-            id  = o_id;
-            idx = o_idx;
-        }
-    }
-}
-
 __device__ __forceinline__ void block_merge_topk_512(
     float*    s_cand_val,
     int32_t*  s_cand_id,
@@ -534,7 +839,7 @@ __device__ __forceinline__ void block_merge_topk_512(
     const int wave = tid >> core::kWarpShift;
     const int lane = tid & core::kWarpMask;
 
-    const uint32_t n_copy = (n_cand <= 1024u) ? n_cand : 1024u;
+    const uint32_t n_copy = (n_cand <= 2560u) ? n_cand : 2560u;
     if (tid < k_eff) {
         s_cand_val[n_copy + static_cast<uint32_t>(tid)] = s_top_val[tid];
         s_cand_id[n_copy + static_cast<uint32_t>(tid)]  = s_top_id[tid];
@@ -606,6 +911,7 @@ void compute_token_logprobs_chosen_only_kernel(
     const int     tid     = int(threadIdx.x);
     const int32_t row_idx = int32_t(blockIdx.x);
     const float*  row_logits = full_logits_f32 + int64_t(row_idx) * vocab_size;
+    const bool    aligned4   = (reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0u;
 
     __shared__ float  s_wv[kWaves];
     __shared__ double s_wave_sum[kWaves];
@@ -613,9 +919,16 @@ void compute_token_logprobs_chosen_only_kernel(
     __shared__ double s_block_sum_f64;
 
     float local_max = -INFINITY;
-    for (int32_t v = tid; v < vocab_size; v += 512) {
-        const float x = row_logits[v];
-        if (!is_nan_f32(x) && x > local_max) local_max = x;
+    for (int32_t base = 0; base < vocab_size; base += 2048) {
+        const int32_t v0 = base + (tid << 2);
+        if (v0 < vocab_size) {
+            float x0, x1, x2, x3;
+            load_f32x4_checked(row_logits, v0, vocab_size, aligned4, x0, x1, x2, x3);
+            if (!is_nan_f32(x0) && x0 > local_max) local_max = x0;
+            if ((v0 + 1 < vocab_size) && !is_nan_f32(x1) && x1 > local_max) local_max = x1;
+            if ((v0 + 2 < vocab_size) && !is_nan_f32(x2) && x2 > local_max) local_max = x2;
+            if ((v0 + 3 < vocab_size) && !is_nan_f32(x3) && x3 > local_max) local_max = x3;
+        }
     }
     const float row_max    = block_max_512_f32(local_max, s_wv, &s_row_max);
     const bool  max_finite = is_finite_f32(row_max);
@@ -623,14 +936,28 @@ void compute_token_logprobs_chosen_only_kernel(
 
     double local_sum = 0.0;
     if (max_finite) {
-        for (int32_t v = tid; v < vocab_size; v += 512) {
-            const float x = row_logits[v];
-            if (is_finite_f32(x)) local_sum += double(expf(x - row_max));
+        for (int32_t base = 0; base < vocab_size; base += 2048) {
+            const int32_t v0 = base + (tid << 2);
+            if (v0 < vocab_size) {
+                float x0, x1, x2, x3;
+                load_f32x4_checked(row_logits, v0, vocab_size, aligned4, x0, x1, x2, x3);
+                if (is_finite_f32(x0)) local_sum += double(expf(x0 - row_max));
+                if ((v0 + 1 < vocab_size) && is_finite_f32(x1)) local_sum += double(expf(x1 - row_max));
+                if ((v0 + 2 < vocab_size) && is_finite_f32(x2)) local_sum += double(expf(x2 - row_max));
+                if ((v0 + 3 < vocab_size) && is_finite_f32(x3)) local_sum += double(expf(x3 - row_max));
+            }
         }
     } else if (max_posinf) {
-        for (int32_t v = tid; v < vocab_size; v += 512) {
-            const float x = row_logits[v];
-            if (!is_nan_f32(x) && !is_finite_f32(x) && x > 0.0f) local_sum += 1.0;
+        for (int32_t base = 0; base < vocab_size; base += 2048) {
+            const int32_t v0 = base + (tid << 2);
+            if (v0 < vocab_size) {
+                float x0, x1, x2, x3;
+                load_f32x4_checked(row_logits, v0, vocab_size, aligned4, x0, x1, x2, x3);
+                if (!is_nan_f32(x0) && !is_finite_f32(x0) && x0 > 0.0f) local_sum += 1.0;
+                if ((v0 + 1 < vocab_size) && !is_nan_f32(x1) && !is_finite_f32(x1) && x1 > 0.0f) local_sum += 1.0;
+                if ((v0 + 2 < vocab_size) && !is_nan_f32(x2) && !is_finite_f32(x2) && x2 > 0.0f) local_sum += 1.0;
+                if ((v0 + 3 < vocab_size) && !is_nan_f32(x3) && !is_finite_f32(x3) && x3 > 0.0f) local_sum += 1.0;
+            }
         }
     }
 
@@ -675,10 +1002,12 @@ void compute_token_logprobs_topk_kernel(
     const int     lane    = tid & core::kWarpMask;
     const int32_t row_idx = int32_t(blockIdx.x);
     const float*  row_logits = full_logits_f32 + int64_t(row_idx) * vocab_size;
-    const int32_t k_eff   = (top_k_clamped < vocab_size) ? top_k_clamped : vocab_size;
+    const bool    aligned4   = (reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0u;
+    const int32_t k_eff      = (top_k_clamped < vocab_size) ? top_k_clamped : vocab_size;
 
-    __shared__ float    s_cand_val[1048];
-    __shared__ int32_t  s_cand_id[1048];
+    // 2560 + 20 = 2580 -> 2584 entries (~20.2 KiB LDS -> keeps 2 CTAs/CU occupancy!)
+    __shared__ float    s_cand_val[2584];
+    __shared__ int32_t  s_cand_id[2584];
     __shared__ float    s_top_val[20];
     __shared__ int32_t  s_top_id[20];
     __shared__ float    s_wv[kWaves];
@@ -695,51 +1024,83 @@ void compute_token_logprobs_topk_kernel(
     }
     if (tid == 0) s_cand_cnt = 0u;
 
-    // Pass 1: exact row max (NaN sanitized to -INFINITY)
+    // Pass 1: exact row max (bit-identical loop to chosen_only_kernel!)
     float local_max = -INFINITY;
-    for (int32_t v = tid; v < vocab_size; v += 512) {
-        const float x = row_logits[v];
-        if (!is_nan_f32(x) && x > local_max) local_max = x;
+    for (int32_t base = 0; base < vocab_size; base += 2048) {
+        const int32_t v0 = base + (tid << 2);
+        if (v0 < vocab_size) {
+            float x0, x1, x2, x3;
+            load_f32x4_checked(row_logits, v0, vocab_size, aligned4, x0, x1, x2, x3);
+            if (!is_nan_f32(x0) && x0 > local_max) local_max = x0;
+            if ((v0 + 1 < vocab_size) && !is_nan_f32(x1) && x1 > local_max) local_max = x1;
+            if ((v0 + 2 < vocab_size) && !is_nan_f32(x2) && x2 > local_max) local_max = x2;
+            if ((v0 + 3 < vocab_size) && !is_nan_f32(x3) && x3 > local_max) local_max = x3;
+        }
     }
     const float row_max    = block_max_512_f32(local_max, s_wv, &s_row_max);
     const bool  max_finite = is_finite_f32(row_max);
     const bool  max_posinf = (!max_finite && row_max > 0.0f);
 
-    // Pass 2: exact FP64-accumulated sum_exp + thresholded exact top-K selection
+    // Pass 2: exact FP64-accumulated sum_exp (bit-identical order to chosen_only!) + thresholded top-K
     double  local_sum = 0.0;
     float   thresh_v  = -INFINITY;
     int32_t thresh_id = 0x7FFFFFFF;
 
-    for (int32_t base = 0; base < vocab_size; base += 512) {
-        const int32_t v = base + tid;
-        float x = -INFINITY;
-        bool qualifies = false;
-        if (v < vocab_size) {
-            x = row_logits[v];
-            if (is_nan_f32(x)) x = -INFINITY;
+    for (int32_t base = 0; base < vocab_size; base += 2048) {
+        const int32_t v0 = base + (tid << 2);
+        float x0 = -INFINITY, x1 = -INFINITY, x2 = -INFINITY, x3 = -INFINITY;
+        bool q0 = false, q1 = false, q2 = false, q3 = false;
+        if (v0 < vocab_size) {
+            load_f32x4_checked(row_logits, v0, vocab_size, aligned4, x0, x1, x2, x3);
+            if (is_nan_f32(x0)) x0 = -INFINITY;
             if (max_finite) {
-                if (is_finite_f32(x)) local_sum += double(expf(x - row_max));
+                if (is_finite_f32(x0)) local_sum += double(expf(x0 - row_max));
             } else if (max_posinf) {
-                if (!is_finite_f32(x) && x > 0.0f) local_sum += 1.0;
+                if (!is_finite_f32(x0) && x0 > 0.0f) local_sum += 1.0;
             }
-            qualifies = (x > thresh_v) || (x == thresh_v && v < thresh_id);
+            q0 = (x0 > thresh_v) || (x0 == thresh_v && v0 < thresh_id);
+
+            if (v0 + 1 < vocab_size) {
+                if (is_nan_f32(x1)) x1 = -INFINITY;
+                if (max_finite) {
+                    if (is_finite_f32(x1)) local_sum += double(expf(x1 - row_max));
+                } else if (max_posinf) {
+                    if (!is_finite_f32(x1) && x1 > 0.0f) local_sum += 1.0;
+                }
+                q1 = (x1 > thresh_v) || (x1 == thresh_v && (v0 + 1) < thresh_id);
+            }
+            if (v0 + 2 < vocab_size) {
+                if (is_nan_f32(x2)) x2 = -INFINITY;
+                if (max_finite) {
+                    if (is_finite_f32(x2)) local_sum += double(expf(x2 - row_max));
+                } else if (max_posinf) {
+                    if (!is_finite_f32(x2) && x2 > 0.0f) local_sum += 1.0;
+                }
+                q2 = (x2 > thresh_v) || (x2 == thresh_v && (v0 + 2) < thresh_id);
+            }
+            if (v0 + 3 < vocab_size) {
+                if (is_nan_f32(x3)) x3 = -INFINITY;
+                if (max_finite) {
+                    if (is_finite_f32(x3)) local_sum += double(expf(x3 - row_max));
+                } else if (max_posinf) {
+                    if (!is_finite_f32(x3) && x3 > 0.0f) local_sum += 1.0;
+                }
+                q3 = (x3 > thresh_v) || (x3 == thresh_v && (v0 + 3) < thresh_id);
+            }
         }
 
-        const uint64_t qmask = __ballot(qualifies);
-        if (qmask != 0ULL) {
+        const uint32_t my_q = uint32_t(q0) + uint32_t(q1) + uint32_t(q2) + uint32_t(q3);
+        if (__ballot(my_q != 0u) != 0ULL) {
+            const uint32_t incl = warp_inclusive_scan_u32(my_q, lane);
+            const uint32_t wcnt = static_cast<uint32_t>(__shfl(static_cast<int>(incl), core::kWarpMask, core::kWarpSize));
             uint32_t wave_base = 0u;
-            if (lane == 0) {
-                wave_base = atomicAdd(&s_cand_cnt, static_cast<uint32_t>(__popcll(qmask)));
-            }
+            if (lane == 0) wave_base = atomicAdd(&s_cand_cnt, wcnt);
             wave_base = static_cast<uint32_t>(__shfl(static_cast<int>(wave_base), 0, core::kWarpSize));
-            if (qualifies) {
-                const uint32_t lane_off = static_cast<uint32_t>(__popcll(qmask & ((1ULL << lane) - 1ULL)));
-                const uint32_t pos = wave_base + lane_off;
-                if (pos < 1024u) {
-                    s_cand_val[pos] = x;
-                    s_cand_id[pos]  = v;
-                }
-            }
+            uint32_t pos = wave_base + (incl - my_q);
+            if (q0) { if (pos < 2560u) { s_cand_val[pos] = x0; s_cand_id[pos] = v0;     } ++pos; }
+            if (q1) { if (pos < 2560u) { s_cand_val[pos] = x1; s_cand_id[pos] = v0 + 1; } ++pos; }
+            if (q2) { if (pos < 2560u) { s_cand_val[pos] = x2; s_cand_id[pos] = v0 + 2; } ++pos; }
+            if (q3) { if (pos < 2560u) { s_cand_val[pos] = x3; s_cand_id[pos] = v0 + 3; } }
         }
         __syncthreads();
         const uint32_t cur_cnt = s_cand_cnt;
@@ -810,9 +1171,525 @@ void compute_token_logprobs_topk_kernel(
 
 // ============================================================================
 // 3. In-Place Penalties + Temperature + Exact Radix Top-K / Min-P / Top-P + Softmax
-//    - 1-CTA Exact Radix Kernel (used for small V or total_rows > 64)
-//    - 32-CTA/row Split-Vocab Pipeline (Wave32 + Wave64 safe!)
+//    - Shared float4 Penalty/Argmax & 1024-Thread Exact Radix Helpers
+//    - 1-CTA Exact Radix Kernel (small V or total_rows > 64)
+//    - Dynamic CU-Scaled Split-Vocab 4-Stage Pipeline (inline fallback in S3!)
 // ============================================================================
+__device__ __forceinline__ float apply_penalty_1(
+    float x,
+    int32_t gcnt, uint32_t seen_bit, bool has_seen,
+    bool use_rp, bool use_pp, bool use_fp,
+    float rp, float pp, float fp,
+    bool& modified
+) {
+    if (is_nan_f32(x)) { modified = true; return -INFINITY; }
+    if (!is_finite_f32(x)) return x;
+    if (use_rp) {
+        const bool pseen = (gcnt > 0) || (has_seen && (seen_bit != 0u));
+        if (pseen) {
+            x = (x > 0.0f) ? (x / rp) : (x * rp);
+            modified = true;
+        }
+    }
+    if (gcnt > 0) {
+        if (use_fp) { x -= fp * float(gcnt); modified = true; }
+        if (use_pp) { x -= pp; modified = true; }
+    }
+    if (is_nan_f32(x)) { x = -INFINITY; modified = true; }
+    return x;
+}
+
+__device__ __forceinline__ void apply_penalties_and_argmax_range(
+    float*          row_logits,
+    int32_t         v_start,      // must be multiple of 4
+    int32_t         v_end,
+    int32_t         tid,
+    int32_t         stride_threads,
+    const uint32_t* slot_seen,
+    const uint16_t* slot_gen,
+    const int32_t*  s_la,
+    int             n_la,
+    bool            use_rp,
+    bool            use_pp,
+    bool            use_fp,
+    float           rp,
+    float           pp,
+    float           fp,
+    float&          best_val,
+    int32_t&        best_id
+) {
+    const bool has_penalties = use_rp || use_pp || use_fp;
+    const bool aligned4      = (reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0u;
+    const bool gen_aligned2  = (slot_gen != nullptr) &&
+                               ((reinterpret_cast<uintptr_t>(slot_gen) & 7u) == 0u);
+    const int32_t stride4    = stride_threads << 2;
+
+    if (!has_penalties) {
+        for (int32_t v0 = v_start + (tid << 2); v0 < v_end; v0 += stride4) {
+            float x0, x1, x2, x3;
+            load_f32x4_checked(row_logits, v0, v_end, aligned4, x0, x1, x2, x3);
+            bool mod = false;
+            if (is_nan_f32(x0)) { x0 = -INFINITY; mod = true; }
+            if ((v0 + 1 < v_end) && is_nan_f32(x1)) { x1 = -INFINITY; mod = true; }
+            if ((v0 + 2 < v_end) && is_nan_f32(x2)) { x2 = -INFINITY; mod = true; }
+            if ((v0 + 3 < v_end) && is_nan_f32(x3)) { x3 = -INFINITY; mod = true; }
+            if (mod) {
+                store_f32x4_checked(row_logits, v0, v_end, aligned4, x0, x1, x2, x3);
+            }
+            if (x0 > best_val || (x0 == best_val && v0 < best_id)) { best_val = x0; best_id = v0; }
+            if ((v0 + 1 < v_end) && (x1 > best_val || (x1 == best_val && (v0 + 1) < best_id))) { best_val = x1; best_id = v0 + 1; }
+            if ((v0 + 2 < v_end) && (x2 > best_val || (x2 == best_val && (v0 + 2) < best_id))) { best_val = x2; best_id = v0 + 2; }
+            if ((v0 + 3 < v_end) && (x3 > best_val || (x3 == best_val && (v0 + 3) < best_id))) { best_val = x3; best_id = v0 + 3; }
+        }
+        return;
+    }
+
+    const bool has_seen = (slot_seen != nullptr);
+    for (int32_t v0 = v_start + (tid << 2); v0 < v_end; v0 += stride4) {
+        float x0, x1, x2, x3;
+        load_f32x4_checked(row_logits, v0, v_end, aligned4, x0, x1, x2, x3);
+
+        int32_t g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+        if (slot_gen != nullptr) {
+            if (gen_aligned2 && (v0 + 3 < v_end)) {
+                const uint2 gv = *reinterpret_cast<const uint2*>(slot_gen + v0);
+                g0 = static_cast<int32_t>(gv.x & 0xFFFFu);
+                g1 = static_cast<int32_t>(gv.x >> 16);
+                g2 = static_cast<int32_t>(gv.y & 0xFFFFu);
+                g3 = static_cast<int32_t>(gv.y >> 16);
+            } else {
+                g0 = int32_t(slot_gen[v0]);
+                if (v0 + 1 < v_end) g1 = int32_t(slot_gen[v0 + 1]);
+                if (v0 + 2 < v_end) g2 = int32_t(slot_gen[v0 + 2]);
+                if (v0 + 3 < v_end) g3 = int32_t(slot_gen[v0 + 3]);
+            }
+        }
+        if (n_la > 0) {
+            for (int i = 0; i < n_la; ++i) {
+                const uint32_t d = static_cast<uint32_t>(s_la[i] - v0);
+                if (d < 4u) {
+                    if (d == 0u)      ++g0;
+                    else if (d == 1u) ++g1;
+                    else if (d == 2u) ++g2;
+                    else              ++g3;
+                }
+            }
+        }
+
+        // Since v0 is a multiple of 4, [v0..v0+3] never crosses a 32-bit word boundary.
+        const uint32_t seen_nib = (use_rp && has_seen)
+            ? ((slot_seen[v0 >> 5] >> (v0 & 31)) & 0xFu) : 0u;
+
+        bool mod = false;
+        x0 = apply_penalty_1(x0, g0, seen_nib & 1u, has_seen, use_rp, use_pp, use_fp, rp, pp, fp, mod);
+        if (v0 + 1 < v_end) {
+            x1 = apply_penalty_1(x1, g1, seen_nib & 2u, has_seen, use_rp, use_pp, use_fp, rp, pp, fp, mod);
+        }
+        if (v0 + 2 < v_end) {
+            x2 = apply_penalty_1(x2, g2, seen_nib & 4u, has_seen, use_rp, use_pp, use_fp, rp, pp, fp, mod);
+        }
+        if (v0 + 3 < v_end) {
+            x3 = apply_penalty_1(x3, g3, seen_nib & 8u, has_seen, use_rp, use_pp, use_fp, rp, pp, fp, mod);
+        }
+        if (mod) {
+            store_f32x4_checked(row_logits, v0, v_end, aligned4, x0, x1, x2, x3);
+        }
+
+        if (x0 > best_val || (x0 == best_val && v0 < best_id)) { best_val = x0; best_id = v0; }
+        if ((v0 + 1 < v_end) && (x1 > best_val || (x1 == best_val && (v0 + 1) < best_id))) { best_val = x1; best_id = v0 + 1; }
+        if ((v0 + 2 < v_end) && (x2 > best_val || (x2 == best_val && (v0 + 2) < best_id))) { best_val = x2; best_id = v0 + 2; }
+        if ((v0 + 3 < v_end) && (x3 > best_val || (x3 == best_val && (v0 + 3) < best_id))) { best_val = x3; best_id = v0 + 3; }
+    }
+}
+
+struct RadixFilterScalars {
+    double   block_sum_f64;
+    uint32_t prefix_val;
+    uint32_t prefix_mask;
+    uint32_t above_cnt;
+    uint32_t chosen_cnt;
+    uint64_t cum_w_above_fp;
+    uint32_t chunk_ties;
+    int32_t  done;
+};
+
+__device__ __forceinline__ void block_radix_filter_softmax_1024(
+    float*                         row_logits,
+    const SybilaSlotSamplingDesc&  desc,
+    float                          max_logit,
+    int32_t                        argmax_id,
+    int32_t                        vocab_size,
+    double*                        s_wave_sum,
+    uint32_t*                      s_wave_u32,
+    uint32_t*                      s_wave_off,
+    uint32_t*                      s_hist,
+    unsigned long long*            s_wsum_fp,
+    RadixFilterScalars&            sc
+) {
+    constexpr double kFpScale    = 17592186044416.0; // 2^44
+    constexpr double kInvFpScale = 1.0 / kFpScale;   // 2^-44 exact
+    constexpr int    kWaves      = core::kWavesPerBlock<1024>;
+
+    const int  tid      = int(threadIdx.x);
+    const int  wave     = tid >> core::kWarpShift;
+    const int  lane     = tid & core::kWarpMask;
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0u;
+
+    if (desc.top_k >= 1 && desc.top_k < vocab_size) {
+        if (desc.top_k == 1) {
+            for (int base = 0; base < vocab_size; base += 4096) {
+                const int v0 = base + (tid << 2);
+                if (v0 < vocab_size) {
+                    store_f32x4_checked(
+                        row_logits, v0, vocab_size, aligned4,
+                        (v0     == argmax_id) ? 1.0f : 0.0f,
+                        (v0 + 1 == argmax_id) ? 1.0f : 0.0f,
+                        (v0 + 2 == argmax_id) ? 1.0f : 0.0f,
+                        (v0 + 3 == argmax_id) ? 1.0f : 0.0f);
+                }
+            }
+            return;
+        }
+        const uint32_t target_k = static_cast<uint32_t>(desc.top_k);
+        if (tid == 0) { sc.prefix_val = 0u; sc.prefix_mask = 0u; sc.above_cnt = 0u; sc.done = 0; }
+        __syncthreads();
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = 24 - pass * 8;
+            if (tid < 256) s_hist[tid] = 0u;
+            __syncthreads();
+            const uint32_t pmask = sc.prefix_mask, pval = sc.prefix_val;
+            for (int base = 0; base < vocab_size; base += 4096) {
+                const int v0 = base + (tid << 2);
+                if (v0 < vocab_size) {
+                    float x0, x1, x2, x3;
+                    load_f32x4_checked(row_logits, v0, vocab_size, aligned4, x0, x1, x2, x3);
+                    const uint32_t k0 = f32_to_ordered_u32(x0);
+                    if ((k0 & pmask) == pval) atomicAdd(&s_hist[(k0 >> shift) & 0xFFu], 1u);
+                    if (v0 + 1 < vocab_size) {
+                        const uint32_t k1 = f32_to_ordered_u32(x1);
+                        if ((k1 & pmask) == pval) atomicAdd(&s_hist[(k1 >> shift) & 0xFFu], 1u);
+                    }
+                    if (v0 + 2 < vocab_size) {
+                        const uint32_t k2 = f32_to_ordered_u32(x2);
+                        if ((k2 & pmask) == pval) atomicAdd(&s_hist[(k2 >> shift) & 0xFFu], 1u);
+                    }
+                    if (v0 + 3 < vocab_size) {
+                        const uint32_t k3 = f32_to_ordered_u32(x3);
+                        if ((k3 & pmask) == pval) atomicAdd(&s_hist[(k3 >> shift) & 0xFFu], 1u);
+                    }
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t acc = sc.above_cnt, chosen_b = 0u;
+                for (int b = 255; b >= 0; --b) {
+                    const uint32_t c = s_hist[b];
+                    if (acc + c >= target_k) { chosen_b = static_cast<uint32_t>(b); break; }
+                    acc += c;
+                }
+                sc.above_cnt   = acc;
+                sc.prefix_val  = pval | (chosen_b << shift);
+                sc.prefix_mask = pmask | (0xFFu << shift);
+                sc.done        = (s_hist[chosen_b] <= 1u) ? 1 : 0;
+            }
+            __syncthreads();
+            if (sc.done) break;
+        }
+
+        const uint32_t final_val    = sc.prefix_val;
+        const uint32_t final_mask   = sc.prefix_mask;
+        const uint32_t ties_allowed = (target_k > sc.above_cnt) ? (target_k - sc.above_cnt) : 0u;
+        uint32_t ties_kept_so_far   = 0u;
+
+        for (int base = 0; base < vocab_size; base += 4096) {
+            const int v0 = base + (tid << 2);
+            float x0 = -INFINITY, x1 = -INFINITY, x2 = -INFINITY, x3 = -INFINITY;
+            bool a0 = false, a1 = false, a2 = false, a3 = false;
+            bool t0 = false, t1 = false, t2 = false, t3 = false;
+            if (v0 < vocab_size) {
+                load_f32x4_checked(row_logits, v0, vocab_size, aligned4, x0, x1, x2, x3);
+                const uint32_t m0 = f32_to_ordered_u32(x0) & final_mask;
+                a0 = (m0 > final_val); t0 = (m0 == final_val);
+                if (v0 + 1 < vocab_size) {
+                    const uint32_t m1 = f32_to_ordered_u32(x1) & final_mask;
+                    a1 = (m1 > final_val); t1 = (m1 == final_val);
+                }
+                if (v0 + 2 < vocab_size) {
+                    const uint32_t m2 = f32_to_ordered_u32(x2) & final_mask;
+                    a2 = (m2 > final_val); t2 = (m2 == final_val);
+                }
+                if (v0 + 3 < vocab_size) {
+                    const uint32_t m3 = f32_to_ordered_u32(x3) & final_mask;
+                    a3 = (m3 > final_val); t3 = (m3 == final_val);
+                }
+            }
+            const uint32_t my_ties = uint32_t(t0) + uint32_t(t1) + uint32_t(t2) + uint32_t(t3);
+            uint32_t lane_exc = 0u, wave_cnt = 0u;
+            if (__ballot(my_ties != 0u) != 0ULL) {
+                const uint32_t incl = warp_inclusive_scan_u32(my_ties, lane);
+                lane_exc = incl - my_ties;
+                wave_cnt = static_cast<uint32_t>(__shfl(static_cast<int>(incl), core::kWarpMask, core::kWarpSize));
+            }
+            if (lane == 0) s_wave_u32[wave] = wave_cnt;
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t run = 0u;
+                #pragma unroll
+                for (int w = 0; w < kWaves; ++w) { s_wave_off[w] = run; run += s_wave_u32[w]; }
+                sc.chunk_ties = run;
+            }
+            __syncthreads();
+            if (v0 < vocab_size) {
+                uint32_t rank = ties_kept_so_far + s_wave_off[wave] + lane_exc;
+                bool mod = false;
+                if (!(a0 || (t0 && rank < ties_allowed))) { x0 = -INFINITY; mod = true; }
+                if (t0) ++rank;
+                if (v0 + 1 < vocab_size) {
+                    if (!(a1 || (t1 && rank < ties_allowed))) { x1 = -INFINITY; mod = true; }
+                    if (t1) ++rank;
+                }
+                if (v0 + 2 < vocab_size) {
+                    if (!(a2 || (t2 && rank < ties_allowed))) { x2 = -INFINITY; mod = true; }
+                    if (t2) ++rank;
+                }
+                if (v0 + 3 < vocab_size) {
+                    if (!(a3 || (t3 && rank < ties_allowed))) { x3 = -INFINITY; mod = true; }
+                }
+                if (mod) {
+                    store_f32x4_checked(row_logits, v0, vocab_size, aligned4, x0, x1, x2, x3);
+                }
+            }
+            ties_kept_so_far += sc.chunk_ties;
+        }
+    }
+
+    const bool  use_min_p     = (is_finite_f32(desc.min_p) && desc.min_p > 0.0f);
+    const float min_p_clamped = use_min_p ? fminf(desc.min_p, 1.0f) : 0.0f;
+    const float min_p_log_cut = use_min_p ? (logf(min_p_clamped) - 1e-3f) : -INFINITY;
+    const float temp          = desc.temperature;
+
+    auto eval_w = [&](float x, int32_t v) -> float {
+        if (!is_finite_f32(x)) return 0.0f;
+        if (v == argmax_id) return 1.0f;
+        const float z = (x - max_logit) / temp;
+        if (!use_min_p || z >= min_p_log_cut) {
+            const float ew = expf(z);
+            if (!use_min_p || ew >= min_p_clamped) return ew;
+        }
+        return 0.0f;
+    };
+
+    double local_sum_w = 0.0;
+    for (int base = 0; base < vocab_size; base += 4096) {
+        const int v0 = base + (tid << 2);
+        if (v0 < vocab_size) {
+            float x0, x1, x2, x3;
+            load_f32x4_checked(row_logits, v0, vocab_size, aligned4, x0, x1, x2, x3);
+            const float w0 = eval_w(x0, v0);
+            const float w1 = (v0 + 1 < vocab_size) ? eval_w(x1, v0 + 1) : 0.0f;
+            const float w2 = (v0 + 2 < vocab_size) ? eval_w(x2, v0 + 2) : 0.0f;
+            const float w3 = (v0 + 3 < vocab_size) ? eval_w(x3, v0 + 3) : 0.0f;
+            store_f32x4_checked(row_logits, v0, vocab_size, aligned4, w0, w1, w2, w3);
+            local_sum_w += double(w0);
+            local_sum_w += double(w1);
+            local_sum_w += double(w2);
+            local_sum_w += double(w3);
+        }
+    }
+    double sum_w = block_sum_1024_f64(local_sum_w, s_wave_sum, &sc.block_sum_f64);
+    if (sum_w <= 0.0 || !is_finite_f64(sum_w)) {
+        if (tid == 0) row_logits[argmax_id] = 1.0f;
+        sum_w = 1.0;
+        __syncthreads();
+    }
+
+    if (is_finite_f32(desc.top_p) && desc.top_p > 0.0f && desc.top_p < 1.0f) {
+        const double   target_w    = double(desc.top_p) * sum_w;
+        const uint64_t target_w_fp = static_cast<uint64_t>(ceil(target_w * kFpScale));
+
+        if (tid == 0) {
+            sc.prefix_val = 0u; sc.prefix_mask = 0u; sc.above_cnt = 0u;
+            sc.chosen_cnt = 0u; sc.cum_w_above_fp = 0ull; sc.done = 0;
+        }
+        __syncthreads();
+
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = 24 - pass * 8;
+            if (tid < 256) { s_hist[tid] = 0u; s_wsum_fp[tid] = 0ull; }
+            __syncthreads();
+            const uint32_t pmask = sc.prefix_mask, pval = sc.prefix_val;
+            auto hist_w = [&](float w) {
+                if (w > 0.0f) {
+                    const uint32_t wu = __builtin_bit_cast(uint32_t, w);
+                    if ((wu & pmask) == pval) {
+                        const uint32_t bin = (wu >> shift) & 0xFFu;
+                        const unsigned long long w_fp = static_cast<unsigned long long>(double(w) * kFpScale + 0.5);
+                        atomicAdd(&s_hist[bin], 1u);
+                        if (w_fp != 0ull) atomicAdd(&s_wsum_fp[bin], w_fp);
+                    }
+                }
+            };
+            for (int base = 0; base < vocab_size; base += 4096) {
+                const int v0 = base + (tid << 2);
+                if (v0 < vocab_size) {
+                    float w0, w1, w2, w3;
+                    load_f32x4_checked(row_logits, v0, vocab_size, aligned4, w0, w1, w2, w3);
+                    hist_w(w0);
+                    if (v0 + 1 < vocab_size) hist_w(w1);
+                    if (v0 + 2 < vocab_size) hist_w(w2);
+                    if (v0 + 3 < vocab_size) hist_w(w3);
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint64_t acc_w = sc.cum_w_above_fp, last_acc_w = acc_w;
+                uint32_t acc_c = sc.above_cnt,      last_acc_c = acc_c;
+                int chosen_b = -1, last_nonempty_b = -1;
+                for (int b = 255; b >= 0; --b) {
+                    const uint32_t c = s_hist[b];
+                    if (c == 0u) continue;
+                    const uint64_t bw = static_cast<uint64_t>(s_wsum_fp[b]);
+                    last_nonempty_b = b; last_acc_w = acc_w; last_acc_c = acc_c;
+                    if ((acc_w + bw >= target_w_fp) && (acc_c + c >= 1u)) { chosen_b = b; break; }
+                    acc_w += bw; acc_c += c;
+                }
+                if (chosen_b < 0) {
+                    chosen_b = (last_nonempty_b >= 0) ? last_nonempty_b : 0;
+                    acc_w = last_acc_w; acc_c = last_acc_c;
+                }
+                sc.cum_w_above_fp = acc_w;
+                sc.above_cnt      = acc_c;
+                sc.chosen_cnt     = s_hist[chosen_b];
+                sc.prefix_val     = pval | (static_cast<uint32_t>(chosen_b) << shift);
+                sc.prefix_mask    = pmask | (0xFFu << shift);
+                sc.done           = (s_hist[chosen_b] <= 1u) ? 1 : 0;
+            }
+            __syncthreads();
+            if (sc.done) break;
+        }
+
+        const uint32_t final_val      = sc.prefix_val;
+        const uint32_t final_mask     = sc.prefix_mask;
+        const uint32_t cum_cnt_above  = sc.above_cnt;
+        const uint32_t chosen_bin_cnt = sc.chosen_cnt;
+        const uint64_t cum_w_above_fp = sc.cum_w_above_fp;
+
+        uint32_t ties_needed = 1u;
+        if (!sc.done) {
+            const double   tau    = double(__builtin_bit_cast(float, final_val));
+            const uint64_t tau_fp = static_cast<uint64_t>(tau * kFpScale + 0.5);
+            if (cum_cnt_above > 0u && cum_w_above_fp >= target_w_fp) {
+                ties_needed = 0u;
+            } else {
+                const uint64_t rem_fp = (target_w_fp > cum_w_above_fp) ? (target_w_fp - cum_w_above_fp) : 0ull;
+                if (tau_fp > 0ull) {
+                    const uint64_t need = (rem_fp == 0ull) ? 1ull : ((rem_fp + tau_fp - 1ull) / tau_fp);
+                    ties_needed = (need > uint64_t(chosen_bin_cnt)) ? chosen_bin_cnt : static_cast<uint32_t>(need);
+                } else {
+                    const double cum_w_above = double(cum_w_above_fp) * kInvFpScale;
+                    const double rem    = (target_w > cum_w_above) ? (target_w - cum_w_above) : 0.0;
+                    const double need_d = (tau > 0.0) ? ceil(rem / tau) : 1.0;
+                    ties_needed = (need_d >= double(chosen_bin_cnt)) ? chosen_bin_cnt : static_cast<uint32_t>(need_d);
+                }
+                if (ties_needed < 1u) ties_needed = 1u;
+            }
+        }
+
+        uint32_t ties_kept_so_far = 0u;
+        double   local_final_sum  = 0.0;
+        for (int base = 0; base < vocab_size; base += 4096) {
+            const int v0 = base + (tid << 2);
+            float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+            bool a0 = false, a1 = false, a2 = false, a3 = false;
+            bool t0 = false, t1 = false, t2 = false, t3 = false;
+            if (v0 < vocab_size) {
+                load_f32x4_checked(row_logits, v0, vocab_size, aligned4, w0, w1, w2, w3);
+                if (w0 > 0.0f) { const uint32_t wm = __builtin_bit_cast(uint32_t, w0) & final_mask; a0 = (wm > final_val); t0 = (wm == final_val); }
+                if ((v0 + 1 < vocab_size) && w1 > 0.0f) { const uint32_t wm = __builtin_bit_cast(uint32_t, w1) & final_mask; a1 = (wm > final_val); t1 = (wm == final_val); }
+                if ((v0 + 2 < vocab_size) && w2 > 0.0f) { const uint32_t wm = __builtin_bit_cast(uint32_t, w2) & final_mask; a2 = (wm > final_val); t2 = (wm == final_val); }
+                if ((v0 + 3 < vocab_size) && w3 > 0.0f) { const uint32_t wm = __builtin_bit_cast(uint32_t, w3) & final_mask; a3 = (wm > final_val); t3 = (wm == final_val); }
+            }
+            const uint32_t my_ties = uint32_t(t0) + uint32_t(t1) + uint32_t(t2) + uint32_t(t3);
+            uint32_t lane_exc = 0u, wave_cnt = 0u;
+            if (__ballot(my_ties != 0u) != 0ULL) {
+                const uint32_t incl = warp_inclusive_scan_u32(my_ties, lane);
+                lane_exc = incl - my_ties;
+                wave_cnt = static_cast<uint32_t>(__shfl(static_cast<int>(incl), core::kWarpMask, core::kWarpSize));
+            }
+            if (lane == 0) s_wave_u32[wave] = wave_cnt;
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t run = 0u;
+                #pragma unroll
+                for (int wi = 0; wi < kWaves; ++wi) { s_wave_off[wi] = run; run += s_wave_u32[wi]; }
+                sc.chunk_ties = run;
+            }
+            __syncthreads();
+            if (v0 < vocab_size) {
+                uint32_t rank = ties_kept_so_far + s_wave_off[wave] + lane_exc;
+                bool mod = false;
+                if (a0 || (t0 && rank < ties_needed)) local_final_sum += double(w0);
+                else if (w0 > 0.0f) { w0 = 0.0f; mod = true; }
+                if (t0) ++rank;
+
+                if (v0 + 1 < vocab_size) {
+                    if (a1 || (t1 && rank < ties_needed)) local_final_sum += double(w1);
+                    else if (w1 > 0.0f) { w1 = 0.0f; mod = true; }
+                    if (t1) ++rank;
+                }
+                if (v0 + 2 < vocab_size) {
+                    if (a2 || (t2 && rank < ties_needed)) local_final_sum += double(w2);
+                    else if (w2 > 0.0f) { w2 = 0.0f; mod = true; }
+                    if (t2) ++rank;
+                }
+                if (v0 + 3 < vocab_size) {
+                    if (a3 || (t3 && rank < ties_needed)) local_final_sum += double(w3);
+                    else if (w3 > 0.0f) { w3 = 0.0f; mod = true; }
+                }
+                if (mod) {
+                    store_f32x4_checked(row_logits, v0, vocab_size, aligned4, w0, w1, w2, w3);
+                }
+            }
+            ties_kept_so_far += sc.chunk_ties;
+        }
+        double final_sum_w = block_sum_1024_f64(local_final_sum, s_wave_sum, &sc.block_sum_f64);
+        if (final_sum_w <= 0.0 || !is_finite_f64(final_sum_w)) {
+            if (tid == 0) row_logits[argmax_id] = 1.0f;
+            final_sum_w = 1.0;
+            __syncthreads();
+        }
+        sum_w = final_sum_w;
+    }
+
+    if (sum_w <= 0.0 || !is_finite_f64(sum_w)) {
+        for (int base = 0; base < vocab_size; base += 4096) {
+            const int v0 = base + (tid << 2);
+            if (v0 < vocab_size) {
+                store_f32x4_checked(
+                    row_logits, v0, vocab_size, aligned4,
+                    (v0     == argmax_id) ? 1.0f : 0.0f,
+                    (v0 + 1 == argmax_id) ? 1.0f : 0.0f,
+                    (v0 + 2 == argmax_id) ? 1.0f : 0.0f,
+                    (v0 + 3 == argmax_id) ? 1.0f : 0.0f);
+            }
+        }
+        return;
+    }
+    const double inv_sum = 1.0 / sum_w;
+    for (int base = 0; base < vocab_size; base += 4096) {
+        const int v0 = base + (tid << 2);
+        if (v0 < vocab_size) {
+            float w0, w1, w2, w3;
+            load_f32x4_checked(row_logits, v0, vocab_size, aligned4, w0, w1, w2, w3);
+            const float p0 = (w0 > 0.0f) ? static_cast<float>(double(w0) * inv_sum) : 0.0f;
+            const float p1 = (w1 > 0.0f) ? static_cast<float>(double(w1) * inv_sum) : 0.0f;
+            const float p2 = (w2 > 0.0f) ? static_cast<float>(double(w2) * inv_sum) : 0.0f;
+            const float p3 = (w3 > 0.0f) ? static_cast<float>(double(w3) * inv_sum) : 0.0f;
+            store_f32x4_checked(row_logits, v0, vocab_size, aligned4, p0, p1, p2, p3);
+        }
+    }
+}
+
 __global__ __launch_bounds__(1024, 1)
 void apply_penalties_and_filter_probs_kernel(
     float*                        __restrict__ full_logits_f32,
@@ -828,9 +1705,7 @@ void apply_penalties_and_filter_probs_kernel(
     int32_t rows_per_req,
     int32_t vocab_size
 ) {
-    constexpr double kFpScale    = 17592186044416.0; // 2^44
-    constexpr double kInvFpScale = 1.0 / kFpScale;   // 2^-44 exact
-    constexpr int    kWaves      = core::kWavesPerBlock<1024>;
+    constexpr int kWaves = core::kWavesPerBlock<1024>;
 
     const int tid     = int(threadIdx.x);
     const int wave    = tid >> core::kWarpShift;
@@ -860,14 +1735,7 @@ void apply_penalties_and_filter_probs_kernel(
     __shared__ unsigned long long s_wsum_fp[256];
     __shared__ float              s_max_logit;
     __shared__ int32_t            s_argmax_id;
-    __shared__ double             s_block_sum_f64;
-    __shared__ uint32_t           s_prefix_val;
-    __shared__ uint32_t           s_prefix_mask;
-    __shared__ uint32_t           s_above_cnt;
-    __shared__ uint32_t           s_chosen_cnt;
-    __shared__ uint64_t           s_cum_w_above_fp;
-    __shared__ uint32_t           s_chunk_ties;
-    __shared__ int32_t            s_done;
+    __shared__ RadixFilterScalars s_sc;
 
     int n_la = 0;
     if (lookahead_ids != nullptr) {
@@ -884,34 +1752,14 @@ void apply_penalties_and_filter_probs_kernel(
     const bool use_rp = (is_finite_f32(rp) && rp > 0.0f && rp != 1.0f);
     const bool use_pp = (is_finite_f32(pp) && pp != 0.0f);
     const bool use_fp = (is_finite_f32(fp) && fp != 0.0f);
-    const bool has_penalties = use_rp || use_pp || use_fp;
 
     float   best_val = -INFINITY;
     int32_t best_id  = 0x7FFFFFFF;
-
-    for (int v = tid; v < vocab_size; v += 1024) {
-        float x = row_logits[v];
-        bool modified = false;
-        if (is_nan_f32(x)) { x = -INFINITY; modified = true; }
-        if (has_penalties && is_finite_f32(x)) {
-            int32_t gcnt = (slot_gen != nullptr) ? int32_t(slot_gen[v]) : 0;
-            for (int i = 0; i < n_la; ++i) if (s_la[i] == v) ++gcnt;
-            if (use_rp) {
-                bool pseen = (gcnt > 0);
-                if (!pseen && slot_seen != nullptr) {
-                    pseen = ((slot_seen[v >> 5] >> (v & 31)) & 1u) != 0u;
-                }
-                if (pseen) { x = (x > 0.0f) ? (x / rp) : (x * rp); modified = true; }
-            }
-            if (gcnt > 0) {
-                if (use_fp) { x -= fp * float(gcnt); modified = true; }
-                if (use_pp) { x -= pp; modified = true; }
-            }
-            if (is_nan_f32(x)) { x = -INFINITY; modified = true; }
-        }
-        if (modified) row_logits[v] = x;
-        if (x > best_val || (x == best_val && v < best_id)) { best_val = x; best_id = v; }
-    }
+    apply_penalties_and_argmax_range(
+        row_logits, 0, vocab_size, tid, 1024,
+        slot_seen, slot_gen, s_la, n_la,
+        use_rp, use_pp, use_fp, rp, pp, fp,
+        best_val, best_id);
 
     warp_argmax_f32(best_val, best_id);
     if (lane == 0) { s_wave_val[wave] = best_val; s_wave_id[wave] = best_id; }
@@ -937,242 +1785,35 @@ void apply_penalties_and_filter_probs_kernel(
     if (!is_finite_f32(desc.temperature) || desc.temperature <= 0.0f || desc.temperature < 1e-6f) return;
 
     if (!is_finite_f32(max_logit)) {
-        for (int v = tid; v < vocab_size; v += 1024) row_logits[v] = (v == argmax_id) ? 1.0f : 0.0f;
+        const bool aligned4 = (reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0u;
+        for (int base = 0; base < vocab_size; base += 4096) {
+            const int v0 = base + (tid << 2);
+            if (v0 < vocab_size) {
+                store_f32x4_checked(
+                    row_logits, v0, vocab_size, aligned4,
+                    (v0     == argmax_id) ? 1.0f : 0.0f,
+                    (v0 + 1 == argmax_id) ? 1.0f : 0.0f,
+                    (v0 + 2 == argmax_id) ? 1.0f : 0.0f,
+                    (v0 + 3 == argmax_id) ? 1.0f : 0.0f);
+            }
+        }
         return;
     }
 
-    if (desc.top_k >= 1 && desc.top_k < vocab_size) {
-        if (desc.top_k == 1) {
-            for (int v = tid; v < vocab_size; v += 1024) row_logits[v] = (v == argmax_id) ? 1.0f : 0.0f;
-            return;
-        }
-        const uint32_t target_k = static_cast<uint32_t>(desc.top_k);
-        if (tid == 0) { s_prefix_val = 0u; s_prefix_mask = 0u; s_above_cnt = 0u; s_done = 0; }
-        __syncthreads();
-        for (int pass = 0; pass < 4; ++pass) {
-            const int shift = 24 - pass * 8;
-            if (tid < 256) s_hist[tid] = 0u;
-            __syncthreads();
-            const uint32_t pmask = s_prefix_mask, pval = s_prefix_val;
-            for (int v = tid; v < vocab_size; v += 1024) {
-                const uint32_t key = f32_to_ordered_u32(row_logits[v]);
-                if ((key & pmask) == pval) atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
-            }
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t acc = s_above_cnt, chosen_b = 0u;
-                for (int b = 255; b >= 0; --b) {
-                    const uint32_t c = s_hist[b];
-                    if (acc + c >= target_k) { chosen_b = static_cast<uint32_t>(b); break; }
-                    acc += c;
-                }
-                s_above_cnt   = acc;
-                s_prefix_val  = pval | (chosen_b << shift);
-                s_prefix_mask = pmask | (0xFFu << shift);
-                s_done        = (s_hist[chosen_b] <= 1u) ? 1 : 0;
-            }
-            __syncthreads();
-            if (s_done) break;
-        }
-
-        const uint32_t final_val    = s_prefix_val;
-        const uint32_t final_mask   = s_prefix_mask;
-        const uint32_t ties_allowed = (target_k > s_above_cnt) ? (target_k - s_above_cnt) : 0u;
-        uint32_t ties_kept_so_far   = 0u;
-
-        for (int base = 0; base < vocab_size; base += 1024) {
-            const int v = base + tid;
-            const bool in_range = (v < vocab_size);
-            bool is_above = false, is_tie = false;
-            if (in_range) {
-                const uint32_t km = f32_to_ordered_u32(row_logits[v]) & final_mask;
-                is_above = (km > final_val); is_tie = (km == final_val);
-            }
-            const uint64_t tie_mask = __ballot(is_tie);
-            const uint32_t wave_cnt = static_cast<uint32_t>(__popcll(tie_mask));
-            const uint32_t lane_exc = static_cast<uint32_t>(__popcll(tie_mask & ((1ULL << lane) - 1ULL)));
-            if (lane == 0) s_wave_u32[wave] = wave_cnt;
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t run = 0u;
-                #pragma unroll
-                for (int w = 0; w < kWaves; ++w) { s_wave_off[w] = run; run += s_wave_u32[w]; }
-                s_chunk_ties = run;
-            }
-            __syncthreads();
-            const uint32_t tie_rank = ties_kept_so_far + s_wave_off[wave] + lane_exc;
-            if (in_range && !(is_above || (is_tie && tie_rank < ties_allowed))) row_logits[v] = -INFINITY;
-            ties_kept_so_far += s_chunk_ties;
-        }
-    }
-
-    const bool  use_min_p     = (is_finite_f32(desc.min_p) && desc.min_p > 0.0f);
-    const float min_p_clamped = use_min_p ? fminf(desc.min_p, 1.0f) : 0.0f;
-    const float min_p_log_cut = use_min_p ? (logf(min_p_clamped) - 1e-3f) : -INFINITY;
-    const float temp          = desc.temperature;
-
-    double local_sum_w = 0.0;
-    for (int v = tid; v < vocab_size; v += 1024) {
-        const float x = row_logits[v];
-        float w = 0.0f;
-        if (is_finite_f32(x)) {
-            if (v == argmax_id) w = 1.0f;
-            else {
-                const float z = (x - max_logit) / temp;
-                if (!use_min_p || z >= min_p_log_cut) {
-                    const float ew = expf(z);
-                    if (!use_min_p || ew >= min_p_clamped) w = ew;
-                }
-            }
-        }
-        row_logits[v] = w;
-        local_sum_w += double(w);
-    }
-    double sum_w = block_sum_1024_f64(local_sum_w, s_wave_sum, &s_block_sum_f64);
-
-    if (is_finite_f32(desc.top_p) && desc.top_p > 0.0f && desc.top_p < 1.0f) {
-        const double   target_w    = double(desc.top_p) * sum_w;
-        const uint64_t target_w_fp = static_cast<uint64_t>(ceil(target_w * kFpScale));
-
-        if (tid == 0) {
-            s_prefix_val = 0u; s_prefix_mask = 0u; s_above_cnt = 0u;
-            s_chosen_cnt = 0u; s_cum_w_above_fp = 0ull; s_done = 0;
-        }
-        __syncthreads();
-
-        for (int pass = 0; pass < 4; ++pass) {
-            const int shift = 24 - pass * 8;
-            if (tid < 256) { s_hist[tid] = 0u; s_wsum_fp[tid] = 0ull; }
-            __syncthreads();
-            const uint32_t pmask = s_prefix_mask, pval = s_prefix_val;
-            for (int v = tid; v < vocab_size; v += 1024) {
-                const float w = row_logits[v];
-                if (w > 0.0f) {
-                    const uint32_t wu = __builtin_bit_cast(uint32_t, w);
-                    if ((wu & pmask) == pval) {
-                        const uint32_t bin = (wu >> shift) & 0xFFu;
-                        const unsigned long long w_fp = static_cast<unsigned long long>(double(w) * kFpScale + 0.5);
-                        atomicAdd(&s_hist[bin], 1u);
-                        if (w_fp != 0ull) atomicAdd(&s_wsum_fp[bin], w_fp);
-                    }
-                }
-            }
-            __syncthreads();
-            if (tid == 0) {
-                uint64_t acc_w = s_cum_w_above_fp, last_acc_w = acc_w;
-                uint32_t acc_c = s_above_cnt,      last_acc_c = acc_c;
-                int chosen_b = -1, last_nonempty_b = -1;
-                for (int b = 255; b >= 0; --b) {
-                    const uint32_t c = s_hist[b];
-                    if (c == 0u) continue;
-                    const uint64_t bw = static_cast<uint64_t>(s_wsum_fp[b]);
-                    last_nonempty_b = b; last_acc_w = acc_w; last_acc_c = acc_c;
-                    if ((acc_w + bw >= target_w_fp) && (acc_c + c >= 1u)) { chosen_b = b; break; }
-                    acc_w += bw; acc_c += c;
-                }
-                if (chosen_b < 0) {
-                    chosen_b = (last_nonempty_b >= 0) ? last_nonempty_b : 0;
-                    acc_w = last_acc_w; acc_c = last_acc_c;
-                }
-                s_cum_w_above_fp = acc_w;
-                s_above_cnt      = acc_c;
-                s_chosen_cnt     = s_hist[chosen_b];
-                s_prefix_val     = pval | (static_cast<uint32_t>(chosen_b) << shift);
-                s_prefix_mask    = pmask | (0xFFu << shift);
-                s_done           = (s_hist[chosen_b] <= 1u) ? 1 : 0;
-            }
-            __syncthreads();
-            if (s_done) break;
-        }
-
-        const uint32_t final_val      = s_prefix_val;
-        const uint32_t final_mask     = s_prefix_mask;
-        const uint32_t cum_cnt_above  = s_above_cnt;
-        const uint32_t chosen_bin_cnt = s_chosen_cnt;
-        const uint64_t cum_w_above_fp = s_cum_w_above_fp;
-
-        uint32_t ties_needed = 1u;
-        if (!s_done) {
-            const double   tau    = double(__builtin_bit_cast(float, final_val));
-            const uint64_t tau_fp = static_cast<uint64_t>(tau * kFpScale + 0.5);
-            if (cum_cnt_above > 0u && cum_w_above_fp >= target_w_fp) {
-                ties_needed = 0u;
-            } else {
-                const uint64_t rem_fp = (target_w_fp > cum_w_above_fp) ? (target_w_fp - cum_w_above_fp) : 0ull;
-                if (tau_fp > 0ull) {
-                    const uint64_t need = (rem_fp == 0ull) ? 1ull : ((rem_fp + tau_fp - 1ull) / tau_fp);
-                    ties_needed = (need > uint64_t(chosen_bin_cnt)) ? chosen_bin_cnt : static_cast<uint32_t>(need);
-                } else {
-                    const double cum_w_above = double(cum_w_above_fp) * kInvFpScale;
-                    const double rem    = (target_w > cum_w_above) ? (target_w - cum_w_above) : 0.0;
-                    const double need_d = (tau > 0.0) ? ceil(rem / tau) : 1.0;
-                    ties_needed = (need_d >= double(chosen_bin_cnt)) ? chosen_bin_cnt : static_cast<uint32_t>(need_d);
-                }
-                if (ties_needed < 1u) ties_needed = 1u;
-            }
-        }
-
-        uint32_t ties_kept_so_far = 0u;
-        double   local_final_sum  = 0.0;
-        for (int base = 0; base < vocab_size; base += 1024) {
-            const int v = base + tid;
-            const bool in_range = (v < vocab_size);
-            float w = 0.0f; bool is_above = false, is_tie = false;
-            if (in_range) {
-                w = row_logits[v];
-                if (w > 0.0f) {
-                    const uint32_t wm = __builtin_bit_cast(uint32_t, w) & final_mask;
-                    is_above = (wm > final_val); is_tie = (wm == final_val);
-                }
-            }
-            const uint64_t tie_mask = __ballot(is_tie);
-            const uint32_t wave_cnt = static_cast<uint32_t>(__popcll(tie_mask));
-            const uint32_t lane_exc = static_cast<uint32_t>(__popcll(tie_mask & ((1ULL << lane) - 1ULL)));
-            if (lane == 0) s_wave_u32[wave] = wave_cnt;
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t run = 0u;
-                #pragma unroll
-                for (int w_i = 0; w_i < kWaves; ++w_i) { s_wave_off[w_i] = run; run += s_wave_u32[w_i]; }
-                s_chunk_ties = run;
-            }
-            __syncthreads();
-            const uint32_t tie_rank = ties_kept_so_far + s_wave_off[wave] + lane_exc;
-            if (in_range) {
-                if (is_above || (is_tie && tie_rank < ties_needed)) local_final_sum += double(w);
-                else if (w > 0.0f) row_logits[v] = 0.0f;
-            }
-            ties_kept_so_far += s_chunk_ties;
-        }
-        double final_sum_w = block_sum_1024_f64(local_final_sum, s_wave_sum, &s_block_sum_f64);
-        if (final_sum_w <= 0.0 || !is_finite_f64(final_sum_w)) {
-            if (tid == 0) row_logits[argmax_id] = 1.0f;
-            final_sum_w = 1.0;
-            __syncthreads();
-        }
-        sum_w = final_sum_w;
-    }
-
-    if (sum_w <= 0.0 || !is_finite_f64(sum_w)) {
-        for (int v = tid; v < vocab_size; v += 1024) row_logits[v] = (v == argmax_id) ? 1.0f : 0.0f;
-        return;
-    }
-    const double inv_sum = 1.0 / sum_w;
-    for (int v = tid; v < vocab_size; v += 1024) {
-        const float w = row_logits[v];
-        row_logits[v] = (w > 0.0f) ? static_cast<float>(double(w) * inv_sum) : 0.0f;
-    }
+    block_radix_filter_softmax_1024(
+        row_logits, desc, max_logit, argmax_id, vocab_size,
+        s_wave_sum, s_wave_u32, s_wave_off, s_hist, s_wsum_fp, s_sc);
 }
 
-// ---- 32-CTA/row Split-Vocab Pipeline (Wave32 + Wave64 Safe) ----
-constexpr int kSplitCtas    = 32;
+// ---- Dynamic CU-Scaled Split-Vocab 4-Stage Pipeline (Wave32 + Wave64 Safe) ----
+constexpr int kMaxSplitCtas = 64;
 constexpr int kMaxSplitRows = 64;
 constexpr int kMaxCands     = 4096;
 
-__device__ float    g_sp_chunk_max[kMaxSplitRows][kSplitCtas];
-__device__ int32_t  g_sp_chunk_argmax[kMaxSplitRows][kSplitCtas];
-__device__ double   g_sp_chunk_sum_w[kMaxSplitRows][kSplitCtas];
-__device__ double   g_sp_chunk_cand_w[kMaxSplitRows][kSplitCtas];
+__device__ float    g_sp_chunk_max[kMaxSplitRows][kMaxSplitCtas];
+__device__ int32_t  g_sp_chunk_argmax[kMaxSplitRows][kMaxSplitCtas];
+__device__ double   g_sp_chunk_sum_w[kMaxSplitRows][kMaxSplitCtas];
+__device__ double   g_sp_chunk_cand_w[kMaxSplitRows][kMaxSplitCtas];
 __device__ float    g_sp_row_max[kMaxSplitRows];
 __device__ int32_t  g_sp_row_argmax[kMaxSplitRows];
 __device__ double   g_sp_row_inv_sum[kMaxSplitRows];
@@ -1183,6 +1824,22 @@ __device__ int32_t  g_sp_row_mode[kMaxSplitRows];
 __device__ uint64_t g_sp_cand_keys[kMaxSplitRows][kMaxCands];
 __device__ float    g_sp_cand_probs[kMaxSplitRows][kMaxCands];
 
+__device__ __forceinline__ int32_t split_chunk_size(int32_t vocab_size, int32_t split_ctas) {
+    const int32_t raw = (vocab_size + split_ctas - 1) / split_ctas;
+    return (raw + 3) & ~3; // multiple of 4 floats -> 16B chunk start alignment
+}
+
+inline int32_t choose_split_ctas(int32_t total_rows, int32_t vocab_size) {
+    const int cus = query_device_cu_count();
+    int32_t target = (cus + total_rows - 1) / total_rows;
+    if (target < 8) target = 8;
+    if (target > kMaxSplitCtas) target = kMaxSplitCtas;
+    const int32_t max_by_v = vocab_size / 2048;
+    if (max_by_v < target) target = max_by_v;
+    if (target < 1) target = 1;
+    return target;
+}
+
 __global__ __launch_bounds__(256)
 void filter_s1_penalties_max_kernel(
     float*                        __restrict__ full_logits_f32,
@@ -1192,7 +1849,7 @@ void filter_s1_penalties_max_kernel(
     const int32_t*                __restrict__ req_slots,
     const int32_t*                __restrict__ lookahead_ids,
     int32_t lookahead_stride, int32_t lookahead_offset, int32_t fixed_lookahead_n,
-    int32_t rows_per_req, int32_t vocab_size
+    int32_t rows_per_req, int32_t vocab_size, int32_t split_ctas
 ) {
     constexpr int kWaves = core::kWavesPerBlock<256>;
     const int tid     = int(threadIdx.x);
@@ -1202,6 +1859,13 @@ void filter_s1_penalties_max_kernel(
     const int chunk   = int(blockIdx.y);
     const int r       = row_idx / rows_per_req;
     const int j       = row_idx - r * rows_per_req;
+
+    if (chunk == 0 && tid == 0) {
+        g_sp_cand_cnt[row_idx]      = 0u;
+        g_sp_cand_overflow[row_idx] = 0u;
+        g_sp_out_cnt[row_idx]       = 0u;
+        g_sp_row_mode[row_idx]      = 0;
+    }
 
     const int32_t req_slot = (req_slots != nullptr) ? req_slots[r] : r;
     if (req_slot < 0) return;
@@ -1225,12 +1889,6 @@ void filter_s1_penalties_max_kernel(
         if (n_la > 16) n_la = 16;
     }
     if (tid < n_la) s_la[tid] = lookahead_ids[int64_t(r) * lookahead_stride + lookahead_offset + tid];
-    if (chunk == 0 && tid == 0) {
-        g_sp_cand_cnt[row_idx]      = 0u;
-        g_sp_cand_overflow[row_idx] = 0u;
-        g_sp_out_cnt[row_idx]       = 0u;
-        g_sp_row_mode[row_idx]      = 0;
-    }
     __syncthreads();
 
     const float rp = desc.repetition_penalty;
@@ -1239,37 +1897,19 @@ void filter_s1_penalties_max_kernel(
     const bool use_rp = (is_finite_f32(rp) && rp > 0.0f && rp != 1.0f);
     const bool use_pp = (is_finite_f32(pp) && pp != 0.0f);
     const bool use_fp = (is_finite_f32(fp) && fp != 0.0f);
-    const bool has_penalties = use_rp || use_pp || use_fp;
 
-    const int chunk_sz = (vocab_size + kSplitCtas - 1) / kSplitCtas;
-    const int v0 = chunk * chunk_sz;
-    const int v1 = min(vocab_size, v0 + chunk_sz);
+    const int chunk_sz = split_chunk_size(vocab_size, split_ctas);
+    const int v0_chunk = chunk * chunk_sz;
+    const int v1       = min(vocab_size, v0_chunk + chunk_sz);
 
     float   best_val = -INFINITY;
     int32_t best_id  = 0x7FFFFFFF;
-
-    for (int v = v0 + tid; v < v1; v += 256) {
-        float x = row_logits[v];
-        bool modified = false;
-        if (is_nan_f32(x)) { x = -INFINITY; modified = true; }
-        if (has_penalties && is_finite_f32(x)) {
-            int32_t gcnt = (slot_gen != nullptr) ? int32_t(slot_gen[v]) : 0;
-            for (int i = 0; i < n_la; ++i) if (s_la[i] == v) ++gcnt;
-            if (use_rp) {
-                bool pseen = (gcnt > 0);
-                if (!pseen && slot_seen != nullptr) {
-                    pseen = ((slot_seen[v >> 5] >> (v & 31)) & 1u) != 0u;
-                }
-                if (pseen) { x = (x > 0.0f) ? (x / rp) : (x * rp); modified = true; }
-            }
-            if (gcnt > 0) {
-                if (use_fp) { x -= fp * float(gcnt); modified = true; }
-                if (use_pp) { x -= pp; modified = true; }
-            }
-            if (is_nan_f32(x)) { x = -INFINITY; modified = true; }
-        }
-        if (modified) row_logits[v] = x;
-        if (x > best_val || (x == best_val && v < best_id)) { best_val = x; best_id = v; }
+    if (v0_chunk < v1) {
+        apply_penalties_and_argmax_range(
+            row_logits, v0_chunk, v1, tid, 256,
+            slot_seen, slot_gen, s_la, n_la,
+            use_rp, use_pp, use_fp, rp, pp, fp,
+            best_val, best_id);
     }
 
     warp_argmax_f32(best_val, best_id);
@@ -1293,7 +1933,7 @@ void filter_s2_compact_softmax_kernel(
     int32_t*                      __restrict__ out_argmax,
     const SybilaSlotSamplingDesc* __restrict__ slot_descs,
     const int32_t*                __restrict__ req_slots,
-    int32_t rows_per_req, int32_t vocab_size
+    int32_t rows_per_req, int32_t vocab_size, int32_t split_ctas
 ) {
     constexpr int kWaves = core::kWavesPerBlock<256>;
     const int tid     = int(threadIdx.x);
@@ -1304,6 +1944,7 @@ void filter_s2_compact_softmax_kernel(
     const int r       = row_idx / rows_per_req;
 
     const int32_t req_slot = (req_slots != nullptr) ? req_slots[r] : r;
+    if (req_slot < 0) return;
     const SybilaSlotSamplingDesc desc = slot_descs[req_slot];
 
     __shared__ float    s_max;
@@ -1319,10 +1960,15 @@ void filter_s2_compact_softmax_kernel(
     __shared__ uint32_t s_chunk_ties;
     __shared__ int32_t  s_done;
 
-    // kSplitCtas == 32 <= kWarpSize (both Wave32 and Wave64!)
+    // Loop handles both Wave32 (when split_ctas > 32) and Wave64 (1 iter for <= 64).
     if (wave == 0) {
-        float   mv = (lane < kSplitCtas) ? g_sp_chunk_max[row_idx][lane]    : -INFINITY;
-        int32_t mi = (lane < kSplitCtas) ? g_sp_chunk_argmax[row_idx][lane] : 0x7FFFFFFF;
+        float   mv = -INFINITY;
+        int32_t mi = 0x7FFFFFFF;
+        for (int c = lane; c < split_ctas; c += core::kWarpSize) {
+            const float   cv = g_sp_chunk_max[row_idx][c];
+            const int32_t ci = g_sp_chunk_argmax[row_idx][c];
+            if (cv > mv || (cv == mv && ci < mi)) { mv = cv; mi = ci; }
+        }
         warp_argmax_f32(mv, mi);
         if (lane == 0) {
             if (mi < 0 || mi >= vocab_size) mi = 0;
@@ -1341,13 +1987,21 @@ void filter_s2_compact_softmax_kernel(
     const float   temp      = desc.temperature;
     if (!is_finite_f32(temp) || temp <= 0.0f || temp < 1e-6f) return;
 
-    float* row_logits = full_logits_f32 + int64_t(row_idx) * vocab_size;
-    const int chunk_sz = (vocab_size + kSplitCtas - 1) / kSplitCtas;
-    const int v0 = chunk * chunk_sz;
-    const int v1 = min(vocab_size, v0 + chunk_sz);
+    float* row_logits   = full_logits_f32 + int64_t(row_idx) * vocab_size;
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0u;
+    const int chunk_sz  = split_chunk_size(vocab_size, split_ctas);
+    const int v0_chunk  = chunk * chunk_sz;
+    const int v1        = min(vocab_size, v0_chunk + chunk_sz);
 
     if (!is_finite_f32(max_logit) || desc.top_k == 1) {
-        for (int v = v0 + tid; v < v1; v += 256) row_logits[v] = (v == argmax_id) ? 1.0f : 0.0f;
+        for (int v0 = v0_chunk + (tid << 2); v0 < v1; v0 += 1024) {
+            store_f32x4_checked(
+                row_logits, v0, v1, aligned4,
+                (v0     == argmax_id) ? 1.0f : 0.0f,
+                (v0 + 1 == argmax_id) ? 1.0f : 0.0f,
+                (v0 + 2 == argmax_id) ? 1.0f : 0.0f,
+                (v0 + 3 == argmax_id) ? 1.0f : 0.0f);
+        }
         return;
     }
 
@@ -1359,12 +2013,18 @@ void filter_s2_compact_softmax_kernel(
 
     if (!use_top_k && !use_min_p && !use_top_p) {
         double local_sum = 0.0;
-        for (int v = v0 + tid; v < v1; v += 256) {
-            const float x = row_logits[v];
-            float w = 0.0f;
-            if (is_finite_f32(x)) w = (v == argmax_id) ? 1.0f : expf((x - max_logit) / temp);
-            row_logits[v] = w;
-            local_sum += double(w);
+        for (int v0 = v0_chunk + (tid << 2); v0 < v1; v0 += 1024) {
+            float x0, x1, x2, x3;
+            load_f32x4_checked(row_logits, v0, v1, aligned4, x0, x1, x2, x3);
+            const float w0 = is_finite_f32(x0) ? ((v0 == argmax_id) ? 1.0f : expf((x0 - max_logit) / temp)) : 0.0f;
+            const float w1 = ((v0 + 1 < v1) && is_finite_f32(x1)) ? ((v0 + 1 == argmax_id) ? 1.0f : expf((x1 - max_logit) / temp)) : 0.0f;
+            const float w2 = ((v0 + 2 < v1) && is_finite_f32(x2)) ? ((v0 + 2 == argmax_id) ? 1.0f : expf((x2 - max_logit) / temp)) : 0.0f;
+            const float w3 = ((v0 + 3 < v1) && is_finite_f32(x3)) ? ((v0 + 3 == argmax_id) ? 1.0f : expf((x3 - max_logit) / temp)) : 0.0f;
+            store_f32x4_checked(row_logits, v0, v1, aligned4, w0, w1, w2, w3);
+            local_sum += double(w0);
+            local_sum += double(w1);
+            local_sum += double(w2);
+            local_sum += double(w3);
         }
         local_sum = warp_sum_f64(local_sum);
         if (lane == 0) s_wsum[wave] = local_sum;
@@ -1379,8 +2039,9 @@ void filter_s2_compact_softmax_kernel(
         return;
     }
 
-    if (use_top_k && desc.top_k <= 128) {
-        const uint32_t local_k = static_cast<uint32_t>(min(desc.top_k, max(0, v1 - v0)));
+    if (use_top_k && (int64_t(desc.top_k) * int64_t(split_ctas) <= int64_t(kMaxCands))) {
+        const int n_elem = max(0, v1 - v0_chunk);
+        const uint32_t local_k = static_cast<uint32_t>(min(desc.top_k, n_elem));
         if (local_k > 0u) {
             if (tid == 0) { s_prefix_val = 0u; s_prefix_mask = 0u; s_above_cnt = 0u; s_done = 0; }
             __syncthreads();
@@ -1389,9 +2050,23 @@ void filter_s2_compact_softmax_kernel(
                 s_hist[tid] = 0u;
                 __syncthreads();
                 const uint32_t pmask = s_prefix_mask, pval = s_prefix_val;
-                for (int v = v0 + tid; v < v1; v += 256) {
-                    const uint32_t key = f32_to_ordered_u32(row_logits[v]);
-                    if ((key & pmask) == pval) atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
+                for (int v0 = v0_chunk + (tid << 2); v0 < v1; v0 += 1024) {
+                    float x0, x1, x2, x3;
+                    load_f32x4_checked(row_logits, v0, v1, aligned4, x0, x1, x2, x3);
+                    const uint32_t k0 = f32_to_ordered_u32(x0);
+                    if ((k0 & pmask) == pval) atomicAdd(&s_hist[(k0 >> shift) & 0xFFu], 1u);
+                    if (v0 + 1 < v1) {
+                        const uint32_t k1 = f32_to_ordered_u32(x1);
+                        if ((k1 & pmask) == pval) atomicAdd(&s_hist[(k1 >> shift) & 0xFFu], 1u);
+                    }
+                    if (v0 + 2 < v1) {
+                        const uint32_t k2 = f32_to_ordered_u32(x2);
+                        if ((k2 & pmask) == pval) atomicAdd(&s_hist[(k2 >> shift) & 0xFFu], 1u);
+                    }
+                    if (v0 + 3 < v1) {
+                        const uint32_t k3 = f32_to_ordered_u32(x3);
+                        if ((k3 & pmask) == pval) atomicAdd(&s_hist[(k3 >> shift) & 0xFFu], 1u);
+                    }
                 }
                 __syncthreads();
                 if (tid == 0) {
@@ -1415,19 +2090,28 @@ void filter_s2_compact_softmax_kernel(
             const uint32_t ties_allowed = (local_k > s_above_cnt) ? (local_k - s_above_cnt) : 0u;
             uint32_t ties_kept_so_far   = 0u;
 
-            const int n_elem = v1 - v0;
-            const int n_iter = (n_elem + 255) & ~255;
-            for (int off = 0; off < n_iter; off += 256) {
-                const int v = v0 + off + tid;
-                const bool in_range = (v < v1);
-                float x = -INFINITY; bool is_above = false, is_tie = false;
-                if (in_range) {
-                    x = row_logits[v];
-                    const uint32_t km = f32_to_ordered_u32(x) & final_mask;
-                    is_above = (km > final_val); is_tie = (km == final_val);
+            const int n_iter = (n_elem + 1023) & ~1023;
+            for (int off = 0; off < n_iter; off += 1024) {
+                const int v0 = v0_chunk + off + (tid << 2);
+                float x0 = -INFINITY, x1 = -INFINITY, x2 = -INFINITY, x3 = -INFINITY;
+                bool a0 = false, a1 = false, a2 = false, a3 = false;
+                bool t0 = false, t1 = false, t2 = false, t3 = false;
+                if (v0 < v1) {
+                    load_f32x4_checked(row_logits, v0, v1, aligned4, x0, x1, x2, x3);
+                    const uint32_t m0 = f32_to_ordered_u32(x0) & final_mask;
+                    a0 = (m0 > final_val); t0 = (m0 == final_val);
+                    if (v0 + 1 < v1) { const uint32_t m1 = f32_to_ordered_u32(x1) & final_mask; a1 = (m1 > final_val); t1 = (m1 == final_val); }
+                    if (v0 + 2 < v1) { const uint32_t m2 = f32_to_ordered_u32(x2) & final_mask; a2 = (m2 > final_val); t2 = (m2 == final_val); }
+                    if (v0 + 3 < v1) { const uint32_t m3 = f32_to_ordered_u32(x3) & final_mask; a3 = (m3 > final_val); t3 = (m3 == final_val); }
                 }
-                const uint64_t tie_mask = __ballot(is_tie);
-                if (lane == 0) s_w_u32[wave] = static_cast<uint32_t>(__popcll(tie_mask));
+                const uint32_t my_ties = uint32_t(t0) + uint32_t(t1) + uint32_t(t2) + uint32_t(t3);
+                uint32_t tie_exc = 0u, tie_wcnt = 0u;
+                if (__ballot(my_ties != 0u) != 0ULL) {
+                    const uint32_t tincl = warp_inclusive_scan_u32(my_ties, lane);
+                    tie_exc  = tincl - my_ties;
+                    tie_wcnt = static_cast<uint32_t>(__shfl(static_cast<int>(tincl), core::kWarpMask, core::kWarpSize));
+                }
+                if (lane == 0) s_w_u32[wave] = tie_wcnt;
                 __syncthreads();
                 if (tid == 0) {
                     uint32_t run = 0u;
@@ -1436,20 +2120,26 @@ void filter_s2_compact_softmax_kernel(
                     s_chunk_ties = run;
                 }
                 __syncthreads();
-                const uint32_t tie_rank = ties_kept_so_far + s_w_off[wave] +
-                                          static_cast<uint32_t>(__popcll(tie_mask & ((1ULL << lane) - 1ULL)));
-                const bool keep = in_range && (is_above || (is_tie && tie_rank < ties_allowed));
-                const uint64_t kmask = __ballot(keep);
-                if (kmask != 0ULL) {
-                    const uint32_t wcnt = static_cast<uint32_t>(__popcll(kmask));
+                uint32_t rank = ties_kept_so_far + s_w_off[wave] + tie_exc;
+                const bool k0 = (v0     < v1) && (a0 || (t0 && rank < ties_allowed)); if (t0) ++rank;
+                const bool k1 = (v0 + 1 < v1) && (a1 || (t1 && rank < ties_allowed)); if (t1) ++rank;
+                const bool k2 = (v0 + 2 < v1) && (a2 || (t2 && rank < ties_allowed)); if (t2) ++rank;
+                const bool k3 = (v0 + 3 < v1) && (a3 || (t3 && rank < ties_allowed));
+                const uint32_t my_keep = uint32_t(k0) + uint32_t(k1) + uint32_t(k2) + uint32_t(k3);
+                if (__ballot(my_keep != 0u) != 0ULL) {
+                    const uint32_t kincl = warp_inclusive_scan_u32(my_keep, lane);
+                    const uint32_t kwcnt = static_cast<uint32_t>(__shfl(static_cast<int>(kincl), core::kWarpMask, core::kWarpSize));
                     uint32_t base = 0u;
-                    if (lane == 0) base = atomicAdd(&g_sp_cand_cnt[row_idx], wcnt);
-                    base = __shfl(base, 0, core::kWarpSize);
-                    const uint32_t exc = static_cast<uint32_t>(__popcll(kmask & ((1ULL << lane) - 1ULL)));
-                    if (keep && base + exc < static_cast<uint32_t>(kMaxCands)) {
-                        g_sp_cand_keys[row_idx][base + exc] =
-                            (uint64_t(f32_to_ordered_u32(x)) << 32) |
-                            uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(v));
+                    if (lane == 0) base = atomicAdd(&g_sp_cand_cnt[row_idx], kwcnt);
+                    base = static_cast<uint32_t>(__shfl(static_cast<int>(base), 0, core::kWarpSize));
+                    if (base + kwcnt <= static_cast<uint32_t>(kMaxCands)) {
+                        uint32_t pos = base + (kincl - my_keep);
+                        if (k0) g_sp_cand_keys[row_idx][pos++] = (uint64_t(f32_to_ordered_u32(x0)) << 32) | uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(v0));
+                        if (k1) g_sp_cand_keys[row_idx][pos++] = (uint64_t(f32_to_ordered_u32(x1)) << 32) | uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(v0 + 1));
+                        if (k2) g_sp_cand_keys[row_idx][pos++] = (uint64_t(f32_to_ordered_u32(x2)) << 32) | uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(v0 + 2));
+                        if (k3) g_sp_cand_keys[row_idx][pos++] = (uint64_t(f32_to_ordered_u32(x3)) << 32) | uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(v0 + 3));
+                    } else if (lane == 0) {
+                        g_sp_cand_overflow[row_idx] = 1u;
                     }
                 }
                 ties_kept_so_far += s_chunk_ties;
@@ -1468,46 +2158,50 @@ void filter_s2_compact_softmax_kernel(
     const float x_cut = max_logit - fmaxf(-kFastZCut * temp, 8.0f);
 
     double local_sum_w = 0.0, local_cand_w = 0.0;
-    const int n_elem = v1 - v0;
-    const int n_iter = (n_elem + 255) & ~255;
-    for (int off = 0; off < n_iter; off += 256) {
-        const int v = v0 + off + tid;
-        const bool in_range = (v < v1);
-        float x = -INFINITY, w = 0.0f;
-        bool is_cand = false;
-        if (in_range) {
-            x = row_logits[v];
-            if (is_finite_f32(x)) {
-                if (use_top_k) {
-                    is_cand = (v == argmax_id) || (x >= x_cut);
-                } else {
-                    if (v == argmax_id) w = 1.0f;
-                    else {
-                        const float z = (x - max_logit) / temp;
-                        if (!use_min_p || z >= min_p_log_cut) {
-                            const float ew = expf(z);
-                            if (!use_min_p || ew >= min_p_clamped) w = ew;
-                        }
-                    }
-                    local_sum_w += double(w);
-                    is_cand = (v == argmax_id) || (w >= kFastWCut);
-                    if (is_cand) local_cand_w += double(w);
-                }
+    const int n_elem = max(0, v1 - v0_chunk);
+    const int n_iter = (n_elem + 1023) & ~1023;
+    auto eval_cand = [&](float x, int32_t v) -> bool {
+        if (!is_finite_f32(x)) return false;
+        if (use_top_k) return (v == argmax_id) || (x >= x_cut);
+        float w = 0.0f;
+        if (v == argmax_id) w = 1.0f;
+        else {
+            const float z = (x - max_logit) / temp;
+            if (!use_min_p || z >= min_p_log_cut) {
+                const float ew = expf(z);
+                if (!use_min_p || ew >= min_p_clamped) w = ew;
             }
         }
-        const uint64_t cmask = __ballot(is_cand);
-        if (cmask != 0ULL) {
-            const uint32_t wcnt = static_cast<uint32_t>(__popcll(cmask));
+        local_sum_w += double(w);
+        const bool c = (v == argmax_id) || (w >= kFastWCut);
+        if (c) local_cand_w += double(w);
+        return c;
+    };
+
+    for (int off = 0; off < n_iter; off += 1024) {
+        const int v0 = v0_chunk + off + (tid << 2);
+        float x0 = -INFINITY, x1 = -INFINITY, x2 = -INFINITY, x3 = -INFINITY;
+        bool c0 = false, c1 = false, c2 = false, c3 = false;
+        if (v0 < v1) {
+            load_f32x4_checked(row_logits, v0, v1, aligned4, x0, x1, x2, x3);
+            c0 = eval_cand(x0, v0);
+            if (v0 + 1 < v1) c1 = eval_cand(x1, v0 + 1);
+            if (v0 + 2 < v1) c2 = eval_cand(x2, v0 + 2);
+            if (v0 + 3 < v1) c3 = eval_cand(x3, v0 + 3);
+        }
+        const uint32_t my_c = uint32_t(c0) + uint32_t(c1) + uint32_t(c2) + uint32_t(c3);
+        if (__ballot(my_c != 0u) != 0ULL) {
+            const uint32_t cincl = warp_inclusive_scan_u32(my_c, lane);
+            const uint32_t cwcnt = static_cast<uint32_t>(__shfl(static_cast<int>(cincl), core::kWarpMask, core::kWarpSize));
             uint32_t base = 0u;
-            if (lane == 0) base = atomicAdd(&g_sp_cand_cnt[row_idx], wcnt);
-            base = __shfl(base, 0, core::kWarpSize);
-            if (base + wcnt <= static_cast<uint32_t>(kMaxCands)) {
-                if (is_cand) {
-                    const uint32_t exc = static_cast<uint32_t>(__popcll(cmask & ((1ULL << lane) - 1ULL)));
-                    g_sp_cand_keys[row_idx][base + exc] =
-                        (uint64_t(f32_to_ordered_u32(x)) << 32) |
-                        uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(v));
-                }
+            if (lane == 0) base = atomicAdd(&g_sp_cand_cnt[row_idx], cwcnt);
+            base = static_cast<uint32_t>(__shfl(static_cast<int>(base), 0, core::kWarpSize));
+            if (base + cwcnt <= static_cast<uint32_t>(kMaxCands)) {
+                uint32_t pos = base + (cincl - my_c);
+                if (c0) g_sp_cand_keys[row_idx][pos++] = (uint64_t(f32_to_ordered_u32(x0)) << 32) | uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(v0));
+                if (c1) g_sp_cand_keys[row_idx][pos++] = (uint64_t(f32_to_ordered_u32(x1)) << 32) | uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(v0 + 1));
+                if (c2) g_sp_cand_keys[row_idx][pos++] = (uint64_t(f32_to_ordered_u32(x2)) << 32) | uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(v0 + 2));
+                if (c3) g_sp_cand_keys[row_idx][pos++] = (uint64_t(f32_to_ordered_u32(x3)) << 32) | uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(v0 + 3));
             } else if (lane == 0) {
                 g_sp_cand_overflow[row_idx] = 1u;
             }
@@ -1533,10 +2227,12 @@ void filter_s2_compact_softmax_kernel(
 
 __global__ __launch_bounds__(1024, 1)
 void filter_s3_resolve_cands_kernel(
+    float*                        __restrict__ full_logits_f32,
     const SybilaSlotSamplingDesc* __restrict__ slot_descs,
     const int32_t*                __restrict__ req_slots,
-    int32_t rows_per_req, int32_t vocab_size
+    int32_t rows_per_req, int32_t vocab_size, int32_t split_ctas
 ) {
+    constexpr int kWaves = core::kWavesPerBlock<1024>;
     const int tid     = int(threadIdx.x);
     const int row_idx = int(blockIdx.x);
     const int mode    = g_sp_row_mode[row_idx];
@@ -1544,20 +2240,35 @@ void filter_s3_resolve_cands_kernel(
 
     const int r = row_idx / rows_per_req;
     const int32_t req_slot = (req_slots != nullptr) ? req_slots[r] : r;
+    if (req_slot < 0) return;
     const SybilaSlotSamplingDesc desc = slot_descs[req_slot];
 
-    __shared__ uint64_t s_keys[kMaxCands];
-    __shared__ float    s_w[kMaxCands];
-    __shared__ double   s_wave_sum[core::kWavesPerBlock<1024>];
-    __shared__ double   s_total_sum_w;
-    __shared__ double   s_final_sum_w;
-    __shared__ uint32_t s_keep_n;
-    __shared__ int32_t  s_cert_ok;
+    // Mutually-exclusive union: fast candidate resolve (48 KiB) vs inline radix fallback (3.3 KiB).
+    // Zero extra LDS and eliminates the separate s5_fallback kernel launch on every step!
+    union S3Shared {
+        struct {
+            uint64_t keys[kMaxCands];
+            float    w[kMaxCands];
+        } fast;
+        struct {
+            uint32_t           hist[256];
+            unsigned long long wsum_fp[256];
+            uint32_t           wave_u32[kWaves];
+            uint32_t           wave_off[kWaves];
+        } fb;
+    };
+    __shared__ S3Shared           s_u;
+    __shared__ double             s_wave_sum[kWaves];
+    __shared__ double             s_total_sum_w;
+    __shared__ double             s_final_sum_w;
+    __shared__ uint32_t           s_keep_n;
+    __shared__ int32_t            s_cert_ok;
+    __shared__ RadixFilterScalars s_fb_sc;
 
     if (mode == 2) {
         if (tid == 0) {
             double sw = 0.0;
-            for (int c = 0; c < kSplitCtas; ++c) sw += g_sp_chunk_sum_w[row_idx][c];
+            for (int c = 0; c < split_ctas; ++c) sw += g_sp_chunk_sum_w[row_idx][c];
             g_sp_row_inv_sum[row_idx] = (sw > 0.0 && is_finite_f64(sw)) ? (1.0 / sw) : 0.0;
         }
         return;
@@ -1571,7 +2282,7 @@ void filter_s3_resolve_cands_kernel(
 
     if (tid == 0) {
         double sw = 0.0, cw = 0.0;
-        for (int c = 0; c < kSplitCtas; ++c) {
+        for (int c = 0; c < split_ctas; ++c) {
             sw += g_sp_chunk_sum_w[row_idx][c];
             cw += g_sp_chunk_cand_w[row_idx][c];
         }
@@ -1588,14 +2299,22 @@ void filter_s3_resolve_cands_kernel(
         if (!ok) g_sp_row_mode[row_idx] = 3;
     }
     __syncthreads();
-    if (s_cert_ok == 0) return;
+
+    // Folded inline fallback: S2 never mutated row_logits in mode==1, and S4 skips mode==3.
+    if (s_cert_ok == 0) {
+        float* row_logits = full_logits_f32 + int64_t(row_idx) * vocab_size;
+        block_radix_filter_softmax_1024(
+            row_logits, desc, g_sp_row_max[row_idx], g_sp_row_argmax[row_idx], vocab_size,
+            s_wave_sum, s_u.fb.wave_u32, s_u.fb.wave_off, s_u.fb.hist, s_u.fb.wsum_fp, s_fb_sc);
+        return;
+    }
 
     const uint32_t cand_cnt = g_sp_cand_cnt[row_idx];
     uint32_t P = 1u;
     while (P < cand_cnt) P <<= 1;
 
     for (uint32_t i = tid; i < P; i += 1024u) {
-        s_keys[i] = (i < cand_cnt) ? g_sp_cand_keys[row_idx][i] : 0ULL;
+        s_u.fast.keys[i] = (i < cand_cnt) ? g_sp_cand_keys[row_idx][i] : 0ULL;
     }
     __syncthreads();
 
@@ -1606,9 +2325,9 @@ void filter_s3_resolve_cands_kernel(
                 const uint32_t lo_mask = j - 1u;
                 const uint32_t i   = ((pair & ~lo_mask) << 1) | (pair & lo_mask);
                 const uint32_t ixj = i | j;
-                const uint64_t a = s_keys[i], b = s_keys[ixj];
+                const uint64_t a = s_u.fast.keys[i], b = s_u.fast.keys[ixj];
                 const bool want_desc = ((i & k) == 0u);
-                if (want_desc ? (a < b) : (a > b)) { s_keys[i] = b; s_keys[ixj] = a; }
+                if (want_desc ? (a < b) : (a > b)) { s_u.fast.keys[i] = b; s_u.fast.keys[ixj] = a; }
             }
             __syncthreads();
         }
@@ -1621,7 +2340,7 @@ void filter_s3_resolve_cands_kernel(
 
     double local_sw = 0.0;
     for (uint32_t i = tid; i < n_active; i += 1024u) {
-        const uint64_t key = s_keys[i];
+        const uint64_t key = s_u.fast.keys[i];
         const uint32_t ord = static_cast<uint32_t>(key >> 32);
         const int32_t  v   = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key & 0xFFFFFFFFULL));
         const uint32_t u   = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : ~ord;
@@ -1638,7 +2357,7 @@ void filter_s3_resolve_cands_kernel(
                 }
             }
         }
-        s_w[i] = w;
+        s_u.fast.w[i] = w;
         local_sw += double(w);
     }
     __syncthreads();
@@ -1654,7 +2373,7 @@ void filter_s3_resolve_cands_kernel(
             double acc = 0.0;
             keep = 0u;
             for (uint32_t i = 0u; i < n_active; ++i) {
-                const double wi = double(s_w[i]);
+                const double wi = double(s_u.fast.w[i]);
                 if (wi <= 0.0) break;
                 acc += wi;
                 keep = i + 1u;
@@ -1663,11 +2382,11 @@ void filter_s3_resolve_cands_kernel(
             if (keep < 1u) keep = 1u;
             fsum = acc;
         }
-        while (keep > 1u && s_w[keep - 1u] <= 0.0f) --keep;
+        while (keep > 1u && s_u.fast.w[keep - 1u] <= 0.0f) --keep;
         if (fsum <= 0.0 || !is_finite_f64(fsum)) {
-            s_keys[0] = (uint64_t(f32_to_ordered_u32(1.0f)) << 32) |
-                        uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(argmax_id));
-            s_w[0] = 1.0f; keep = 1u; fsum = 1.0;
+            s_u.fast.keys[0] = (uint64_t(f32_to_ordered_u32(1.0f)) << 32) |
+                               uint64_t(0xFFFFFFFFu - static_cast<uint32_t>(argmax_id));
+            s_u.fast.w[0] = 1.0f; keep = 1u; fsum = 1.0;
         }
         s_keep_n      = keep;
         s_final_sum_w = fsum;
@@ -1678,15 +2397,15 @@ void filter_s3_resolve_cands_kernel(
     const uint32_t keep_n  = s_keep_n;
     const double   inv_sum = 1.0 / s_final_sum_w;
     for (uint32_t i = tid; i < keep_n; i += 1024u) {
-        g_sp_cand_keys[row_idx][i]  = s_keys[i];
-        g_sp_cand_probs[row_idx][i] = float(double(s_w[i]) * inv_sum);
+        g_sp_cand_keys[row_idx][i]  = s_u.fast.keys[i];
+        g_sp_cand_probs[row_idx][i] = float(double(s_u.fast.w[i]) * inv_sum);
     }
 }
 
 __global__ __launch_bounds__(256)
 void filter_s4_finalize_kernel(
     float* __restrict__ full_logits_f32,
-    int32_t vocab_size
+    int32_t vocab_size, int32_t split_ctas
 ) {
     const int tid     = int(threadIdx.x);
     const int row_idx = int(blockIdx.x);
@@ -1694,29 +2413,49 @@ void filter_s4_finalize_kernel(
     const int mode    = g_sp_row_mode[row_idx];
     if (mode == 0 || mode == 3) return;
 
-    float* row_logits = full_logits_f32 + int64_t(row_idx) * vocab_size;
-    const int chunk_sz = (vocab_size + kSplitCtas - 1) / kSplitCtas;
-    const int v0 = chunk * chunk_sz;
-    const int v1 = min(vocab_size, v0 + chunk_sz);
+    float* row_logits   = full_logits_f32 + int64_t(row_idx) * vocab_size;
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0u;
+    const int chunk_sz  = split_chunk_size(vocab_size, split_ctas);
+    const int v0_chunk  = chunk * chunk_sz;
+    const int v1        = min(vocab_size, v0_chunk + chunk_sz);
+    if (v0_chunk >= v1) return;
 
     if (mode == 2) {
         const double  inv_sum   = g_sp_row_inv_sum[row_idx];
         const int32_t argmax_id = g_sp_row_argmax[row_idx];
         if (inv_sum > 0.0) {
-            for (int v = v0 + tid; v < v1; v += 256) row_logits[v] = float(double(row_logits[v]) * inv_sum);
+            for (int v0 = v0_chunk + (tid << 2); v0 < v1; v0 += 1024) {
+                float w0, w1, w2, w3;
+                load_f32x4_checked(row_logits, v0, v1, aligned4, w0, w1, w2, w3);
+                store_f32x4_checked(
+                    row_logits, v0, v1, aligned4,
+                    float(double(w0) * inv_sum),
+                    float(double(w1) * inv_sum),
+                    float(double(w2) * inv_sum),
+                    float(double(w3) * inv_sum));
+            }
         } else {
-            for (int v = v0 + tid; v < v1; v += 256) row_logits[v] = (v == argmax_id) ? 1.0f : 0.0f;
+            for (int v0 = v0_chunk + (tid << 2); v0 < v1; v0 += 1024) {
+                store_f32x4_checked(
+                    row_logits, v0, v1, aligned4,
+                    (v0     == argmax_id) ? 1.0f : 0.0f,
+                    (v0 + 1 == argmax_id) ? 1.0f : 0.0f,
+                    (v0 + 2 == argmax_id) ? 1.0f : 0.0f,
+                    (v0 + 3 == argmax_id) ? 1.0f : 0.0f);
+            }
         }
         return;
     }
 
-    if (((v0 & 3) == 0) && ((v1 & 3) == 0) && ((reinterpret_cast<uintptr_t>(row_logits) & 15u) == 0u)) {
-        float4* dst4 = reinterpret_cast<float4*>(row_logits + v0);
-        const int n4 = (v1 - v0) >> 2;
+    if (aligned4) {
+        float4* dst4 = reinterpret_cast<float4*>(row_logits + v0_chunk);
+        const int n4 = (v1 - v0_chunk) >> 2;
         const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int i = tid; i < n4; i += 256) dst4[i] = z4;
+        const int tail_v = v0_chunk + (n4 << 2) + tid;
+        if (tail_v < v1) row_logits[tail_v] = 0.0f;
     } else {
-        for (int v = v0 + tid; v < v1; v += 256) row_logits[v] = 0.0f;
+        for (int v = v0_chunk + tid; v < v1; v += 256) row_logits[v] = 0.0f;
     }
     __syncthreads();
 
@@ -1724,256 +2463,7 @@ void filter_s4_finalize_kernel(
     for (uint32_t i = tid; i < out_cnt; i += 256u) {
         const uint64_t key = g_sp_cand_keys[row_idx][i];
         const int32_t  tok = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key & 0xFFFFFFFFULL));
-        if (tok >= v0 && tok < v1) row_logits[tok] = g_sp_cand_probs[row_idx][i];
-    }
-}
-
-__global__ __launch_bounds__(1024, 1)
-void filter_s5_fallback_kernel(
-    float*                        __restrict__ full_logits_f32,
-    const SybilaSlotSamplingDesc* __restrict__ slot_descs,
-    const int32_t*                __restrict__ req_slots,
-    int32_t rows_per_req, int32_t vocab_size
-) {
-    const int row_idx = int(blockIdx.x);
-    if (g_sp_row_mode[row_idx] != 3) return;
-
-    constexpr double kFpScale    = 17592186044416.0;
-    constexpr double kInvFpScale = 1.0 / kFpScale;
-    constexpr int    kWaves      = core::kWavesPerBlock<1024>;
-
-    const int tid  = int(threadIdx.x);
-    const int wave = tid >> core::kWarpShift;
-    const int lane = tid & core::kWarpMask;
-    const int r    = row_idx / rows_per_req;
-    const int32_t req_slot = (req_slots != nullptr) ? req_slots[r] : r;
-    const SybilaSlotSamplingDesc desc = slot_descs[req_slot];
-    float* row_logits = full_logits_f32 + int64_t(row_idx) * vocab_size;
-
-    __shared__ double             s_wave_sum[kWaves];
-    __shared__ uint32_t           s_wave_u32[kWaves];
-    __shared__ uint32_t           s_wave_off[kWaves];
-    __shared__ uint32_t           s_hist[256];
-    __shared__ unsigned long long s_wsum_fp[256];
-    __shared__ double             s_block_sum_f64;
-    __shared__ uint32_t           s_prefix_val;
-    __shared__ uint32_t           s_prefix_mask;
-    __shared__ uint32_t           s_above_cnt;
-    __shared__ uint32_t           s_chosen_cnt;
-    __shared__ uint64_t           s_cum_w_above_fp;
-    __shared__ uint32_t           s_chunk_ties;
-    __shared__ int32_t            s_done;
-
-    const float   max_logit = g_sp_row_max[row_idx];
-    const int32_t argmax_id = g_sp_row_argmax[row_idx];
-
-    if (desc.top_k >= 1 && desc.top_k < vocab_size) {
-        const uint32_t target_k = static_cast<uint32_t>(desc.top_k);
-        if (tid == 0) { s_prefix_val = 0u; s_prefix_mask = 0u; s_above_cnt = 0u; s_done = 0; }
-        __syncthreads();
-        for (int pass = 0; pass < 4; ++pass) {
-            const int shift = 24 - pass * 8;
-            if (tid < 256) s_hist[tid] = 0u;
-            __syncthreads();
-            const uint32_t pmask = s_prefix_mask, pval = s_prefix_val;
-            for (int v = tid; v < vocab_size; v += 1024) {
-                const uint32_t key = f32_to_ordered_u32(row_logits[v]);
-                if ((key & pmask) == pval) atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
-            }
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t acc = s_above_cnt, chosen_b = 0u;
-                for (int b = 255; b >= 0; --b) {
-                    const uint32_t c = s_hist[b];
-                    if (acc + c >= target_k) { chosen_b = static_cast<uint32_t>(b); break; }
-                    acc += c;
-                }
-                s_above_cnt   = acc;
-                s_prefix_val  = pval | (chosen_b << shift);
-                s_prefix_mask = pmask | (0xFFu << shift);
-                s_done        = (s_hist[chosen_b] <= 1u) ? 1 : 0;
-            }
-            __syncthreads();
-            if (s_done) break;
-        }
-        const uint32_t final_val    = s_prefix_val;
-        const uint32_t final_mask   = s_prefix_mask;
-        const uint32_t ties_allowed = (target_k > s_above_cnt) ? (target_k - s_above_cnt) : 0u;
-        uint32_t ties_kept_so_far   = 0u;
-        for (int base = 0; base < vocab_size; base += 1024) {
-            const int v = base + tid;
-            const bool in_range = (v < vocab_size);
-            bool is_above = false, is_tie = false;
-            if (in_range) {
-                const uint32_t km = f32_to_ordered_u32(row_logits[v]) & final_mask;
-                is_above = (km > final_val); is_tie = (km == final_val);
-            }
-            const uint64_t tie_mask = __ballot(is_tie);
-            if (lane == 0) s_wave_u32[wave] = static_cast<uint32_t>(__popcll(tie_mask));
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t run = 0u;
-                #pragma unroll
-                for (int w = 0; w < kWaves; ++w) { s_wave_off[w] = run; run += s_wave_u32[w]; }
-                s_chunk_ties = run;
-            }
-            __syncthreads();
-            const uint32_t tie_rank = ties_kept_so_far + s_wave_off[wave] +
-                                      static_cast<uint32_t>(__popcll(tie_mask & ((1ULL << lane) - 1ULL)));
-            if (in_range && !(is_above || (is_tie && tie_rank < ties_allowed))) row_logits[v] = -INFINITY;
-            ties_kept_so_far += s_chunk_ties;
-        }
-    }
-
-    const bool  use_min_p     = (is_finite_f32(desc.min_p) && desc.min_p > 0.0f);
-    const float min_p_clamped = use_min_p ? fminf(desc.min_p, 1.0f) : 0.0f;
-    const float min_p_log_cut = use_min_p ? (logf(min_p_clamped) - 1e-3f) : -INFINITY;
-    const float temp          = desc.temperature;
-
-    double local_sum_w = 0.0;
-    for (int v = tid; v < vocab_size; v += 1024) {
-        const float x = row_logits[v];
-        float w = 0.0f;
-        if (is_finite_f32(x)) {
-            if (v == argmax_id) w = 1.0f;
-            else {
-                const float z = (x - max_logit) / temp;
-                if (!use_min_p || z >= min_p_log_cut) {
-                    const float ew = expf(z);
-                    if (!use_min_p || ew >= min_p_clamped) w = ew;
-                }
-            }
-        }
-        row_logits[v] = w;
-        local_sum_w += double(w);
-    }
-    double sum_w = block_sum_1024_f64(local_sum_w, s_wave_sum, &s_block_sum_f64);
-    if (sum_w <= 0.0 || !is_finite_f64(sum_w)) {
-        if (tid == 0) row_logits[argmax_id] = 1.0f;
-        sum_w = 1.0;
-        __syncthreads();
-    }
-
-    if (is_finite_f32(desc.top_p) && desc.top_p > 0.0f && desc.top_p < 1.0f) {
-        const double   target_w    = double(desc.top_p) * sum_w;
-        const uint64_t target_w_fp = static_cast<uint64_t>(ceil(target_w * kFpScale));
-        if (tid == 0) {
-            s_prefix_val = 0u; s_prefix_mask = 0u; s_above_cnt = 0u;
-            s_chosen_cnt = 0u; s_cum_w_above_fp = 0ull; s_done = 0;
-        }
-        __syncthreads();
-        for (int pass = 0; pass < 4; ++pass) {
-            const int shift = 24 - pass * 8;
-            if (tid < 256) { s_hist[tid] = 0u; s_wsum_fp[tid] = 0ull; }
-            __syncthreads();
-            const uint32_t pmask = s_prefix_mask, pval = s_prefix_val;
-            for (int v = tid; v < vocab_size; v += 1024) {
-                const float w = row_logits[v];
-                if (w > 0.0f) {
-                    const uint32_t wu = __builtin_bit_cast(uint32_t, w);
-                    if ((wu & pmask) == pval) {
-                        const uint32_t bin = (wu >> shift) & 0xFFu;
-                        atomicAdd(&s_hist[bin], 1u);
-                        atomicAdd(&s_wsum_fp[bin], static_cast<unsigned long long>(double(w) * kFpScale + 0.5));
-                    }
-                }
-            }
-            __syncthreads();
-            if (tid == 0) {
-                uint64_t acc_w = s_cum_w_above_fp, last_acc_w = acc_w;
-                uint32_t acc_c = s_above_cnt,      last_acc_c = acc_c;
-                int chosen_b = -1, last_nonempty_b = -1;
-                for (int b = 255; b >= 0; --b) {
-                    const uint32_t bc = s_hist[b];
-                    if (bc == 0u) continue;
-                    const uint64_t bw = static_cast<uint64_t>(s_wsum_fp[b]);
-                    last_nonempty_b = b; last_acc_w = acc_w; last_acc_c = acc_c;
-                    if (acc_w + bw >= target_w_fp && (acc_c + bc) > 0u) { chosen_b = b; break; }
-                    acc_w += bw; acc_c += bc;
-                }
-                if (chosen_b < 0) {
-                    chosen_b = (last_nonempty_b >= 0) ? last_nonempty_b : 0;
-                    acc_w = last_acc_w; acc_c = last_acc_c;
-                }
-                s_cum_w_above_fp = acc_w;
-                s_above_cnt      = acc_c;
-                s_chosen_cnt     = s_hist[chosen_b];
-                s_prefix_val     = pval | (static_cast<uint32_t>(chosen_b) << shift);
-                s_prefix_mask    = pmask | (0xFFu << shift);
-                s_done           = (s_hist[chosen_b] <= 1u) ? 1 : 0;
-            }
-            __syncthreads();
-            if (s_done) break;
-        }
-        const uint32_t final_val      = s_prefix_val;
-        const uint32_t final_mask     = s_prefix_mask;
-        const uint32_t cum_cnt_above  = s_above_cnt;
-        const uint32_t chosen_bin_cnt = s_chosen_cnt;
-        const uint64_t cum_w_above_fp = s_cum_w_above_fp;
-        uint32_t ties_needed = 1u;
-        if (!s_done) {
-            const double   tau    = double(__builtin_bit_cast(float, final_val));
-            const uint64_t tau_fp = static_cast<uint64_t>(tau * kFpScale + 0.5);
-            if (cum_cnt_above > 0u && cum_w_above_fp >= target_w_fp) {
-                ties_needed = 0u;
-            } else {
-                const uint64_t rem_fp = (target_w_fp > cum_w_above_fp) ? (target_w_fp - cum_w_above_fp) : 0ull;
-                if (tau_fp > 0ull) {
-                    const uint64_t need = (rem_fp == 0ull) ? 1ull : ((rem_fp + tau_fp - 1ull) / tau_fp);
-                    ties_needed = (need > uint64_t(chosen_bin_cnt)) ? chosen_bin_cnt : static_cast<uint32_t>(need);
-                } else {
-                    const double cum_w_above = double(cum_w_above_fp) * kInvFpScale;
-                    const double rem    = (target_w > cum_w_above) ? (target_w - cum_w_above) : 0.0;
-                    const double need_d = (tau > 0.0) ? ceil(rem / tau) : 1.0;
-                    ties_needed = (need_d >= double(chosen_bin_cnt)) ? chosen_bin_cnt : static_cast<uint32_t>(need_d);
-                }
-                if (ties_needed < 1u) ties_needed = 1u;
-            }
-        }
-        uint32_t ties_kept_so_far = 0u;
-        double   local_final_sum  = 0.0;
-        for (int base = 0; base < vocab_size; base += 1024) {
-            const int v = base + tid;
-            const bool in_range = (v < vocab_size);
-            float w = 0.0f; bool is_above = false, is_tie = false;
-            if (in_range) {
-                w = row_logits[v];
-                if (w > 0.0f) {
-                    const uint32_t wm = __builtin_bit_cast(uint32_t, w) & final_mask;
-                    is_above = (wm > final_val); is_tie = (wm == final_val);
-                }
-            }
-            const uint64_t tie_mask = __ballot(is_tie);
-            if (lane == 0) s_wave_u32[wave] = static_cast<uint32_t>(__popcll(tie_mask));
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t run = 0u;
-                #pragma unroll
-                for (int wi = 0; wi < kWaves; ++wi) { s_wave_off[wi] = run; run += s_wave_u32[wi]; }
-                s_chunk_ties = run;
-            }
-            __syncthreads();
-            const uint32_t tie_rank = ties_kept_so_far + s_wave_off[wave] +
-                                      static_cast<uint32_t>(__popcll(tie_mask & ((1ULL << lane) - 1ULL)));
-            if (in_range) {
-                if (is_above || (is_tie && tie_rank < ties_needed)) local_final_sum += double(w);
-                else if (w > 0.0f) row_logits[v] = 0.0f;
-            }
-            ties_kept_so_far += s_chunk_ties;
-        }
-        double final_sum_w = block_sum_1024_f64(local_final_sum, s_wave_sum, &s_block_sum_f64);
-        if (final_sum_w <= 0.0 || !is_finite_f64(final_sum_w)) {
-            if (tid == 0) row_logits[argmax_id] = 1.0f;
-            final_sum_w = 1.0;
-            __syncthreads();
-        }
-        sum_w = final_sum_w;
-    }
-
-    const double inv_sum = 1.0 / sum_w;
-    for (int v = tid; v < vocab_size; v += 1024) {
-        const float w = row_logits[v];
-        row_logits[v] = (w > 0.0f) ? float(double(w) * inv_sum) : 0.0f;
+        if (tok >= v0_chunk && tok < v1) row_logits[tok] = g_sp_cand_probs[row_idx][i];
     }
 }
 
@@ -2127,10 +2617,31 @@ void mtp_speculative_verify_rank0_kernel(
     int32_t final_tok = fallback_arg;
     if (reject_j < mtp_k && reject_j < max_spec_k && draft_probs_f32 != nullptr) {
         const float* q_row = draft_probs_f32 + (int64_t(req_slot) * max_spec_k + reject_j) * int64_t(vocab_size);
+        const bool pq_aligned4 = ((reinterpret_cast<uintptr_t>(p_row) & 15u) == 0u) &&
+                                 ((reinterpret_cast<uintptr_t>(q_row) & 15u) == 0u);
         double local_res = 0.0;
-        for (int v = tid; v < vocab_size; v += 1024) {
-            const double diff = double(p_row[v]) - double(q_row[v]);
-            if (diff > 0.0) local_res += diff;
+        if (pq_aligned4) {
+            const int n4 = vocab_size >> 2;
+            const float4* p4 = reinterpret_cast<const float4*>(p_row);
+            const float4* q4 = reinterpret_cast<const float4*>(q_row);
+            for (int i = tid; i < n4; i += 1024) {
+                const float4 pv = p4[i];
+                const float4 qv = q4[i];
+                const double d0 = double(pv.x) - double(qv.x); if (d0 > 0.0) local_res += d0;
+                const double d1 = double(pv.y) - double(qv.y); if (d1 > 0.0) local_res += d1;
+                const double d2 = double(pv.z) - double(qv.z); if (d2 > 0.0) local_res += d2;
+                const double d3 = double(pv.w) - double(qv.w); if (d3 > 0.0) local_res += d3;
+            }
+            const int tail_v = (n4 << 2) + tid;
+            if (tail_v < vocab_size) {
+                const double diff = double(p_row[tail_v]) - double(q_row[tail_v]);
+                if (diff > 0.0) local_res += diff;
+            }
+        } else {
+            for (int v = tid; v < vocab_size; v += 1024) {
+                const double diff = double(p_row[v]) - double(q_row[v]);
+                if (diff > 0.0) local_res += diff;
+            }
         }
         const double res_sum = block_sum_1024_f64(local_res, s_wave_sum, &s_res_sum);
         if (res_sum > 1e-12) {
@@ -2537,7 +3048,7 @@ void sybila_apply_vocab_bitmask_and_bias(
     const int32_t total_rows = static_cast<int32_t>(total_rows_i64);
 
     if (do_mask) {
-        const int32_t v_blocks = (vocab_size + 255) / 256;
+        const int32_t v_blocks = (vocab_size + 1023) / 1024;
         const unsigned int gy  = static_cast<unsigned int>((v_blocks < 4096) ? v_blocks : 4096);
         const dim3 grid(static_cast<unsigned int>(total_rows), gy);
         SYBILA_SAMPLING_DETAIL_NS::apply_vocab_bitmask_kernel<<<grid, 256, 0, stream>>>(
@@ -2593,19 +3104,19 @@ void sybila_apply_penalties_and_filter_probs(
     if (total_rows_i64 <= 0 || total_rows_i64 > 0x7FFFFFFFLL) return;
     const unsigned int total_rows = static_cast<unsigned int>(total_rows_i64);
     if (total_rows <= static_cast<unsigned int>(SYBILA_SAMPLING_DETAIL_NS::kMaxSplitRows) && vocab_size >= 8192) {
-        const dim3 split_grid(total_rows, static_cast<unsigned int>(SYBILA_SAMPLING_DETAIL_NS::kSplitCtas));
+        const int32_t split_ctas = SYBILA_SAMPLING_DETAIL_NS::choose_split_ctas(
+            static_cast<int32_t>(total_rows), vocab_size);
+        const dim3 split_grid(total_rows, static_cast<unsigned int>(split_ctas));
         SYBILA_SAMPLING_DETAIL_NS::filter_s1_penalties_max_kernel<<<split_grid, 256, 0, stream>>>(
             full_logits_f32, prompt_seen_bits, gen_token_counts,
             slot_descs, req_slots, lookahead_ids, lookahead_stride, lookahead_offset, fixed_lookahead_n,
-            rows_per_req, vocab_size);
+            rows_per_req, vocab_size, split_ctas);
         SYBILA_SAMPLING_DETAIL_NS::filter_s2_compact_softmax_kernel<<<split_grid, 256, 0, stream>>>(
-            full_logits_f32, out_argmax, slot_descs, req_slots, rows_per_req, vocab_size);
+            full_logits_f32, out_argmax, slot_descs, req_slots, rows_per_req, vocab_size, split_ctas);
         SYBILA_SAMPLING_DETAIL_NS::filter_s3_resolve_cands_kernel<<<total_rows, 1024, 0, stream>>>(
-            slot_descs, req_slots, rows_per_req, vocab_size);
+            full_logits_f32, slot_descs, req_slots, rows_per_req, vocab_size, split_ctas);
         SYBILA_SAMPLING_DETAIL_NS::filter_s4_finalize_kernel<<<split_grid, 256, 0, stream>>>(
-            full_logits_f32, vocab_size);
-        SYBILA_SAMPLING_DETAIL_NS::filter_s5_fallback_kernel<<<total_rows, 1024, 0, stream>>>(
-            full_logits_f32, slot_descs, req_slots, rows_per_req, vocab_size);
+            full_logits_f32, vocab_size, split_ctas);
     } else {
         SYBILA_SAMPLING_DETAIL_NS::apply_penalties_and_filter_probs_kernel<<<total_rows, 1024, 0, stream>>>(
             full_logits_f32, out_argmax, prompt_seen_bits, gen_token_counts,

@@ -52,6 +52,28 @@ using models_common::StageTag;
 using models_common::TrackedWeightBuf;
 using RankStageTimer = models_common::RankStageTimer<320>;
 
+inline int dsv41_cached_cu_count() noexcept {
+    static std::atomic<int> cached{0};
+    int cu = cached.load(std::memory_order_relaxed);
+    if (cu <= 0) {
+        int dev = 0;
+        (void)hipGetDevice(&dev);
+        int attr = 0;
+        if (hipDeviceGetAttribute(&attr, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && attr > 0) {
+            cu = attr;
+        } else {
+            cu = 104;
+        }
+        cached.store(cu, std::memory_order_relaxed);
+    }
+    return cu;
+}
+
+inline int dsv41_max_attn_splits() noexcept {
+    // MI250 (104 CU) -> 20, MI350X (256 CU) -> 51, MI300X (304 CU) -> 60
+    return std::clamp(dsv41_cached_cu_count() / 5, 20, 64);
+}
+
 inline int stage_of_dsv41_layer(int layer, int pp_size) noexcept {
     const int pp = (pp_size > 0) ? pp_size : 1;
     for (int s = 0; s < pp; ++s) {
@@ -916,10 +938,11 @@ Dsv41Arch::ArchScratchView Dsv41Arch::plan_scratch(
     v.topk_lens       = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * 4));
     v.l20_cand_blocks = static_cast<int32_t*>(alloc(static_cast<size_t>(T) * kCandidateTopkBlocks * 4));
 
-    // Sized strictly by T_dec (num_splits > 1 only on T <= 16 -> saves ~1.25 GiB/GPU!)
-    v.attn_part_m   = static_cast<float*>(alloc(static_cast<size_t>(T_dec) * 8 * 20 * 4));
-    v.attn_part_l   = static_cast<float*>(alloc(static_cast<size_t>(T_dec) * 8 * 20 * 4));
-    v.attn_part_acc = static_cast<float*>(alloc(static_cast<size_t>(T_dec) * 8 * 20 * kHeadDim * 4));
+    // Sized strictly by T_dec * dsv41_max_attn_splits() (cu_count-aware; lifts MI250 <=20 cap!)
+    const size_t max_attn_sp = static_cast<size_t>(dsv41_max_attn_splits());
+    v.attn_part_m   = static_cast<float*>(alloc(static_cast<size_t>(T_dec) * 8 * max_attn_sp * 4));
+    v.attn_part_l   = static_cast<float*>(alloc(static_cast<size_t>(T_dec) * 8 * max_attn_sp * 4));
+    v.attn_part_acc = static_cast<float*>(alloc(static_cast<size_t>(T_dec) * 8 * max_attn_sp * kHeadDim * 4));
     v.attn_done     = static_cast<uint32_t*>(alloc(static_cast<size_t>(T_dec) * 4));
 
     v.sh_gate_up     = alloc(static_cast<size_t>(T) * static_cast<size_t>(2 * sh_inter_l) * 2);
@@ -3509,7 +3532,7 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
             }
         }
 
-        // 2d. MLA Sparse + SWA Attention (Wave 19.5 split table across T <= T_dec!)
+        // 2d. MLA Sparse + SWA Attention (cu_count-aware splits + Q-tiled / 2-tok dispatch!)
         const int c_kv_si = consumer_kv_src(l);
         const bool has_extra = (c_kv_si >= 0);
         const int extra_bs = has_extra ? ((c_kv_si < kNumR2Sources) ? kCompR2BlockSize : kCompR1BlockSize) : 0;
@@ -3517,23 +3540,29 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
             ? ctx.global_rank(stage_of_dsv41_layer(kKvSourceLayers[c_kv_si], pp), tp_rank) : rank;
         const auto& owner_kv_pool = pools_[static_cast<size_t>(kv_owner_rank)];
 
+        const int comp_ratio      = (c_kv_si < kNumR2Sources) ? 2 : 1;
+        const int comp_max_len    = has_extra ? std::max(1, (args.max_ctx_len + comp_ratio - 1) / comp_ratio) : 0;
+        const bool extra_is_sparse = has_extra && (comp_max_len > kSparseTopK);
+        // has_extra == 3 hints unsorted sparse topk-512 (keep full T*splits 1-tok CTAs);
+        // has_extra == 1 (dense_topk_pack) & 0 (SWA) enable Q-tiled Bq=8 prefill & 2-tok MTP decode!
+        const int32_t mla_has_extra = !has_extra ? 0 : (extra_is_sparse ? 3 : 1);
+
         const int dec_cap = std::max(ar.max_dec_toks, 64);
+        const int cu      = dsv41_cached_cu_count();
+        const int max_sp  = dsv41_max_attn_splits();
         int num_splits = 1;
         if (args.prefill_mode == 0 && T_cur <= dec_cap) {
             if (!has_extra) {
-                num_splits = (T_cur <= 16) ? 2 : ((T_cur <= 48) ? 4 : 2);
+                const int eff_q = (T_cur >= 2) ? ((T_cur + 1) / 2) : 1;
+                num_splits = std::clamp(cu / std::max(eff_q * 16, 1), 2, std::min(max_sp, 8));
             } else if (T_cur <= 16 && args.max_ctx_len <= 512) {
-                num_splits = (c_kv_si < kNumR2Sources) ? 6 : 8;
-            } else if (T_cur <= 5)  { num_splits = 20; }
-            else if (T_cur <= 7)    { num_splits = 16; }
-            else if (T_cur <= 10)   { num_splits = 20; }
-            else if (T_cur <= 12)   { num_splits = 16; }
-            else if (T_cur <= 20)   { num_splits = 10; }
-            else if (T_cur <= 26)   { num_splits = 8;  }
-            else if (T_cur <= 34)   { num_splits = 6;  }
-            else if (T_cur <= 52)   { num_splits = 4;  }
-            else if (T_cur <= 70)   { num_splits = 3;  }
-            else                    { num_splits = 4;  }
+                const int base_sp = (c_kv_si < kNumR2Sources) ? 6 : 8;
+                num_splits = std::clamp((base_sp * cu) / 104, 2, std::min(max_sp, 40));
+            } else {
+                const int eff_q       = (!extra_is_sparse && T_cur >= 2) ? ((T_cur + 1) / 2) : T_cur;
+                const int target_ctas = (T_cur <= 7) ? cu : (2 * cu);
+                num_splits = std::clamp((target_ctas + eff_q - 1) / eff_q, 2, std::min(max_sp, 40));
+            }
         }
 
         for (int hg = 0; hg < heads_local; hg += 8) {
@@ -3558,7 +3587,7 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                 swa_num_rows,
                 has_extra ? (owner_kv_pool.max_blocks * extra_bs) : 0,
                 kSwaBlockSize, extra_bs, kAttnScale, num_splits,
-                has_extra ? 1 : 0, L.attn_sink ? 1 : 0, /*fuse_inv_rope=*/1, stream);
+                mla_has_extra, L.attn_sink ? 1 : 0, /*fuse_inv_rope=*/1, stream);
         }
 
         // Persist trailing <=128 SWA tokens back into circular ring after linear prefill!
@@ -3893,7 +3922,9 @@ void Dsv41Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
 
     // 5. 3 DSpark SWA + mHC + 128-Expert MXFP4 MoE Layers (L40, L41, L42)
     const int swa_num_rows = P.max_reqs * ring_slots;
-    const int swa_splits   = (T_q <= 16) ? 2 : ((T_q <= 48) ? 4 : 2);
+    const int d_eff_q      = (T_q >= 2) ? ((T_q + 1) / 2) : 1;
+    const int swa_splits   = std::clamp(
+        dsv41_cached_cu_count() / std::max(d_eff_q * 16, 1), 2, std::min(dsv41_max_attn_splits(), 8));
 
     for (int dl = 0; dl < kNumDraftLayers; ++dl) {
         const auto& D = W.draft_layers[static_cast<size_t>(dl)];

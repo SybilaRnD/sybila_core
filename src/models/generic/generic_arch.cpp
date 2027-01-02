@@ -1882,36 +1882,50 @@ void GenericTransformerArch::forward_target_rank(
         }
         timer.mark(StageTag::Attn);
 
-        void* attn_red = ar.sublayer_out;
-        if (tp > 1) {
-            sybila_xgmi_allreduce(
+        if (tp > 1 && lw.attn.o_bias == nullptr && !params_.use_gemma_norm && !params_.has_post_sublayer_norms) {
+            sybila_xgmi_ar_residual_rmsnorm(
                 &ctx.xgmi_peers[rank], ar.sublayer_out, 0, nullptr, 0,
-                ar.ar_out, num_tokens, H, ctx.xgmi[rank].seq_cnt, s);
-            attn_red = ar.ar_out;
-        }
-        if (lw.attn.o_bias != nullptr) {
-            sybila_std_scale_and_bias_bf16(attn_red, lw.attn.o_bias, 1.0f, num_tokens, H, s);
-        }
-
-        if (!params_.use_gemma_norm && !params_.has_post_sublayer_norms) {
-            sybila_residual_add_rmsnorm_bf16(
-                attn_red, nullptr, ar.h_cur, lw.post_attention_layernorm,
-                ar.h_cur, ar.h_norm, num_tokens, H, eps, s);
-        } else if (params_.has_post_sublayer_norms) {
-            void* post_tmp = (attn_red == ar.sublayer_out) ? ar.ar_out : ar.sublayer_out;
-            apply_norm(attn_red, lw.post_attention_layernorm, post_tmp);
-            sybila_residual_add_rmsnorm_bf16(
-                post_tmp, nullptr, ar.h_cur, nullptr, ar.h_cur, nullptr, num_tokens, H, eps, s);
-            apply_norm(ar.h_cur, lw.pre_feedforward_layernorm, ar.h_norm);
+                ar.h_cur, lw.post_attention_layernorm, ar.h_cur, ar.h_norm,
+                num_tokens, H, eps, ctx.xgmi[rank].seq_cnt, s);
         } else {
-            sybila_residual_add_rmsnorm_bf16(
-                attn_red, nullptr, ar.h_cur, nullptr, ar.h_cur, nullptr, num_tokens, H, eps, s);
-            apply_norm(ar.h_cur, lw.post_attention_layernorm, ar.h_norm);
+            void* attn_red = ar.sublayer_out;
+            if (tp > 1) {
+                sybila_xgmi_allreduce(
+                    &ctx.xgmi_peers[rank], ar.sublayer_out, 0, nullptr, 0,
+                    ar.ar_out, num_tokens, H, ctx.xgmi[rank].seq_cnt, s);
+                attn_red = ar.ar_out;
+            }
+            if (lw.attn.o_bias != nullptr) {
+                sybila_std_scale_and_bias_bf16(attn_red, lw.attn.o_bias, 1.0f, num_tokens, H, s);
+            }
+
+            if (!params_.use_gemma_norm && !params_.has_post_sublayer_norms) {
+                sybila_residual_add_rmsnorm_bf16(
+                    attn_red, nullptr, ar.h_cur, lw.post_attention_layernorm,
+                    ar.h_cur, ar.h_norm, num_tokens, H, eps, s);
+            } else if (params_.has_post_sublayer_norms) {
+                void* post_tmp = (attn_red == ar.sublayer_out) ? ar.ar_out : ar.sublayer_out;
+                apply_norm(attn_red, lw.post_attention_layernorm, post_tmp);
+                sybila_residual_add_rmsnorm_bf16(
+                    post_tmp, nullptr, ar.h_cur, nullptr, ar.h_cur, nullptr, num_tokens, H, eps, s);
+                apply_norm(ar.h_cur, lw.pre_feedforward_layernorm, ar.h_norm);
+            } else {
+                sybila_residual_add_rmsnorm_bf16(
+                    attn_red, nullptr, ar.h_cur, nullptr, ar.h_cur, nullptr, num_tokens, H, eps, s);
+                apply_norm(ar.h_cur, lw.post_attention_layernorm, ar.h_norm);
+            }
         }
         timer.mark(StageTag::CommRes);
 
         // --- FFN / MoE Sublayer ---
-        void* ffn_red = ar.sublayer_out;
+        const void* next_norm_w = nullptr;
+        if (!is_stage_tail) {
+            next_norm_w = w.layers[static_cast<size_t>(l + 1)].input_layernorm;
+        } else if (is_last) {
+            next_norm_w = w.final_norm;
+        }
+        void* res_dst = (is_stage_tail && !is_last && pp_out != nullptr) ? pp_out : ar.h_cur;
+
         if (!lw.is_moe) {
             run_linear(ctx, rank, ar.h_norm, lw.dense.gate_up_proj, ar.ffn_gate_up,
                        num_tokens, 2 * dense_il, H, false, s);
@@ -1932,48 +1946,70 @@ void GenericTransformerArch::forward_target_rank(
             }
             timer.mark(StageTag::DenseFfn);
 
-            if (tp > 1) {
-                sybila_xgmi_allreduce(
+            if (tp > 1 && !params_.use_gemma_norm && !params_.has_post_sublayer_norms) {
+                sybila_xgmi_ar_residual_rmsnorm(
                     &ctx.xgmi_peers[rank], ar.sublayer_out, 0, nullptr, 0,
-                    ar.ar_out, num_tokens, H, ctx.xgmi[rank].seq_cnt, s);
-                ffn_red = ar.ar_out;
+                    ar.h_cur, next_norm_w, res_dst, next_norm_w ? ar.h_norm : nullptr,
+                    num_tokens, H, eps, ctx.xgmi[rank].seq_cnt, s);
+            } else {
+                void* ffn_red = ar.sublayer_out;
+                if (tp > 1) {
+                    sybila_xgmi_allreduce(
+                        &ctx.xgmi_peers[rank], ar.sublayer_out, 0, nullptr, 0,
+                        ar.ar_out, num_tokens, H, ctx.xgmi[rank].seq_cnt, s);
+                    ffn_red = ar.ar_out;
+                }
+                if (!params_.use_gemma_norm && !params_.has_post_sublayer_norms) {
+                    sybila_residual_add_rmsnorm_bf16(
+                        ffn_red, nullptr, ar.h_cur, next_norm_w,
+                        res_dst, next_norm_w ? ar.h_norm : nullptr, num_tokens, H, eps, s);
+                } else if (params_.has_post_sublayer_norms) {
+                    void* post_tmp = (ffn_red == ar.sublayer_out) ? ar.ar_out : ar.sublayer_out;
+                    apply_norm(ffn_red, lw.post_feedforward_layernorm, post_tmp);
+                    sybila_residual_add_rmsnorm_bf16(
+                        post_tmp, nullptr, ar.h_cur, nullptr, res_dst, nullptr, num_tokens, H, eps, s);
+                    if (next_norm_w != nullptr) {
+                        apply_norm(res_dst, next_norm_w, ar.h_norm);
+                    }
+                } else {
+                    sybila_residual_add_rmsnorm_bf16(
+                        ffn_red, nullptr, ar.h_cur, nullptr, res_dst, nullptr, num_tokens, H, eps, s);
+                    if (next_norm_w != nullptr) {
+                        apply_norm(res_dst, next_norm_w, ar.h_norm);
+                    }
+                }
             }
         } else {
             run_moe_sublayer(ctx, rank, l, lw.moe, num_tokens, lora, s);
             timer.mark(StageTag::Moe);
 
-            sybila_xgmi_allreduce(
-                &ctx.xgmi_peers[rank], ar.moe_out_f32, 1,
-                lw.moe.has_shared ? ar.shared_out : nullptr, 1,
-                ar.ar_out, num_tokens, H, ctx.xgmi[rank].seq_cnt, s);
-            ffn_red = ar.ar_out;
-        }
-
-        const void* next_norm_w = nullptr;
-        if (!is_stage_tail) {
-            next_norm_w = w.layers[static_cast<size_t>(l + 1)].input_layernorm;
-        } else if (is_last) {
-            next_norm_w = w.final_norm;
-        }
-        void* res_dst = (is_stage_tail && !is_last && pp_out != nullptr) ? pp_out : ar.h_cur;
-
-        if (!params_.use_gemma_norm && !params_.has_post_sublayer_norms) {
-            sybila_residual_add_rmsnorm_bf16(
-                ffn_red, nullptr, ar.h_cur, next_norm_w,
-                res_dst, next_norm_w ? ar.h_norm : nullptr, num_tokens, H, eps, s);
-        } else if (params_.has_post_sublayer_norms) {
-            void* post_tmp = (ffn_red == ar.sublayer_out) ? ar.ar_out : ar.sublayer_out;
-            apply_norm(ffn_red, lw.post_feedforward_layernorm, post_tmp);
-            sybila_residual_add_rmsnorm_bf16(
-                post_tmp, nullptr, ar.h_cur, nullptr, res_dst, nullptr, num_tokens, H, eps, s);
-            if (next_norm_w != nullptr) {
-                apply_norm(res_dst, next_norm_w, ar.h_norm);
-            }
-        } else {
-            sybila_residual_add_rmsnorm_bf16(
-                ffn_red, nullptr, ar.h_cur, nullptr, res_dst, nullptr, num_tokens, H, eps, s);
-            if (next_norm_w != nullptr) {
-                apply_norm(res_dst, next_norm_w, ar.h_norm);
+            if (!params_.use_gemma_norm && !params_.has_post_sublayer_norms) {
+                sybila_xgmi_ar_residual_rmsnorm(
+                    &ctx.xgmi_peers[rank], ar.moe_out_f32, 1,
+                    lw.moe.has_shared ? ar.shared_out : nullptr, 1,
+                    ar.h_cur, next_norm_w, res_dst, next_norm_w ? ar.h_norm : nullptr,
+                    num_tokens, H, eps, ctx.xgmi[rank].seq_cnt, s);
+            } else {
+                sybila_xgmi_allreduce(
+                    &ctx.xgmi_peers[rank], ar.moe_out_f32, 1,
+                    lw.moe.has_shared ? ar.shared_out : nullptr, 1,
+                    ar.ar_out, num_tokens, H, ctx.xgmi[rank].seq_cnt, s);
+                void* ffn_red = ar.ar_out;
+                if (params_.has_post_sublayer_norms) {
+                    void* post_tmp = ar.sublayer_out;
+                    apply_norm(ffn_red, lw.post_feedforward_layernorm, post_tmp);
+                    sybila_residual_add_rmsnorm_bf16(
+                        post_tmp, nullptr, ar.h_cur, nullptr, res_dst, nullptr, num_tokens, H, eps, s);
+                    if (next_norm_w != nullptr) {
+                        apply_norm(res_dst, next_norm_w, ar.h_norm);
+                    }
+                } else {
+                    sybila_residual_add_rmsnorm_bf16(
+                        ffn_red, nullptr, ar.h_cur, nullptr, res_dst, nullptr, num_tokens, H, eps, s);
+                    if (next_norm_w != nullptr) {
+                        apply_norm(res_dst, next_norm_w, ar.h_norm);
+                    }
+                }
             }
         }
         timer.mark(StageTag::CommRes);

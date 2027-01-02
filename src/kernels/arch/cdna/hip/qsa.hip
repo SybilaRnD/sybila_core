@@ -12,6 +12,7 @@
 #include "sybila/ops.h"
 #include "sybila/types.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <hip/hip_runtime.h>
@@ -21,8 +22,84 @@ namespace sybila_qsa_k {
 using Bf16x4  = short    __attribute__((ext_vector_type(4)));
 using Fp16x2  = __fp16   __attribute__((ext_vector_type(2)));
 using Fp16x4  = __fp16   __attribute__((ext_vector_type(4)));
+#if defined(__gfx950__)
+using Bf16x8  = __bf16   __attribute__((ext_vector_type(8)));
+using Fp16x8  = __fp16   __attribute__((ext_vector_type(8)));
+#endif
 using Float4  = float    __attribute__((ext_vector_type(4)));
 using U32x4   = uint32_t __attribute__((ext_vector_type(4)));
+
+static inline int get_cached_cu_count() {
+    static std::atomic<int> cached{0};
+    int cu = cached.load(std::memory_order_relaxed);
+    if (cu <= 0) {
+        int dev = 0;
+        (void)hipGetDevice(&dev);
+        int attr = 0;
+        if (hipDeviceGetAttribute(&attr, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && attr > 0) {
+            cu = attr;
+        } else {
+            cu = 104;
+        }
+        cached.store(cu, std::memory_order_relaxed);
+    }
+    return cu;
+}
+
+__device__ __forceinline__ Float4 mfma_bf16_k32_pair(
+    Bf16x4 a0, Bf16x4 a1, Bf16x4 b0, Bf16x4 b1, Float4 acc
+) {
+#if defined(__gfx950__)
+    const uint2 ua0 = __builtin_bit_cast(uint2, a0);
+    const uint2 ua1 = __builtin_bit_cast(uint2, a1);
+    const uint2 ub0 = __builtin_bit_cast(uint2, b0);
+    const uint2 ub1 = __builtin_bit_cast(uint2, b1);
+    const uint4 ua  = make_uint4(ua0.x, ua0.y, ua1.x, ua1.y);
+    const uint4 ub  = make_uint4(ub0.x, ub0.y, ub1.x, ub1.y);
+    return __builtin_amdgcn_mfma_f32_16x16x32_bf16(
+        __builtin_bit_cast(Bf16x8, ua), __builtin_bit_cast(Bf16x8, ub), acc, 0, 0, 0);
+#else
+    acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a0, b0, acc, 0, 0, 0);
+    acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a1, b1, acc, 0, 0, 0);
+    return acc;
+#endif
+}
+
+__device__ __forceinline__ Float4 mfma_f16_k32_pair(
+    Fp16x4 a0, Fp16x4 a1, Fp16x4 b0, Fp16x4 b1, Float4 acc
+) {
+#if defined(__gfx950__)
+    const uint2 ua0 = __builtin_bit_cast(uint2, a0);
+    const uint2 ua1 = __builtin_bit_cast(uint2, a1);
+    const uint2 ub0 = __builtin_bit_cast(uint2, b0);
+    const uint2 ub1 = __builtin_bit_cast(uint2, b1);
+    const uint4 ua  = make_uint4(ua0.x, ua0.y, ua1.x, ua1.y);
+    const uint4 ub  = make_uint4(ub0.x, ub0.y, ub1.x, ub1.y);
+    return __builtin_amdgcn_mfma_f32_16x16x32_f16(
+        __builtin_bit_cast(Fp16x8, ua), __builtin_bit_cast(Fp16x8, ub), acc, 0, 0, 0);
+#else
+    acc = __builtin_amdgcn_mfma_f32_16x16x16f16(a0, b0, acc, 0, 0, 0);
+    acc = __builtin_amdgcn_mfma_f32_16x16x16f16(a1, b1, acc, 0, 0, 0);
+    return acc;
+#endif
+}
+
+// 4-lane DPP 4x4 16-bit register transpose: lane (lane&3) holds 4 consecutive dims of 1 key -> 4 keys of 1 dim.
+__device__ __forceinline__ uint2 transpose_4x4_u16_dpp(uint2 u, int k_in4) {
+    const uint32_t lo   = u.x;
+    const uint32_t hi   = u.y;
+    const uint32_t p_lo = __builtin_amdgcn_mov_dpp(lo, 0x0B1, 0xF, 0xF, true);
+    const uint32_t p_hi = __builtin_amdgcn_mov_dpp(hi, 0x0B1, 0xF, 0xF, true);
+    const bool odd      = (k_in4 & 1) != 0;
+    const uint32_t t_a  = odd ? __builtin_amdgcn_perm(lo, p_lo, 0x07060302u)
+                              : __builtin_amdgcn_perm(p_lo, lo, 0x05040100u);
+    const uint32_t t_b  = odd ? __builtin_amdgcn_perm(hi, p_hi, 0x07060302u)
+                              : __builtin_amdgcn_perm(p_hi, hi, 0x05040100u);
+    const bool hi2      = (k_in4 & 2) != 0;
+    const uint32_t send = hi2 ? t_a : t_b;
+    const uint32_t recv = __builtin_amdgcn_mov_dpp(send, 0x04E, 0xF, 0xF, true);
+    return hi2 ? make_uint2(recv, t_b) : make_uint2(t_a, recv);
+}
 
 constexpr int   kKvBlockSize         = sybila::kKvBlockSize; // 64
 constexpr int   kKvNvfp4TokBytes     = 144; // 128 B E2M1 nibbles + 16 B E4M3FN scales
@@ -76,7 +153,7 @@ __device__ __forceinline__ uint32_t finite_f32x2_to_bf16x2_rne(float a, float b)
 }
 
 __device__ __forceinline__ float sigmoid_f32(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return 1.0f / (1.0f + exp2f(-x * kLog2E));
 }
 
 __device__ __forceinline__ float readlane_f32(float v, int lane) {
@@ -1531,14 +1608,18 @@ void qsa_idx_mfma_scan_kernel(
     const uint4*    __restrict__ k_comp_u4,
     void*                        split_scratch,
     int32_t                      num_tokens,
-    int32_t                      num_ctas
+    int32_t                      ctas_per_group
 ) {
     constexpr int   P0_BINS     = 1024;
     constexpr float kInvSqrt128 = 0.08838834764831845f;
     auto bin10 = [](uint32_t k) -> uint32_t { return bin10_fine(k); };
 
     const QsaScratchLayout L = make_qsa_scratch_layout(split_scratch, num_tokens);
-    const int cta_id = int(blockIdx.x);
+    const int cta_id   = int(blockIdx.x);
+    const int tok_base = int(blockIdx.y) * NT_CAP;
+    const int grp_nt   = ((num_tokens - tok_base) < NT_CAP) ? (num_tokens - tok_base) : NT_CAP;
+    if (grp_nt <= 0) return;
+
     const int tid    = int(threadIdx.x);
     const int wave   = tid >> 6;
     const int lane   = tid & 63;
@@ -1549,21 +1630,22 @@ void qsa_idx_mfma_scan_kernel(
     int64_t ncomp[NT_CAP];
     int64_t max_ncomp = 0;
     const int64_t max_grps_bt = int64_t(bt_stride) * kQsaGroupsPerKvBlock;
-    bool all_same_req = (num_tokens <= NT_CAP);
-    bool any_needs_filter = false;
+    bool all_same_req = true;
+    [[maybe_unused]] bool any_needs_filter = false;
 
     #pragma unroll
     for (int t = 0; t < NT_CAP; ++t) {
-        if (t < num_tokens) {
-            reqs[t] = token_to_req_slot[t];
-            int64_t p  = positions[t];
+        if (t < grp_nt) {
+            const int tok_g = tok_base + t;
+            reqs[t] = token_to_req_slot[tok_g];
+            int64_t p  = positions[tok_g];
             int64_t nc = (p >= 0) ? ((p + 1) / 4) : 0;
             if (nc > max_grps_bt) nc = max_grps_bt;
             ncomp[t] = nc;
             if (nc > max_ncomp) max_ncomp = nc;
             if (reqs[t] != reqs[0] || reqs[t] < 0) all_same_req = false;
             if constexpr (FILTER_PASS) {
-                const QsaDecodeMeta m = L.g_meta[t];
+                const QsaDecodeMeta m = L.g_meta[tok_g];
                 if (m.num_complete > 512 && m.use_scores == 0) any_needs_filter = true;
             }
         } else {
@@ -1590,13 +1672,13 @@ void qsa_idx_mfma_scan_kernel(
     if (all_same_req && max_ncomp > 512) {
         #pragma unroll
         for (int t = 0; t < NT_CAP; ++t) {
-            if (t < num_tokens) {
+            if (t < grp_nt) {
                 qsa_prepare_q_bf16_lds(qk_idx_bf16, q_norm_w, cos_sin, positions,
-                                       mrope_pos_3d, rope_delta_dev, t, wave, lane, s_kq.q[t]);
+                                       mrope_pos_3d, rope_delta_dev, tok_base + t, wave, lane, s_kq.q[t]);
             }
         }
         if constexpr (!FILTER_PASS) {
-            for (int i = tid; i < num_tokens * P0_BINS; i += 256) (&s_hist[0][0])[i] = 0;
+            for (int i = tid; i < grp_nt * P0_BINS; i += 256) (&s_hist[0][0])[i] = 0;
         }
         __syncthreads();
 
@@ -1605,7 +1687,7 @@ void qsa_idx_mfma_scan_kernel(
         const int m_head = n_col & 3;
         #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
-            if (m_tok < num_tokens) {
+            if (m_tok < grp_nt) {
                 const uint2 qw = *reinterpret_cast<const uint2*>(&s_kq.q[m_tok][m_head * 128 + ks * 16 + k_grp * 4]);
                 a_reg[ks] = __builtin_bit_cast(Bf16x4, qw);
             } else {
@@ -1615,16 +1697,17 @@ void qsa_idx_mfma_scan_kernel(
         }
         __syncthreads();
 
-        const bool my_tok_valid = (k_grp < num_tokens) && (ncomp[k_grp] > 512);
-        const int64_t my_nc     = (k_grp < num_tokens) ? ncomp[k_grp] : 0;
+        const int my_tok_g      = tok_base + k_grp;
+        const bool my_tok_valid = (k_grp < grp_nt) && (ncomp[k_grp] > 512);
+        const int64_t my_nc     = (k_grp < grp_nt) ? ncomp[k_grp] : 0;
         const bool write_scores = (!FILTER_PASS) && my_tok_valid && (L.g_scores != nullptr) && (my_nc <= L.max_scores);
-        float* my_scores_row    = write_scores ? (L.g_scores + int64_t(k_grp) * L.max_scores) : nullptr;
+        float* my_scores_row    = write_scores ? (L.g_scores + int64_t(my_tok_g) * L.max_scores) : nullptr;
 
         uint32_t my_cut_bin = 0u;
         bool     my_do_filt = false;
         if constexpr (FILTER_PASS) {
-            if (k_grp < num_tokens) {
-                const QsaDecodeMeta m = L.g_meta[k_grp];
+            if (k_grp < grp_nt) {
+                const QsaDecodeMeta m = L.g_meta[my_tok_g];
                 my_cut_bin = uint32_t(m.cut_bin);
                 my_do_filt = (m.num_complete > 512) && (m.use_scores == 0);
             }
@@ -1633,7 +1716,7 @@ void qsa_idx_mfma_scan_kernel(
         const int32_t* bt_row  = block_table + int64_t(reqs[0]) * bt_stride;
         const int64_t num_blks = (max_ncomp + kQsaGroupsPerKvBlock - 1) / kQsaGroupsPerKvBlock;
 
-        for (int64_t blk = int64_t(cta_id) * 4 + wave; blk < num_blks; blk += int64_t(num_ctas) * 4) {
+        for (int64_t blk = int64_t(cta_id) * 4 + wave; blk < num_blks; blk += int64_t(ctas_per_group) * 4) {
             const int32_t phys_blk = bt_row[blk];
             const int64_t g0 = blk * kQsaGroupsPerKvBlock;
             if (phys_blk < 0) {
@@ -1657,10 +1740,12 @@ void qsa_idx_mfma_scan_kernel(
 
             Float4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
             #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const uint2 kw = s_kq.k_u2[wave][n_col][(ks * 4 + k_grp) ^ ((n_col & 15) << 1)];
-                acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(
-                    a_reg[ks], __builtin_bit_cast(Bf16x4, kw), acc, 0, 0, 0);
+            for (int ks = 0; ks < 8; ks += 2) {
+                const uint2 kw0 = s_kq.k_u2[wave][n_col][((ks + 0) * 4 + k_grp) ^ ((n_col & 15) << 1)];
+                const uint2 kw1 = s_kq.k_u2[wave][n_col][((ks + 1) * 4 + k_grp) ^ ((n_col & 15) << 1)];
+                acc = mfma_bf16_k32_pair(
+                    a_reg[ks], a_reg[ks + 1],
+                    __builtin_bit_cast(Bf16x4, kw0), __builtin_bit_cast(Bf16x4, kw1), acc);
             }
 
             const int64_t g = g0 + n_col;
@@ -1687,13 +1772,13 @@ void qsa_idx_mfma_scan_kernel(
                 const uint32_t amask16   = uint32_t((amask_all >> grp_shift) & 0xFFFFu);
                 if (amask16) {
                     int base = 0;
-                    if (n_col == 0) base = atomicAdd(&L.g_meta[k_grp].emit_above, __popc(amask16));
+                    if (n_col == 0) base = atomicAdd(&L.g_meta[my_tok_g].emit_above, __popc(amask16));
                     base = __shfl(base, k_grp * 16, 64);
                     if (is_above) {
                         const int slot = base + __popc(amask16 & ((1u << n_col) - 1u));
                         if (slot < 512) {
-                            L.g_above_val[int64_t(k_grp) * 512 + slot] = sc;
-                            L.g_above_idx[int64_t(k_grp) * 512 + slot] = int32_t(g);
+                            L.g_above_val[int64_t(my_tok_g) * 512 + slot] = sc;
+                            L.g_above_idx[int64_t(my_tok_g) * 512 + slot] = int32_t(g);
                         }
                     }
                 }
@@ -1701,16 +1786,16 @@ void qsa_idx_mfma_scan_kernel(
                 if (cmask16) {
                     const int ccnt = __popc(cmask16);
                     int base = 0;
-                    if (n_col == 0) base = atomicAdd(&L.g_meta[k_grp].cand_cnt, ccnt);
+                    if (n_col == 0) base = atomicAdd(&L.g_meta[my_tok_g].cand_cnt, ccnt);
                     base = __shfl(base, k_grp * 16, 64);
                     if (base + ccnt <= L.max_cand) {
                         if (is_cut) {
                             const int slot = base + __popc(cmask16 & ((1u << n_col) - 1u));
-                            L.g_cand_val[int64_t(k_grp) * L.max_cand + slot] = sc;
-                            L.g_cand_idx[int64_t(k_grp) * L.max_cand + slot] = int32_t(g);
+                            L.g_cand_val[int64_t(my_tok_g) * L.max_cand + slot] = sc;
+                            L.g_cand_idx[int64_t(my_tok_g) * L.max_cand + slot] = int32_t(g);
                         }
                     } else if (n_col == 0) {
-                        L.g_meta[k_grp].overflow = 1;
+                        L.g_meta[my_tok_g].overflow = 1;
                     }
                 }
             }
@@ -1718,9 +1803,9 @@ void qsa_idx_mfma_scan_kernel(
 
         if constexpr (!FILTER_PASS) {
             __syncthreads();
-            for (int t = 0; t < num_tokens; ++t) {
+            for (int t = 0; t < grp_nt; ++t) {
                 if (ncomp[t] <= 512) continue;
-                int32_t* gh = L.g_hist + int64_t(t) * P0_BINS;
+                int32_t* gh = L.g_hist + int64_t(tok_base + t) * P0_BINS;
                 #pragma unroll
                 for (int i = tid; i < P0_BINS; i += 256) {
                     const int32_t c = s_hist[t][i];
@@ -1731,9 +1816,10 @@ void qsa_idx_mfma_scan_kernel(
         return;
     }
 
-    const int tok      = cta_id % num_tokens;
-    const int sub_cta  = cta_id / num_tokens;
-    const int sub_ctas = (num_ctas - tok + num_tokens - 1) / num_tokens;
+    const int local_t  = cta_id % grp_nt;
+    const int tok      = tok_base + local_t;
+    const int sub_cta  = cta_id / grp_nt;
+    const int sub_ctas = (ctas_per_group - local_t + grp_nt - 1) / grp_nt;
     const int req      = token_to_req_slot[tok];
     int64_t nc         = (positions[tok] >= 0) ? ((positions[tok] + 1) / 4) : 0;
     if (nc > max_grps_bt) nc = max_grps_bt;
@@ -1796,10 +1882,12 @@ void qsa_idx_mfma_scan_kernel(
 
         Float4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            const uint2 kw = s_kq.k_u2[wave][n_col][(ks * 4 + k_grp) ^ ((n_col & 15) << 1)];
-            acc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(
-                a_reg[ks], __builtin_bit_cast(Bf16x4, kw), acc, 0, 0, 0);
+        for (int ks = 0; ks < 8; ks += 2) {
+            const uint2 kw0 = s_kq.k_u2[wave][n_col][((ks + 0) * 4 + k_grp) ^ ((n_col & 15) << 1)];
+            const uint2 kw1 = s_kq.k_u2[wave][n_col][((ks + 1) * 4 + k_grp) ^ ((n_col & 15) << 1)];
+            acc = mfma_bf16_k32_pair(
+                a_reg[ks], a_reg[ks + 1],
+                __builtin_bit_cast(Bf16x4, kw0), __builtin_bit_cast(Bf16x4, kw1), acc);
         }
 
         const int64_t g = g0 + n_col;
@@ -3053,7 +3141,7 @@ void attn_paged_gqa_prefill_wave64_mfma_kernel(
     asm volatile("" ::: "memory");
 
     Bf16x4 q_bf[16];
-    Fp16x4 q_fp[16];
+    [[maybe_unused]] Fp16x4 q_fp[16];
     float  q_scale = kAttnScaleLog2E;
 
     #pragma unroll
@@ -3308,9 +3396,9 @@ void attn_paged_gqa_prefill_wave64_mfma_kernel(
     }
 }
 
-template <bool KV_NVFP4>
+template <int GQA_RATIO, bool KV_NVFP4>
 __global__ __launch_bounds__(256, 2)
-void attn_paged_gqa_prefill_dense_fa2_gqa8_kernel(
+void attn_paged_gqa_prefill_dense_fa2_kernel(
     const uint4*    __restrict__ q_u4,
     const uint16_t* __restrict__ gate_u16,
     const void*     __restrict__ k_cache_ptr,
@@ -3324,9 +3412,12 @@ void attn_paged_gqa_prefill_dense_fa2_gqa8_kernel(
     int32_t                      q_heads_local,
     int32_t                      kv_heads_local
 ) {
-    constexpr int   kQT     = 8;
-    constexpr int   kTileKv = 32;
-    constexpr float kNegInf = -__builtin_inff();
+    static_assert(GQA_RATIO == 2 || GQA_RATIO == 4 || GQA_RATIO == 8, "GQA_RATIO in {2,4,8}");
+    constexpr int   kQT       = 64 / GQA_RATIO;
+    constexpr int   kGqaShift = (GQA_RATIO == 8) ? 3 : ((GQA_RATIO == 4) ? 2 : 1);
+    constexpr int   kGqaMask  = GQA_RATIO - 1;
+    constexpr int   kTileKv   = 32;
+    constexpr float kNegInf   = -__builtin_inff();
 
     const int tok0 = int(blockIdx.x) * kQT;
     const int hkv  = int(blockIdx.y);
@@ -3339,6 +3430,7 @@ void attn_paged_gqa_prefill_dense_fa2_gqa8_kernel(
     const int req0 = (tok0 < num_tokens) ? token_to_req_slot[tok0] : -1;
     bool all_same_req = (req0 >= 0);
     int64_t max_pos_cta = -1;
+    int64_t min_pos_cta = INT64_MAX;
 
     #pragma unroll
     for (int t = 0; t < kQT; ++t) {
@@ -3348,22 +3440,29 @@ void attn_paged_gqa_prefill_dense_fa2_gqa8_kernel(
             const int64_t p = positions[tk];
             if (r != req0 || r < 0) all_same_req = false;
             if (p > max_pos_cta) max_pos_cta = p;
+            if (p < min_pos_cta) min_pos_cta = p;
         }
     }
 
-    union Fa2Lds {
-        uint16_t k_bf[kTileKv][264];
-        uint16_t v_t[256][34];
-        uint16_t q_half[64][136];
+    // Disjoint XOR-swizzled K (16 KiB) + V_t (16 KiB) = EXACT 32.0 KiB LDS (2 CTAs/CU = 2 waves/SIMD!)
+    // Enables 2-barrier K/V software pipelining (down from 4 barriers) & 0 bank conflicts!
+    struct alignas(16) Fa2PipelinedLds {
+        union {
+            uint4 k_u4[kTileKv][32]; // 16,384 B (swizzled: c8 ^ (u & 15))
+            uint2 k_u2[kTileKv][64]; // 16,384 B (swizzled: c4 ^ ((u & 15) << 1))
+            uint4 q_u4[64][16];      // 16,384 B (prologue Q half, swizzled: c8 ^ (qr & 15))
+            uint2 q_u2[64][32];      // 16,384 B
+        } k;
+        uint2 v_t_u2[8][256];        // 16,384 B ([k4][d ^ (((d >> 4) & 3) << 2)])
     };
-    alignas(16) __shared__ Fa2Lds lds;
+    __shared__ Fa2PipelinedLds lds;
 
     Bf16x4 q_bf[16];
-    Fp16x4 q_fp[16];
+    [[maybe_unused]] Fp16x4 q_fp[16];
     float  q_scale = kAttnScaleLog2E;
 
     const int my_q_row   = wave * 16 + lcol;
-    const int my_tok     = tok0 + (my_q_row >> 3);
+    const int my_tok     = tok0 + (my_q_row >> kGqaShift);
     const bool my_valid  = (my_tok < num_tokens) && (token_to_req_slot[my_tok] >= 0);
     const int64_t my_pos = my_valid ? positions[my_tok] : -1;
 
@@ -3375,18 +3474,19 @@ void attn_paged_gqa_prefill_dense_fa2_gqa8_kernel(
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const int qr = p * 16 + q_ld_row;
-            const int tk = tok0 + (qr >> 3);
-            const int hq = hkv * 8 + (qr & 7);
+            const int tk = tok0 + (qr >> kGqaShift);
+            const int hq = hkv * GQA_RATIO + (qr & kGqaMask);
             uint4 qv = make_uint4(0u, 0u, 0u, 0u);
             if (tk < num_tokens) {
                 qv = q_u4[(int64_t(tk) * q_heads_local + hq) * 32 + half * 16 + q_ld_c8];
             }
-            *reinterpret_cast<uint4*>(&lds.q_half[qr][q_ld_c8 * 8]) = qv;
+            lds.k.q_u4[qr][q_ld_c8 ^ (qr & 15)] = qv;
         }
         __syncthreads();
+        const int qr_swz = (my_q_row & 15) << 1;
         #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
-            const uint2 qu = *reinterpret_cast<const uint2*>(&lds.q_half[my_q_row][ks * 16 + lgrp * 4]);
+            const uint2 qu = lds.k.q_u2[my_q_row][(ks * 4 + lgrp) ^ qr_swz];
             q_bf[half * 8 + ks] = __builtin_bit_cast(Bf16x4, qu);
         }
         __syncthreads();
@@ -3421,16 +3521,104 @@ void attn_paged_gqa_prefill_dense_fa2_gqa8_kernel(
     float m_cur = kNegInf;
     float l_cur = 0.0f;
 
-    const uint8_t* k_u8 = static_cast<const uint8_t*>(k_cache_ptr);
-    const uint8_t* v_u8 = static_cast<const uint8_t*>(v_cache_ptr);
-    const uint4*   k_u4 = static_cast<const uint4*>(k_cache_ptr);
-    const uint4*   v_u4 = static_cast<const uint4*>(v_cache_ptr);
+    [[maybe_unused]] const uint8_t* k_u8 = static_cast<const uint8_t*>(k_cache_ptr);
+    [[maybe_unused]] const uint8_t* v_u8 = static_cast<const uint8_t*>(v_cache_ptr);
+    [[maybe_unused]] const uint4*   k_u4 = static_cast<const uint4*>(k_cache_ptr);
+    [[maybe_unused]] const uint4*   v_u4 = static_cast<const uint4*>(v_cache_ptr);
+
+    [[maybe_unused]] const int ld_t_bf = tid >> 5;
+    [[maybe_unused]] const int ld_c_bf = tid & 31;
+    [[maybe_unused]] const int ld_t_nv = tid >> 4;
+    [[maybe_unused]] const int ld_g_nv = tid & 15;
+
+    // 4-lane DPP V-transpose thread geometry (256 threads = 8 k4-groups x 8 d-blocks x 4 k_in4 lanes)
+    const int v_k4   = tid >> 5;        // 0..7 (key group of 4 consecutive keys)
+    const int v_dblk = (lane >> 2) & 7; // 0..7 (8 dim blocks)
+    const int v_kin4 = lane & 3;        // 0..3 (key within 4-key group)
+    const int v_u    = v_k4 * 4 + v_kin4;
+
+    auto swz_v_d = [](int d) -> int {
+        return d ^ (((d >> 4) & 3) << 2);
+    };
+
+    auto load_k_tile = [&](int64_t ptok0, int32_t valid_u) {
+        if constexpr (KV_NVFP4) {
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int u = p * 16 + ld_t_nv;
+                Fp16x2 h0, h1, h2, h3, h4, h5, h6, h7;
+                if (u < valid_u) {
+                    const uint8_t* kt  = k_u8 + (ptok0 + u) * kKvNvfp4TokBytes;
+                    const uint2 pack16 = reinterpret_cast<const uint2*>(kt)[ld_g_nv];
+                    const Fp16x2 sc    = fp8_pos_scale_to_fp16x2(kt[128 + ld_g_nv]);
+                    nvfp4_unpack8_to_fp16x2(pack16.x, sc, h0, h1, h2, h3);
+                    nvfp4_unpack8_to_fp16x2(pack16.y, sc, h4, h5, h6, h7);
+                } else {
+                    h0 = h1 = h2 = h3 = h4 = h5 = h6 = h7 = Fp16x2{__fp16(0), __fp16(0)};
+                }
+                const int c8_0 = ld_g_nv * 2;
+                lds.k.k_u4[u][c8_0       ^ (u & 15)] = make_uint4(
+                    __builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1),
+                    __builtin_bit_cast(uint32_t, h2), __builtin_bit_cast(uint32_t, h3));
+                lds.k.k_u4[u][(c8_0 + 1) ^ (u & 15)] = make_uint4(
+                    __builtin_bit_cast(uint32_t, h4), __builtin_bit_cast(uint32_t, h5),
+                    __builtin_bit_cast(uint32_t, h6), __builtin_bit_cast(uint32_t, h7));
+            }
+        } else {
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int u = p * 8 + ld_t_bf;
+                lds.k.k_u4[u][ld_c_bf ^ (u & 15)] =
+                    (u < valid_u) ? k_u4[(ptok0 + u) * 32 + ld_c_bf] : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+
+    auto load_v_tile_swz = [&](int64_t ptok0, int32_t valid_u) {
+        if constexpr (KV_NVFP4) {
+            const uint8_t* vt = (v_u < valid_u) ? (v_u8 + (ptok0 + v_u) * kKvNvfp4TokBytes) : nullptr;
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int g = p * 8 + v_dblk; // 0..15
+                Fp16x2 h0, h1, h2, h3, h4, h5, h6, h7;
+                if (vt != nullptr) {
+                    const uint2 pack16 = reinterpret_cast<const uint2*>(vt)[g];
+                    const Fp16x2 sc    = fp8_pos_scale_to_fp16x2(vt[128 + g]);
+                    nvfp4_unpack8_to_fp16x2(pack16.x, sc, h0, h1, h2, h3);
+                    nvfp4_unpack8_to_fp16x2(pack16.y, sc, h4, h5, h6, h7);
+                } else {
+                    h0 = h1 = h2 = h3 = h4 = h5 = h6 = h7 = Fp16x2{__fp16(0), __fp16(0)};
+                }
+                const uint2 u0 = transpose_4x4_u16_dpp(make_uint2(__builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1)), v_kin4);
+                const uint2 u1 = transpose_4x4_u16_dpp(make_uint2(__builtin_bit_cast(uint32_t, h2), __builtin_bit_cast(uint32_t, h3)), v_kin4);
+                const uint2 u2 = transpose_4x4_u16_dpp(make_uint2(__builtin_bit_cast(uint32_t, h4), __builtin_bit_cast(uint32_t, h5)), v_kin4);
+                const uint2 u3 = transpose_4x4_u16_dpp(make_uint2(__builtin_bit_cast(uint32_t, h6), __builtin_bit_cast(uint32_t, h7)), v_kin4);
+                const int d0 = g * 16 + v_kin4;
+                lds.v_t_u2[v_k4][swz_v_d(d0 +  0)] = u0;
+                lds.v_t_u2[v_k4][swz_v_d(d0 +  4)] = u1;
+                lds.v_t_u2[v_k4][swz_v_d(d0 +  8)] = u2;
+                lds.v_t_u2[v_k4][swz_v_d(d0 + 12)] = u3;
+            }
+        } else {
+            const uint4* v_row = (v_u < valid_u) ? (v_u4 + (ptok0 + v_u) * 32) : nullptr;
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const uint4 vv = (v_row != nullptr) ? v_row[p * 8 + v_dblk] : make_uint4(0u, 0u, 0u, 0u);
+                const uint2 lo = transpose_4x4_u16_dpp(make_uint2(vv.x, vv.y), v_kin4);
+                const uint2 hi = transpose_4x4_u16_dpp(make_uint2(vv.z, vv.w), v_kin4);
+                const int d0   = p * 64 + v_dblk * 8 + v_kin4;
+                lds.v_t_u2[v_k4][swz_v_d(d0 + 0)] = lo;
+                lds.v_t_u2[v_k4][swz_v_d(d0 + 4)] = hi;
+            }
+        }
+    };
 
     const int num_req_passes = all_same_req ? 1 : kQT;
 
     for (int rp = 0; rp < num_req_passes; ++rp) {
         int cur_req = req0;
         int64_t cur_max_pos = max_pos_cta;
+        int64_t cur_min_pos = min_pos_cta;
         if (!all_same_req) {
             const int tk_rp = tok0 + rp;
             if (tk_rp >= num_tokens) continue;
@@ -3442,10 +3630,12 @@ void attn_paged_gqa_prefill_dense_fa2_gqa8_kernel(
             }
             if (seen) continue;
             cur_max_pos = -1;
+            cur_min_pos = INT64_MAX;
             for (int t = rp; t < kQT; ++t) {
                 if (tok0 + t < num_tokens && token_to_req_slot[tok0 + t] == cur_req) {
                     const int64_t p = positions[tok0 + t];
                     if (p > cur_max_pos) cur_max_pos = p;
+                    if (p < cur_min_pos) cur_min_pos = p;
                 }
             }
         }
@@ -3455,117 +3645,90 @@ void attn_paged_gqa_prefill_dense_fa2_gqa8_kernel(
         const int32_t* bt_row    = block_table + int64_t(cur_req) * bt_stride;
         const int64_t  total_len = cur_max_pos + 1;
 
-        const int ld_t_bf = tid >> 5;
-        const int ld_c_bf = tid & 31;
-        const int ld_t_nv = tid >> 4;
-        const int ld_g_nv = tid & 15;
-
-        for (int64_t tile_base = 0; tile_base < total_len; tile_base += kTileKv) {
-            const int64_t lblk = tile_base >> 6;
-            const int32_t pblk = (lblk >= 0 && lblk < bt_stride) ? bt_row[lblk] : -1;
-            if (pblk < 0) continue;
-
-            const int32_t off0    = int32_t(tile_base & 63);
-            const int32_t valid_u = int32_t((total_len - tile_base < kTileKv) ? (total_len - tile_base) : kTileKv);
-            const int64_t ptok0   = ((int64_t(pblk) * kv_heads_local + hkv) * kKvBlockSize) + off0;
-
-            if constexpr (KV_NVFP4) {
-                #pragma unroll
-                for (int p = 0; p < 2; ++p) {
-                    const int u = p * 16 + ld_t_nv;
-                    Fp16x2 h0, h1, h2, h3, h4, h5, h6, h7;
-                    if (u < valid_u) {
-                        const uint8_t* kt  = k_u8 + (ptok0 + u) * kKvNvfp4TokBytes;
-                        const uint2 pack16 = reinterpret_cast<const uint2*>(kt)[ld_g_nv];
-                        const Fp16x2 sc    = fp8_pos_scale_to_fp16x2(kt[128 + ld_g_nv]);
-                        nvfp4_unpack8_to_fp16x2(pack16.x, sc, h0, h1, h2, h3);
-                        nvfp4_unpack8_to_fp16x2(pack16.y, sc, h4, h5, h6, h7);
-                    } else {
-                        h0 = h1 = h2 = h3 = h4 = h5 = h6 = h7 = Fp16x2{__fp16(0), __fp16(0)};
-                    }
-                    uint4* dst = reinterpret_cast<uint4*>(&lds.k_bf[u][ld_g_nv * 16]);
-                    dst[0] = make_uint4(__builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1),
-                                        __builtin_bit_cast(uint32_t, h2), __builtin_bit_cast(uint32_t, h3));
-                    dst[1] = make_uint4(__builtin_bit_cast(uint32_t, h4), __builtin_bit_cast(uint32_t, h5),
-                                        __builtin_bit_cast(uint32_t, h6), __builtin_bit_cast(uint32_t, h7));
-                }
-            } else {
-                #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    const int u = p * 8 + ld_t_bf;
-                    *reinterpret_cast<uint4*>(&lds.k_bf[u][ld_c_bf * 8]) =
-                        (u < valid_u) ? k_u4[(ptok0 + u) * 32 + ld_c_bf] : make_uint4(0u, 0u, 0u, 0u);
+        auto next_valid_tile = [&](int64_t start_tb, int64_t& out_tb, int64_t& out_ptok0, int32_t& out_vu) -> bool {
+            for (int64_t tb = start_tb; tb < total_len; tb += kTileKv) {
+                const int64_t lblk = tb >> 6;
+                const int32_t pblk = (lblk >= 0 && lblk < bt_stride) ? bt_row[lblk] : -1;
+                if (pblk >= 0) {
+                    out_tb    = tb;
+                    out_ptok0 = ((int64_t(pblk) * kv_heads_local + hkv) * kKvBlockSize) + int32_t(tb & 63);
+                    out_vu    = int32_t((total_len - tb < kTileKv) ? (total_len - tb) : kTileKv);
+                    return true;
                 }
             }
-            __syncthreads();
+            return false;
+        };
 
+        int64_t cur_tb = 0, cur_ptok0 = 0;
+        int32_t cur_vu = 0;
+        if (!next_valid_tile(0, cur_tb, cur_ptok0, cur_vu)) continue;
+
+        // Prologue: load first K tile into lds.k
+        load_k_tile(cur_ptok0, cur_vu);
+        __syncthreads();
+
+        const int k_swz_col = (lcol & 15) << 1;
+
+        // 2-Barrier K/V Software-Pipelined Main Loop!
+        while (true) {
+            int64_t nxt_tb = 0, nxt_ptok0 = 0;
+            int32_t nxt_vu = 0;
+            const bool has_nxt = next_valid_tile(cur_tb + kTileKv, nxt_tb, nxt_ptok0, nxt_vu);
+
+            // Step 1: Q @ K(cur)^T (reads lds.k; 16x16x32 on gfx950, 16x16x16 on gfx90a/gfx942)
             Float4 qk0 = {0.f, 0.f, 0.f, 0.f};
             Float4 qk1 = {0.f, 0.f, 0.f, 0.f};
             #pragma unroll
-            for (int ks = 0; ks < 16; ++ks) {
-                const uint2 ku0 = *reinterpret_cast<const uint2*>(&lds.k_bf[lcol     ][ks * 16 + lgrp * 4]);
-                const uint2 ku1 = *reinterpret_cast<const uint2*>(&lds.k_bf[lcol + 16][ks * 16 + lgrp * 4]);
+            for (int ks = 0; ks < 16; ks += 2) {
+                const int c0 = ((ks + 0) * 4 + lgrp) ^ k_swz_col;
+                const int c1 = ((ks + 1) * 4 + lgrp) ^ k_swz_col;
+                const uint2 ku0_0 = lds.k.k_u2[lcol     ][c0];
+                const uint2 ku0_1 = lds.k.k_u2[lcol     ][c1];
+                const uint2 ku1_0 = lds.k.k_u2[lcol + 16][c0];
+                const uint2 ku1_1 = lds.k.k_u2[lcol + 16][c1];
                 if constexpr (KV_NVFP4) {
-                    qk0 = __builtin_amdgcn_mfma_f32_16x16x16f16(__builtin_bit_cast(Fp16x4, ku0), q_fp[ks], qk0, 0, 0, 0);
-                    qk1 = __builtin_amdgcn_mfma_f32_16x16x16f16(__builtin_bit_cast(Fp16x4, ku1), q_fp[ks], qk1, 0, 0, 0);
+                    qk0 = mfma_f16_k32_pair(__builtin_bit_cast(Fp16x4, ku0_0), __builtin_bit_cast(Fp16x4, ku0_1),
+                                            q_fp[ks], q_fp[ks + 1], qk0);
+                    qk1 = mfma_f16_k32_pair(__builtin_bit_cast(Fp16x4, ku1_0), __builtin_bit_cast(Fp16x4, ku1_1),
+                                            q_fp[ks], q_fp[ks + 1], qk1);
                 } else {
-                    qk0 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(__builtin_bit_cast(Bf16x4, ku0), q_bf[ks], qk0, 0, 0, 0);
-                    qk1 = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(__builtin_bit_cast(Bf16x4, ku1), q_bf[ks], qk1, 0, 0, 0);
-                }
-            }
-            __syncthreads();
-
-            if constexpr (KV_NVFP4) {
-                #pragma unroll
-                for (int p = 0; p < 2; ++p) {
-                    const int u = p * 16 + ld_t_nv;
-                    Fp16x2 h0, h1, h2, h3, h4, h5, h6, h7;
-                    if (u < valid_u) {
-                        const uint8_t* vt  = v_u8 + (ptok0 + u) * kKvNvfp4TokBytes;
-                        const uint2 pack16 = reinterpret_cast<const uint2*>(vt)[ld_g_nv];
-                        const Fp16x2 sc    = fp8_pos_scale_to_fp16x2(vt[128 + ld_g_nv]);
-                        nvfp4_unpack8_to_fp16x2(pack16.x, sc, h0, h1, h2, h3);
-                        nvfp4_unpack8_to_fp16x2(pack16.y, sc, h4, h5, h6, h7);
-                    } else {
-                        h0 = h1 = h2 = h3 = h4 = h5 = h6 = h7 = Fp16x2{__fp16(0), __fp16(0)};
-                    }
-                    uint16_t* dst = &lds.v_t[ld_g_nv * 16][u];
-                    auto st2 = [&](int off, Fp16x2 hh) {
-                        const uint32_t w = __builtin_bit_cast(uint32_t, hh);
-                        dst[(off + 0) * 34] = uint16_t(w & 0xFFFFu);
-                        dst[(off + 1) * 34] = uint16_t(w >> 16);
-                    };
-                    st2(0, h0); st2(2, h1); st2(4, h2); st2(6, h3);
-                    st2(8, h4); st2(10, h5); st2(12, h6); st2(14, h7);
-                }
-            } else {
-                #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    const int u = p * 8 + ld_t_bf;
-                    const uint4 vv = (u < valid_u) ? v_u4[(ptok0 + u) * 32 + ld_c_bf] : make_uint4(0u, 0u, 0u, 0u);
-                    uint16_t* dst = &lds.v_t[ld_c_bf * 8][u];
-                    dst[0 * 34] = uint16_t(vv.x & 0xFFFFu); dst[1 * 34] = uint16_t(vv.x >> 16);
-                    dst[2 * 34] = uint16_t(vv.y & 0xFFFFu); dst[3 * 34] = uint16_t(vv.y >> 16);
-                    dst[4 * 34] = uint16_t(vv.z & 0xFFFFu); dst[5 * 34] = uint16_t(vv.z >> 16);
-                    dst[6 * 34] = uint16_t(vv.w & 0xFFFFu); dst[7 * 34] = uint16_t(vv.w >> 16);
+                    qk0 = mfma_bf16_k32_pair(__builtin_bit_cast(Bf16x4, ku0_0), __builtin_bit_cast(Bf16x4, ku0_1),
+                                             q_bf[ks], q_bf[ks + 1], qk0);
+                    qk1 = mfma_bf16_k32_pair(__builtin_bit_cast(Bf16x4, ku1_0), __builtin_bit_cast(Bf16x4, ku1_1),
+                                             q_bf[ks], q_bf[ks + 1], qk1);
                 }
             }
 
+            // Online Softmax w/ causal-tile skip when entire tile <= cur_min_pos!
+            const bool need_causal = (cur_tb + kTileKv - 1 > cur_min_pos);
             float sc0[4], sc1[4];
             bool  ok0[4], ok1[4];
             float m_tile = kNegInf;
-            const int64_t kv0_base = tile_base + lgrp * 4;
-            const int64_t kv1_base = tile_base + 16 + lgrp * 4;
+            const int64_t kv0_base = cur_tb + lgrp * 4;
+            const int64_t kv1_base = cur_tb + 16 + lgrp * 4;
 
-            #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                sc0[r] = qk0[r] * q_scale;
-                sc1[r] = qk1[r] * q_scale;
-                ok0[r] = my_req_active && (kv0_base + r <= my_pos) && isfinite(sc0[r]);
-                ok1[r] = my_req_active && (kv1_base + r <= my_pos) && isfinite(sc1[r]);
-                if (!ok0[r]) sc0[r] = kNegInf;
-                if (!ok1[r]) sc1[r] = kNegInf;
-                m_tile = fmaxf(m_tile, fmaxf(sc0[r], sc1[r]));
+            if (!need_causal) {
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    sc0[r] = qk0[r] * q_scale;
+                    sc1[r] = qk1[r] * q_scale;
+                    ok0[r] = my_req_active && isfinite(sc0[r]);
+                    ok1[r] = my_req_active && isfinite(sc1[r]);
+                    if (!ok0[r]) sc0[r] = kNegInf;
+                    if (!ok1[r]) sc1[r] = kNegInf;
+                    m_tile = fmaxf(m_tile, fmaxf(sc0[r], sc1[r]));
+                }
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    sc0[r] = qk0[r] * q_scale;
+                    sc1[r] = qk1[r] * q_scale;
+                    ok0[r] = my_req_active && (kv0_base + r <= my_pos) && isfinite(sc0[r]);
+                    ok1[r] = my_req_active && (kv1_base + r <= my_pos) && isfinite(sc1[r]);
+                    if (!ok0[r]) sc0[r] = kNegInf;
+                    if (!ok1[r]) sc1[r] = kNegInf;
+                    m_tile = fmaxf(m_tile, fmaxf(sc0[r], sc1[r]));
+                }
             }
             m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 16, 64));
             m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 32, 64));
@@ -3595,8 +3758,8 @@ void attn_paged_gqa_prefill_dense_fa2_gqa8_kernel(
                 for (int nt = 0; nt < 16; ++nt) o_acc[nt][r] *= ah;
             }
 
-            Fp16x4 pf0{}, pf1{};
-            Bf16x4 pb0{}, pb1{};
+            [[maybe_unused]] Fp16x4 pf0{}, pf1{};
+            [[maybe_unused]] Bf16x4 pb0{}, pb1{};
             if constexpr (KV_NVFP4) {
                 const Fp16x2 a01 = __builtin_amdgcn_cvt_pkrtz(p0[0], p0[1]);
                 const Fp16x2 a23 = __builtin_amdgcn_cvt_pkrtz(p0[2], p0[3]);
@@ -3613,22 +3776,40 @@ void attn_paged_gqa_prefill_dense_fa2_gqa8_kernel(
                 pb1 = __builtin_bit_cast(Bf16x4, u1);
             }
 
+            // Barrier A: all waves finished reading lds.k (QK(cur)) & lds.v_t_u2 (PV(prev))!
             __syncthreads();
 
+            // Step 2: Load V(cur) into XOR-swizzled uint2 lds.v_t_u2 AND prefetch K(nxt) into lds.k!
+            load_v_tile_swz(cur_ptok0, cur_vu);
+            if (has_nxt) {
+                load_k_tile(nxt_ptok0, nxt_vu);
+            }
+
+            // Barrier B: V(cur) and K(nxt) are both ready in disjoint LDS!
+            __syncthreads();
+
+            // Step 3: P(cur) @ V(cur) (reads lds.v_t_u2; 16x16x32 on gfx950!)
             #pragma unroll
             for (int nt = 0; nt < 16; ++nt) {
-                const uint2 vu0 = *reinterpret_cast<const uint2*>(&lds.v_t[nt * 16 + lcol][lgrp * 4     ]);
-                const uint2 vu1 = *reinterpret_cast<const uint2*>(&lds.v_t[nt * 16 + lcol][lgrp * 4 + 16]);
+                const int d_swz = swz_v_d(nt * 16 + lcol);
+                const uint2 vu0 = lds.v_t_u2[lgrp    ][d_swz];
+                const uint2 vu1 = lds.v_t_u2[lgrp + 4][d_swz];
                 if constexpr (KV_NVFP4) {
-                    o_acc[nt] = __builtin_amdgcn_mfma_f32_16x16x16f16(pf0, __builtin_bit_cast(Fp16x4, vu0), o_acc[nt], 0, 0, 0);
-                    o_acc[nt] = __builtin_amdgcn_mfma_f32_16x16x16f16(pf1, __builtin_bit_cast(Fp16x4, vu1), o_acc[nt], 0, 0, 0);
+                    o_acc[nt] = mfma_f16_k32_pair(pf0, pf1, __builtin_bit_cast(Fp16x4, vu0),
+                                                  __builtin_bit_cast(Fp16x4, vu1), o_acc[nt]);
                 } else {
-                    o_acc[nt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(pb0, __builtin_bit_cast(Bf16x4, vu0), o_acc[nt], 0, 0, 0);
-                    o_acc[nt] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(pb1, __builtin_bit_cast(Bf16x4, vu1), o_acc[nt], 0, 0, 0);
+                    o_acc[nt] = mfma_bf16_k32_pair(pb0, pb1, __builtin_bit_cast(Bf16x4, vu0),
+                                                   __builtin_bit_cast(Bf16x4, vu1), o_acc[nt]);
                 }
             }
-            __syncthreads();
+
+            if (!has_nxt) break;
+            cur_tb    = nxt_tb;
+            cur_ptok0 = nxt_ptok0;
+            cur_vu    = nxt_vu;
         }
+        // Barrier before next request pass overwrites lds.k
+        if (!all_same_req) __syncthreads();
     }
 
     const float my_inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
@@ -3636,10 +3817,10 @@ void attn_paged_gqa_prefill_dense_fa2_gqa8_kernel(
     for (int r = 0; r < 4; ++r) {
         const int m_loc = lgrp * 4 + r;
         const int qr    = wave * 16 + m_loc;
-        const int tk    = tok0 + (qr >> 3);
+        const int tk    = tok0 + (qr >> kGqaShift);
         if (tk < num_tokens) {
             const float inv_l   = __shfl(my_inv_l, m_loc, 64);
-            const int hq        = hkv * 8 + (qr & 7);
+            const int hq        = hkv * GQA_RATIO + (qr & kGqaMask);
             const int64_t rbase = (int64_t(tk) * q_heads_local + hq) * 256 + lcol;
             #pragma unroll
             for (int nt = 0; nt < 16; ++nt) {
@@ -3826,12 +4007,28 @@ static inline void dispatch_prefill_gqa_impl(
     uint16_t*       out_u16  = reinterpret_cast<uint16_t*>(out_bf16);
 
     if constexpr (!IS_SPARSE) {
-        if (gqa_ratio == 8 && (q_heads_local % kv_heads_local) == 0 && num_tokens >= 16) {
-            const dim3 grid(static_cast<unsigned>((num_tokens + 7) / 8), static_cast<unsigned>(kv_heads_local));
-            attn_paged_gqa_prefill_dense_fa2_gqa8_kernel<KV_NVFP4><<<grid, dim3(256), 0, stream>>>(
-                q_u4, gate_u16, k_cache, v_cache, block_table, bt_stride,
-                token_to_req_slot, positions, out_u16, num_tokens, q_heads_local, kv_heads_local);
-            return;
+        if ((q_heads_local % kv_heads_local) == 0 && num_tokens >= 8) {
+            if (gqa_ratio == 8) {
+                const dim3 grid(static_cast<unsigned>((num_tokens + 7) / 8), static_cast<unsigned>(kv_heads_local));
+                attn_paged_gqa_prefill_dense_fa2_kernel<8, KV_NVFP4><<<grid, dim3(256), 0, stream>>>(
+                    q_u4, gate_u16, k_cache, v_cache, block_table, bt_stride,
+                    token_to_req_slot, positions, out_u16, num_tokens, q_heads_local, kv_heads_local);
+                return;
+            }
+            if (gqa_ratio == 4) {
+                const dim3 grid(static_cast<unsigned>((num_tokens + 15) / 16), static_cast<unsigned>(kv_heads_local));
+                attn_paged_gqa_prefill_dense_fa2_kernel<4, KV_NVFP4><<<grid, dim3(256), 0, stream>>>(
+                    q_u4, gate_u16, k_cache, v_cache, block_table, bt_stride,
+                    token_to_req_slot, positions, out_u16, num_tokens, q_heads_local, kv_heads_local);
+                return;
+            }
+            if (gqa_ratio == 2) {
+                const dim3 grid(static_cast<unsigned>((num_tokens + 31) / 32), static_cast<unsigned>(kv_heads_local));
+                attn_paged_gqa_prefill_dense_fa2_kernel<2, KV_NVFP4><<<grid, dim3(256), 0, stream>>>(
+                    q_u4, gate_u16, k_cache, v_cache, block_table, bt_stride,
+                    token_to_req_slot, positions, out_u16, num_tokens, q_heads_local, kv_heads_local);
+                return;
+            }
         }
     }
 
@@ -3898,17 +4095,18 @@ static inline void launch_decode_turbo_sel(
                 topk, n_idx, split_m, split_l, split_o, out_u2, q_heads_local, kv_heads_local, splits, 1);
             return;
         }
+        const int cu       = get_cached_cu_count();
         const int ctas_hq4 = num_tokens * (kv_heads_local * 2) * sp_grid;
         const dim3 grid(static_cast<unsigned>(num_tokens), static_cast<unsigned>(kv_heads_local * 2),
                         static_cast<unsigned>(sp_grid));
-        if (ctas_hq4 <= 104) {
-            // Small grid (<= 104 CUs, e.g. B=1..2 TP1 or B=1..4 TP2): NWAVES=8 halves tokens/wave with zero tail!
+        if (ctas_hq4 <= cu) {
+            // Small grid (<= CU count): NWAVES=8 halves tokens/wave with zero tail!
             attn_paged_gqa_decode_turbo_kernel<4, 8, SINGLE_PASS, IS_SPARSE, KV_NVFP4, 2><<<grid, dim3(512), 0, stream>>>(
                 q_u2, gate_u2, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
                 topk, n_idx, split_m, split_l, split_o, out_u2, q_heads_local, kv_heads_local, splits, 2);
             return;
         }
-        // Medium batch (e.g. B1_QL4 TP1 = 128 CTAs): HQ=4 + NWAVES=4 (2 CTAs/CU = 208 CTA cap, zero tail!)
+        // Medium batch: HQ=4 + NWAVES=4 (2 CTAs/CU = 2*CU cap, zero tail!)
         attn_paged_gqa_decode_turbo_kernel<4, 4, SINGLE_PASS, IS_SPARSE, KV_NVFP4, 2><<<grid, dim3(256), 0, stream>>>(
             q_u2, gate_u2, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
             topk, n_idx, split_m, split_l, split_o, out_u2, q_heads_local, kv_heads_local, splits, 2);
@@ -4219,34 +4417,38 @@ void sybila_qsa_paged_select_decode(
             dim3(static_cast<unsigned>((hist_ints + 255) / 256)), dim3(256), 0, stream>>>(
             reinterpret_cast<int32_t*>(split_scratch), hist_ints);
 
-        const int32_t ctas = 208; // 104 CUs x 2 CTAs/CU
+        const int32_t total_ctas = sybila_qsa_k::get_cached_cu_count() * 2; // 2 CTAs/CU runtime-scaled!
+        // Guaranteed use_scores == 1 for ALL tokens (100% hipGraph-safe) -> skip no-op Pass 3!
+        const bool guaranteed_use_scores =
+            (num_tokens <= 8) && (int64_t(bt_stride) * sybila_qsa_k::kQsaGroupsPerKvBlock <= 4096LL);
+
         if (num_tokens == 1) {
-            sybila_qsa_k::qsa_idx_mfma_scan_kernel<1, false><<<dim3(static_cast<unsigned>(ctas)), dim3(256), 0, stream>>>(
+            const dim3 scan_gr(static_cast<unsigned>(total_ctas), 1u);
+            sybila_qsa_k::qsa_idx_mfma_scan_kernel<1, false><<<scan_gr, dim3(256), 0, stream>>>(
                 qk_u16, qnw_u16, cos_sin, positions, mrope_pos_3d, rope_delta_dev,
-                token_to_req_slot, block_table, bt_stride, kc_u4, split_scratch, num_tokens, ctas);
+                token_to_req_slot, block_table, bt_stride, kc_u4, split_scratch, num_tokens, total_ctas);
             sybila_qsa_k::qsa_idx_cut_and_fastcompact_kernel<<<dim3(1u), dim3(256), 0, stream>>>(
                 positions, token_to_req_slot, bt_stride, split_scratch, out_topk_indices, num_tokens);
-            sybila_qsa_k::qsa_idx_mfma_scan_kernel<1, true><<<dim3(static_cast<unsigned>(ctas)), dim3(256), 0, stream>>>(
-                qk_u16, qnw_u16, cos_sin, positions, mrope_pos_3d, rope_delta_dev,
-                token_to_req_slot, block_table, bt_stride, kc_u4, split_scratch, num_tokens, ctas);
-        } else if (num_tokens <= 4) {
-            sybila_qsa_k::qsa_idx_mfma_scan_kernel<4, false><<<dim3(static_cast<unsigned>(ctas)), dim3(256), 0, stream>>>(
-                qk_u16, qnw_u16, cos_sin, positions, mrope_pos_3d, rope_delta_dev,
-                token_to_req_slot, block_table, bt_stride, kc_u4, split_scratch, num_tokens, ctas);
-            sybila_qsa_k::qsa_idx_cut_and_fastcompact_kernel<<<dim3(static_cast<unsigned>(num_tokens)), dim3(256), 0, stream>>>(
-                positions, token_to_req_slot, bt_stride, split_scratch, out_topk_indices, num_tokens);
-            sybila_qsa_k::qsa_idx_mfma_scan_kernel<4, true><<<dim3(static_cast<unsigned>(ctas)), dim3(256), 0, stream>>>(
-                qk_u16, qnw_u16, cos_sin, positions, mrope_pos_3d, rope_delta_dev,
-                token_to_req_slot, block_table, bt_stride, kc_u4, split_scratch, num_tokens, ctas);
+            if (!guaranteed_use_scores) {
+                sybila_qsa_k::qsa_idx_mfma_scan_kernel<1, true><<<scan_gr, dim3(256), 0, stream>>>(
+                    qk_u16, qnw_u16, cos_sin, positions, mrope_pos_3d, rope_delta_dev,
+                    token_to_req_slot, block_table, bt_stride, kc_u4, split_scratch, num_tokens, total_ctas);
+            }
         } else {
-            sybila_qsa_k::qsa_idx_mfma_scan_kernel<1, false><<<dim3(static_cast<unsigned>(ctas)), dim3(256), 0, stream>>>(
+            // Batch 2..32 tokens into 4-token groups (16 MFMA rows/group -> eliminates NT_CAP=1 cliff!)
+            const int32_t num_groups   = (num_tokens + 3) / 4;
+            const int32_t ctas_per_grp = (total_ctas + num_groups - 1) / num_groups;
+            const dim3 scan_gr(static_cast<unsigned>(ctas_per_grp), static_cast<unsigned>(num_groups));
+            sybila_qsa_k::qsa_idx_mfma_scan_kernel<4, false><<<scan_gr, dim3(256), 0, stream>>>(
                 qk_u16, qnw_u16, cos_sin, positions, mrope_pos_3d, rope_delta_dev,
-                token_to_req_slot, block_table, bt_stride, kc_u4, split_scratch, num_tokens, ctas);
+                token_to_req_slot, block_table, bt_stride, kc_u4, split_scratch, num_tokens, ctas_per_grp);
             sybila_qsa_k::qsa_idx_cut_and_fastcompact_kernel<<<dim3(static_cast<unsigned>(num_tokens)), dim3(256), 0, stream>>>(
                 positions, token_to_req_slot, bt_stride, split_scratch, out_topk_indices, num_tokens);
-            sybila_qsa_k::qsa_idx_mfma_scan_kernel<1, true><<<dim3(static_cast<unsigned>(ctas)), dim3(256), 0, stream>>>(
-                qk_u16, qnw_u16, cos_sin, positions, mrope_pos_3d, rope_delta_dev,
-                token_to_req_slot, block_table, bt_stride, kc_u4, split_scratch, num_tokens, ctas);
+            if (!guaranteed_use_scores) {
+                sybila_qsa_k::qsa_idx_mfma_scan_kernel<4, true><<<scan_gr, dim3(256), 0, stream>>>(
+                    qk_u16, qnw_u16, cos_sin, positions, mrope_pos_3d, rope_delta_dev,
+                    token_to_req_slot, block_table, bt_stride, kc_u4, split_scratch, num_tokens, ctas_per_grp);
+            }
         }
 
         sybila_qsa_k::qsa_idx_finalize_top512_kernel<<<dim3(static_cast<unsigned>(num_tokens)), dim3(256), 0, stream>>>(

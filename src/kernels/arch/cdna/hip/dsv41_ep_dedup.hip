@@ -41,6 +41,7 @@ namespace sybila::kernels::cdna {
 namespace detail {
 
 using Fp16x2 = _Float16 __attribute__((ext_vector_type(2)));
+using Float2 = float    __attribute__((ext_vector_type(2)));
 using U32x4  = uint32_t __attribute__((ext_vector_type(4)));
 
 // Exact FP16 high bytes for OCP MXFP4 E2M1 magnitudes (low bytes == 0x00):
@@ -64,13 +65,13 @@ __device__ __forceinline__ float bf16_hi_f32(uint32_t u) {
     return __builtin_bit_cast(float, u & 0xFFFF0000u);
 }
 
-// Strict IEEE-754 RNE saturating FP32 -> FP16 (prevents |x| > 65504 -> Inf -> NaN!)
-__device__ __forceinline__ _Float16 f32_to_fp16_sat(float x) {
-    return (_Float16)fminf(fmaxf(x, -65504.0f), 65504.0f);
-}
-
+// Fast saturating BF16x2 -> FP16x2 via 2x v_med3_f32 + 1-cycle v_cvt_pkrtz_f16_f32.
+// Prevents |x| > 65504 -> Inf -> Inf*0 = NaN while remaining bit-exact on normal BF16.
 __device__ __forceinline__ Fp16x2 bf16_u32_to_fp16x2_sat(uint32_t u) {
-    return {f32_to_fp16_sat(bf16_lo_f32(u)), f32_to_fp16_sat(bf16_hi_f32(u))};
+    const float lo = __builtin_amdgcn_fmed3f(bf16_lo_f32(u), -65504.0f, 65504.0f);
+    const float hi = __builtin_amdgcn_fmed3f(bf16_hi_f32(u), -65504.0f, 65504.0f);
+    const auto  pk = __builtin_amdgcn_cvt_pkrtz(lo, hi);
+    return __builtin_bit_cast(Fp16x2, pk);
 }
 
 __device__ __forceinline__ void store_bf16u4_to_fp16u2(uint2* dst2, uint4 xv) {
@@ -106,16 +107,25 @@ __device__ __forceinline__ uint8_t nt_load_u8(const uint8_t* ptr) {
     return __builtin_nontemporal_load(ptr);
 }
 
-__device__ __forceinline__ float dot8_bf16_u4(uint4 a, uint4 b, float acc) {
-    acc = fmaf(bf16_lo_f32(a.x), bf16_lo_f32(b.x), acc);
-    acc = fmaf(bf16_hi_f32(a.x), bf16_hi_f32(b.x), acc);
-    acc = fmaf(bf16_lo_f32(a.y), bf16_lo_f32(b.y), acc);
-    acc = fmaf(bf16_hi_f32(a.y), bf16_hi_f32(b.y), acc);
-    acc = fmaf(bf16_lo_f32(a.z), bf16_lo_f32(b.z), acc);
-    acc = fmaf(bf16_hi_f32(a.z), bf16_hi_f32(b.z), acc);
-    acc = fmaf(bf16_lo_f32(a.w), bf16_lo_f32(b.w), acc);
-    acc = fmaf(bf16_hi_f32(a.w), bf16_hi_f32(b.w), acc);
+__device__ __forceinline__ Float2 unpack_bf16x2_f2(uint32_t u) {
+    return Float2{bf16_lo_f32(u), bf16_hi_f32(u)};
+}
+
+__device__ __forceinline__ Float2 dot8_bf16_u4_pk(uint4 a, uint4 b, Float2 acc) {
+#if defined(__gfx950__)
+    float s = acc[0];
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s) : "v"(a.x), "v"(b.x));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s) : "v"(a.y), "v"(b.y));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s) : "v"(a.z), "v"(b.z));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s) : "v"(a.w), "v"(b.w));
+    return Float2{s, acc[1]};
+#else
+    acc = __builtin_elementwise_fma(unpack_bf16x2_f2(a.x), unpack_bf16x2_f2(b.x), acc);
+    acc = __builtin_elementwise_fma(unpack_bf16x2_f2(a.y), unpack_bf16x2_f2(b.y), acc);
+    acc = __builtin_elementwise_fma(unpack_bf16x2_f2(a.z), unpack_bf16x2_f2(b.z), acc);
+    acc = __builtin_elementwise_fma(unpack_bf16x2_f2(a.w), unpack_bf16x2_f2(b.w), acc);
     return acc;
+#endif
 }
 
 // Unpack 8 raw OCP MXFP4 E2M1 nibbles (1 uint32_t) ONCE -> 4 Fp16x2 VGPRs (zero LDS!)
@@ -205,20 +215,12 @@ __device__ __forceinline__ float wave64_sum_dpp(float v) {
 }
 
 __device__ __forceinline__ float wave64_max_f32_dpp(float v) {
-    uint32_t vi = __builtin_bit_cast(uint32_t, v);
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(vi, vi, 0xB1, 0xF, 0xF, false)));
-    vi = __builtin_bit_cast(uint32_t, v);
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(vi, vi, 0x4E, 0xF, 0xF, false)));
-    vi = __builtin_bit_cast(uint32_t, v);
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(vi, vi, 0x114, 0xF, 0xF, false)));
-    vi = __builtin_bit_cast(uint32_t, v);
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(vi, vi, 0x118, 0xF, 0xF, false)));
-    vi = __builtin_bit_cast(uint32_t, v);
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(vi, vi, 0x142, 0xA, 0xF, false)));
-    vi = __builtin_bit_cast(uint32_t, v);
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(vi, vi, 0x143, 0xC, 0xF, false)));
-    vi = __builtin_bit_cast(uint32_t, v);
-    return __builtin_bit_cast(float, static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(vi), 63)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x0B1, 0xF, 0xF, true)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x04E, 0xF, 0xF, true)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x141, 0xF, 0xF, true)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x140, 0xF, 0xF, true)));
+    return fmaxf(fmaxf(dpp_readlane_f32(v, 0), dpp_readlane_f32(v, 16)),
+                 fmaxf(dpp_readlane_f32(v, 32), dpp_readlane_f32(v, 48)));
 }
 
 __device__ __forceinline__ uint64_t pack_router_key_exp(float key, int32_t e) {
@@ -310,9 +312,9 @@ void dsv41_router_gemm_topk_fused_5120_kernel(
     uint32_t* dcnt = (done_cnt   != nullptr) ? done_cnt   : &g_cdna_dsv41_router_done;
 
     const uint4* w_row = gate_w_u4 + int64_t(exp) * K8;
-    float acc[T_CAP];
+    Float2 acc[T_CAP];
     #pragma unroll
-    for (int t = 0; t < T_CAP; ++t) acc[t] = 0.0f;
+    for (int t = 0; t < T_CAP; ++t) acc[t] = Float2{0.0f, 0.0f};
 
     // 10 chunks of 512 BF16 (64 uint4): prefetch weight BEFORE barrier to hide HBM latency!
     constexpr int kLoadTotal = T_CAP * 64;
@@ -331,7 +333,7 @@ void dsv41_router_gemm_topk_fused_5120_kernel(
 
         #pragma unroll
         for (int t = 0; t < T_CAP; ++t) {
-            acc[t] = dot8_bf16_u4(smem.x[t][lane], wv, acc[t]);
+            acc[t] = dot8_bf16_u4_pk(smem.x[t][lane], wv, acc[t]);
         }
         if (c < 9) __syncthreads();
     }
@@ -339,7 +341,7 @@ void dsv41_router_gemm_topk_fused_5120_kernel(
     #pragma unroll
     for (int t = 0; t < T_CAP; ++t) {
         if (t < T) {
-            const float sum = wave64_sum_dpp(acc[t]);
+            const float sum = wave64_sum_dpp(acc[t][0] + acc[t][1]);
             if (lane == 0) {
                 __builtin_nontemporal_store(sum, &lbuf[int64_t(t) * E_FIXED + exp]);
             }
@@ -513,9 +515,11 @@ void dsv41_router_gemm_topk_universal_cdna_kernel(
         if (vec8) {
             const uint4* xu = reinterpret_cast<const uint4*>(x_row);
             const uint4* wu = reinterpret_cast<const uint4*>(gate_w_bf16 + int64_t(e) * H);
+            Float2 acc2 = {0.0f, 0.0f};
             for (int k = lane; k < H8; k += 64) {
-                acc = dot8_bf16_u4(xu[k], nt_load_u4(wu + k), acc);
+                acc2 = dot8_bf16_u4_pk(xu[k], nt_load_u4(wu + k), acc2);
             }
+            acc = acc2[0] + acc2[1];
         } else {
             const uint16_t* w_row = gate_w_bf16 + int64_t(e) * H;
             for (int k = lane; k < H; k += 64) {

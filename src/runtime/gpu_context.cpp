@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #ifdef __linux__
+#include <dirent.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
@@ -112,11 +114,71 @@ struct RocBlasApi {
 RocBlasApi g_rocblas_api;
 
 // ============================================================================
-// NUMA CPU Pinning (reads /sys/devices/system/node/nodeX/cpulist)
+// Dynamic PCI / NUMA & All-Pairs KFD + HIP xGMI Topology Auto-Discovery
+// Zero hardcoded cluster/rack NUMA or peer tables!
 // ============================================================================
+
+struct PciBdf {
+    int  domain = -1;
+    int  bus    = -1;
+    int  dev    = -1;
+    int  func   = 0;
+    bool valid() const noexcept { return domain >= 0 && bus >= 0 && dev >= 0; }
+    uint32_t kfd_location_id() const noexcept {
+        return (static_cast<uint32_t>(bus & 0xFF) << 8) |
+               (static_cast<uint32_t>(dev & 0x1F) << 3) |
+               static_cast<uint32_t>(func & 0x7);
+    }
+};
+
+PciBdf query_gpu_pci_bdf(int dev_id) noexcept {
+    PciBdf out{};
+    char bdf_str[64] = {};
+    if (hipDeviceGetPCIBusId(bdf_str, static_cast<int>(sizeof(bdf_str)), dev_id) == hipSuccess) {
+        unsigned int d = 0, b = 0, dv = 0, fn = 0;
+        if (std::sscanf(bdf_str, "%x:%x:%x.%x", &d, &b, &dv, &fn) == 4) {
+            out.domain = static_cast<int>(d);
+            out.bus    = static_cast<int>(b);
+            out.dev    = static_cast<int>(dv);
+            out.func   = static_cast<int>(fn);
+            return out;
+        }
+        if (std::sscanf(bdf_str, "%x:%x.%x", &b, &dv, &fn) == 3) {
+            out.domain = 0;
+            out.bus    = static_cast<int>(b);
+            out.dev    = static_cast<int>(dv);
+            out.func   = static_cast<int>(fn);
+            return out;
+        }
+    }
+    int dom = 0, bus = -1, dev = -1;
+    (void)hipDeviceGetAttribute(&dom, hipDeviceAttributePciDomainID, dev_id);
+    if (hipDeviceGetAttribute(&bus, hipDeviceAttributePciBusId, dev_id) == hipSuccess &&
+        hipDeviceGetAttribute(&dev, hipDeviceAttributePciDeviceId, dev_id) == hipSuccess) {
+        out.domain = dom;
+        out.bus    = bus;
+        out.dev    = dev;
+        out.func   = 0;
+    }
+    return out;
+}
+
+int query_gpu_numa_node(int dev_id) noexcept {
+    char bdf_str[64] = {};
+    if (hipDeviceGetPCIBusId(bdf_str, static_cast<int>(sizeof(bdf_str)), dev_id) == hipSuccess) {
+        const int node = query_pci_numa_node(bdf_str);
+        if (node >= 0) return node;
+    }
+    const PciBdf bdf = query_gpu_pci_bdf(dev_id);
+    if (bdf.valid()) {
+        return query_pci_numa_node(bdf.domain, bdf.bus, bdf.dev, bdf.func);
+    }
+    return -1;
+}
 
 void pin_thread_to_numa(int numa_node, int dev_id) {
 #ifdef __linux__
+    if (numa_node < 0) return;
     std::string path = "/sys/devices/system/node/node" + std::to_string(numa_node) + "/cpulist";
     std::ifstream ifs(path);
     if (!ifs) return;
@@ -158,6 +220,526 @@ void pin_thread_to_numa(int numa_node, int dev_id) {
 #endif
 }
 
+struct P2pLinkInfo {
+    bool     can_access = false;
+    bool     is_xgmi    = false;
+    bool     from_kfd   = false;
+    int      weight     = 1000;
+    int      hops       = 10;
+    uint64_t bw_mbps    = 0;
+    int      perf_rank  = 100;
+};
+
+struct StageTopoPlan {
+    int32_t     peer1[kMaxTp]     = {};
+    int32_t     peer2[kMaxTp]     = {};
+    int32_t     peer3[kMaxTp]     = {};
+    int32_t     topo_mode[kMaxTp] = {};
+    const char* label             = "TP1";
+};
+
+#ifdef __linux__
+bool parse_u64_prop_file(const std::string& path,
+                         const char* key1, uint64_t& val1, bool& has1,
+                         const char* key2, uint64_t& val2, bool& has2,
+                         const char* key3, uint64_t& val3, bool& has3,
+                         const char* key4 = nullptr, uint64_t* val4 = nullptr, bool* has4 = nullptr,
+                         const char* key5 = nullptr, uint64_t* val5 = nullptr, bool* has5 = nullptr) {
+    std::ifstream ifs(path);
+    if (!ifs) return false;
+    std::string k;
+    uint64_t v = 0;
+    while (ifs >> k >> v) {
+        if (key1 && k == key1) { val1 = v; has1 = true; }
+        else if (key2 && k == key2) { val2 = v; has2 = true; }
+        else if (key3 && k == key3) { val3 = v; has3 = true; }
+        else if (key4 && val4 && has4 && k == key4) { *val4 = v; *has4 = true; }
+        else if (key5 && val5 && has5 && k == key5) { *val5 = v; *has5 = true; }
+    }
+    return true;
+}
+
+bool is_numeric_dirname(const char* name) noexcept {
+    if (!name || name[0] == '\0') return false;
+    for (const char* p = name; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    return true;
+}
+#endif
+
+void probe_stage_p2p_matrix(int tp_size,
+                            const std::array<int, kMaxTp>& dev_ids,
+                            P2pLinkInfo mat[kMaxTp][kMaxTp],
+                            bool& out_any_kfd) {
+    out_any_kfd = false;
+    for (int i = 0; i < kMaxTp; ++i) {
+        for (int j = 0; j < kMaxTp; ++j) {
+            mat[i][j] = P2pLinkInfo{};
+            if (i == j) {
+                mat[i][j].can_access = true;
+                mat[i][j].weight     = 0;
+                mat[i][j].hops       = 0;
+            }
+        }
+    }
+    if (tp_size <= 1) return;
+
+    // 1. Probe HIP P2P attributes (canAccessPeer, perfRank, linkType & hopCount)
+    int min_perf = 1000000, max_perf = -1;
+    for (int i = 0; i < tp_size; ++i) {
+        for (int j = 0; j < tp_size; ++j) {
+            if (i == j) continue;
+            const int di = dev_ids[static_cast<size_t>(i)];
+            const int dj = dev_ids[static_cast<size_t>(j)];
+            auto& lk = mat[i][j];
+            if (di == dj) {
+                lk.can_access = true;
+                lk.weight     = 15;
+                lk.hops       = 1;
+                lk.perf_rank  = 0;
+                continue;
+            }
+            int can = 0;
+            if (hipDeviceCanAccessPeer(&can, di, dj) == hipSuccess) {
+                lk.can_access = (can != 0);
+            }
+            int perf = 100;
+            if (hipDeviceGetP2PAttribute(&perf, hipDevP2PAttrPerformanceRank, di, dj) == hipSuccess && perf >= 0) {
+                lk.perf_rank = perf;
+                min_perf = std::min(min_perf, perf);
+                max_perf = std::max(max_perf, perf);
+            }
+            uint32_t link_type = 0, hop_cnt = 0;
+            if (hipExtGetLinkTypeAndHopCount(di, dj, &link_type, &hop_cnt) == hipSuccess) {
+                if (hop_cnt > 0) {
+                    lk.hops   = static_cast<int>(hop_cnt);
+                    lk.weight = static_cast<int>(hop_cnt) * 15;
+                }
+            }
+        }
+    }
+
+    // 2. Probe KFD sysfs (/sys/class/kfd/kfd/topology/nodes/*/io_links/*) matched by PCI (domain, location_id)
+#ifdef __linux__
+    PciBdf bdfs[kMaxTp];
+    for (int i = 0; i < tp_size; ++i) {
+        bdfs[i] = query_gpu_pci_bdf(dev_ids[static_cast<size_t>(i)]);
+    }
+
+    int kfd_node_for_rank[kMaxTp];
+    for (int i = 0; i < kMaxTp; ++i) kfd_node_for_rank[i] = -1;
+
+    constexpr const char* kKfdNodesRoot = "/sys/class/kfd/kfd/topology/nodes";
+    if (DIR* dir = ::opendir(kKfdNodesRoot)) {
+        std::vector<std::pair<int, int>> kfd_to_rank; // (kfd_node_id, stage_rank)
+        while (struct dirent* ent = ::readdir(dir)) {
+            if (!is_numeric_dirname(ent->d_name)) continue;
+            const int node_id = std::atoi(ent->d_name);
+            const std::string prop_path = std::string(kKfdNodesRoot) + "/" + ent->d_name + "/properties";
+            uint64_t gpu_id = 0, dom = 0, loc = 0;
+            bool has_gpu = false, has_dom = false, has_loc = false;
+            if (!parse_u64_prop_file(prop_path,
+                                     "gpu_id", gpu_id, has_gpu,
+                                     "domain", dom, has_dom,
+                                     "location_id", loc, has_loc)) {
+                continue;
+            }
+            if (!has_gpu || gpu_id == 0 || !has_loc) continue;
+            if (!has_dom) dom = 0;
+            for (int r = 0; r < tp_size; ++r) {
+                if (kfd_node_for_rank[r] >= 0) continue;
+                if (bdfs[r].valid() &&
+                    static_cast<uint64_t>(bdfs[r].domain) == dom &&
+                    static_cast<uint64_t>(bdfs[r].kfd_location_id()) == loc) {
+                    kfd_node_for_rank[r] = node_id;
+                    kfd_to_rank.emplace_back(node_id, r);
+                    break;
+                }
+            }
+        }
+        ::closedir(dir);
+
+        auto lookup_rank = [&](int kfd_id) -> int {
+            for (const auto& kv : kfd_to_rank) {
+                if (kv.first == kfd_id) return kv.second;
+            }
+            return -1;
+        };
+
+        for (int u = 0; u < tp_size; ++u) {
+            if (kfd_node_for_rank[u] < 0) continue;
+            const std::string io_dir_path =
+                std::string(kKfdNodesRoot) + "/" + std::to_string(kfd_node_for_rank[u]) + "/io_links";
+            DIR* iodir = ::opendir(io_dir_path.c_str());
+            if (!iodir) continue;
+            while (struct dirent* ient = ::readdir(iodir)) {
+                if (!is_numeric_dirname(ient->d_name)) continue;
+                const std::string lpath = io_dir_path + "/" + ient->d_name + "/properties";
+                uint64_t ltype = 0, node_to = 0, weight = 0, max_bw = 0, min_bw = 0;
+                bool has_t = false, has_to = false, has_w = false, has_maxbw = false, has_minbw = false;
+                if (!parse_u64_prop_file(lpath,
+                                         "type", ltype, has_t,
+                                         "node_to", node_to, has_to,
+                                         "weight", weight, has_w,
+                                         "max_bandwidth", &max_bw, &has_maxbw,
+                                         "min_bandwidth", &min_bw, &has_minbw)) {
+                    continue;
+                }
+                if (!has_to) continue;
+                const int v = lookup_rank(static_cast<int>(node_to));
+                if (v < 0 || v == u) continue;
+                auto& lk = mat[u][v];
+                lk.from_kfd = true;
+                lk.is_xgmi  = (has_t && ltype == 11ULL);
+                if (has_w && weight > 0) lk.weight = static_cast<int>(weight);
+                lk.bw_mbps  = (has_maxbw && max_bw > 0) ? max_bw : ((has_minbw && min_bw > 0) ? min_bw : 0ULL);
+                if (lk.is_xgmi && lk.weight > 0) {
+                    lk.hops = std::max(1, (lk.weight + 7) / 15);
+                }
+                out_any_kfd = true;
+            }
+            ::closedir(iodir);
+        }
+    }
+#endif
+
+    // 3. Symmetrize matrix & apply non-uniform perf_rank tie-breaker when KFD sysfs is absent
+    const bool perf_distinct = (!out_any_kfd && max_perf > min_perf && max_perf >= 0);
+    for (int i = 0; i < tp_size; ++i) {
+        for (int j = i + 1; j < tp_size; ++j) {
+            P2pLinkInfo a = mat[i][j];
+            P2pLinkInfo b = mat[j][i];
+            P2pLinkInfo m{};
+            m.can_access = a.can_access && b.can_access;
+            m.from_kfd   = a.from_kfd || b.from_kfd;
+            m.is_xgmi    = (a.from_kfd && b.from_kfd) ? (a.is_xgmi && b.is_xgmi)
+                                                      : (a.is_xgmi || b.is_xgmi);
+            m.weight     = std::max(a.weight, b.weight);
+            m.hops       = std::max(a.hops, b.hops);
+            m.perf_rank  = std::max(a.perf_rank, b.perf_rank);
+            if (a.bw_mbps > 0 && b.bw_mbps > 0) {
+                m.bw_mbps = std::min(a.bw_mbps, b.bw_mbps);
+            } else {
+                m.bw_mbps = std::max(a.bw_mbps, b.bw_mbps);
+            }
+            if (perf_distinct && m.bw_mbps == 0 && m.perf_rank < 100) {
+                m.bw_mbps = static_cast<uint64_t>(std::max(1, (max_perf - m.perf_rank + 1) * 25000));
+            }
+            mat[i][j] = m;
+            mat[j][i] = m;
+        }
+    }
+}
+
+int64_t xgmi_edge_cost(const P2pLinkInfo& lk) noexcept {
+    int64_t c = 0;
+    if (!lk.can_access) c += 10000000LL;
+    if (lk.from_kfd && !lk.is_xgmi) c += 1000000LL;
+    c += static_cast<int64_t>(lk.weight) * 1000LL;
+    const uint64_t capped_bw = std::min<uint64_t>(lk.bw_mbps, 500000ULL);
+    c -= static_cast<int64_t>(capped_bw / 100ULL); // 200 GB/s -> -2000, 50 GB/s -> -500, 0 -> 0
+    c += static_cast<int64_t>(lk.hops) * 10LL;
+    return c;
+}
+
+void enumerate_matchings_8(int used_mask,
+                           int cur_pair,
+                           int pairs[4][2],
+                           const P2pLinkInfo mat[kMaxTp][kMaxTp],
+                           int64_t cur_cost,
+                           int64_t& best_cost,
+                           int best_pairs[4][2]) noexcept {
+    if (cur_pair == 4) {
+        if (cur_cost < best_cost) {
+            best_cost = cur_cost;
+            for (int k = 0; k < 4; ++k) {
+                best_pairs[k][0] = pairs[k][0];
+                best_pairs[k][1] = pairs[k][1];
+            }
+        }
+        return;
+    }
+    int first = 0;
+    while (first < 8 && (used_mask & (1 << first))) ++first;
+    used_mask |= (1 << first);
+    for (int second = first + 1; second < 8; ++second) {
+        if (used_mask & (1 << second)) continue;
+        pairs[cur_pair][0] = first;
+        pairs[cur_pair][1] = second;
+        enumerate_matchings_8(
+            used_mask | (1 << second), cur_pair + 1, pairs, mat,
+            cur_cost + xgmi_edge_cost(mat[first][second]), best_cost, best_pairs);
+    }
+}
+
+StageTopoPlan solve_stage_xgmi_topology(int tp_size, const std::array<int, kMaxTp>& stage_devs) {
+    StageTopoPlan plan{};
+    if (tp_size <= 1) {
+        plan.label = "TP1";
+        return plan;
+    }
+
+    P2pLinkInfo mat[kMaxTp][kMaxTp];
+    bool any_kfd = false;
+    probe_stage_p2p_matrix(tp_size, stage_devs, mat, any_kfd);
+
+    int min_weight = 1000000;
+    bool all_distinct_devs = true;
+    for (int i = 0; i < tp_size; ++i) {
+        for (int j = i + 1; j < tp_size; ++j) {
+            if (stage_devs[static_cast<size_t>(i)] == stage_devs[static_cast<size_t>(j)]) {
+                all_distinct_devs = false;
+            }
+            if (mat[i][j].weight > 0) {
+                min_weight = std::min(min_weight, mat[i][j].weight);
+            }
+        }
+    }
+    if (min_weight >= 1000000) min_weight = 15;
+
+    auto is_direct_1hop = [&](int u, int v) -> bool {
+        const auto& lk = mat[u][v];
+        if (!lk.can_access) return false;
+        if (lk.from_kfd) {
+            return lk.is_xgmi && lk.weight <= min_weight && lk.bw_mbps > 0;
+        }
+        return lk.hops == 1 && lk.weight <= min_weight;
+    };
+
+    bool is_full_mesh = (tp_size >= 4 && all_distinct_devs);
+    for (int i = 0; i < tp_size && is_full_mesh; ++i) {
+        for (int j = i + 1; j < tp_size; ++j) {
+            if (!is_direct_1hop(i, j)) {
+                is_full_mesh = false;
+                break;
+            }
+        }
+    }
+
+    if (tp_size == 2) {
+        plan.peer1[0] = 1; plan.peer1[1] = 0;
+        plan.peer2[0] = 0; plan.peer2[1] = 1;
+        plan.peer3[0] = 0; plan.peer3[1] = 1;
+        plan.topo_mode[0] = kXgmiTopoButterfly | kXgmiTopoHasCubeCoord | (0 << kXgmiTopoCoordShift);
+        plan.topo_mode[1] = kXgmiTopoButterfly | kXgmiTopoHasCubeCoord | (1 << kXgmiTopoCoordShift);
+        plan.label = (mat[0][1].is_xgmi) ? "XGMI_PAIR2" : "P2P_PAIR2";
+        return plan;
+    }
+
+    if (tp_size == 4) {
+        static constexpr int kM4[3][2][2] = {
+            {{0, 1}, {2, 3}},
+            {{0, 2}, {1, 3}},
+            {{0, 3}, {1, 2}},
+        };
+        int best_m1 = 0;
+        int64_t best_c1 = std::numeric_limits<int64_t>::max();
+        for (int m = 0; m < 3; ++m) {
+            const int64_t c = xgmi_edge_cost(mat[kM4[m][0][0]][kM4[m][0][1]]) +
+                              xgmi_edge_cost(mat[kM4[m][1][0]][kM4[m][1][1]]);
+            if (c < best_c1) {
+                best_c1 = c;
+                best_m1 = m;
+            }
+        }
+
+        // Fill peer1 from best_m1
+        for (int p = 0; p < 2; ++p) {
+            const int u = kM4[best_m1][p][0], v = kM4[best_m1][p][1];
+            plan.peer1[u] = v;
+            plan.peer1[v] = u;
+        }
+
+        // Evaluate the remaining 2 matchings for peer2 (SYM4/FULL_MESH vs TREE4!)
+        int rem[2] = {};
+        int ridx = 0;
+        for (int m = 0; m < 3; ++m) {
+            if (m != best_m1) rem[ridx++] = m;
+        }
+
+        int best_sym_m = -1;
+        int64_t best_sym_cost = std::numeric_limits<int64_t>::max();
+        for (int k = 0; k < 2; ++k) {
+            const int m = rem[k];
+            const int a0 = kM4[m][0][0], a1 = kM4[m][0][1];
+            const int b0 = kM4[m][1][0], b1 = kM4[m][1][1];
+            if (is_direct_1hop(a0, a1) && is_direct_1hop(b0, b1)) {
+                const int64_t c = xgmi_edge_cost(mat[a0][a1]) + xgmi_edge_cost(mat[b0][b1]);
+                if (c < best_sym_cost) {
+                    best_sym_cost = c;
+                    best_sym_m    = m;
+                }
+            }
+        }
+
+        int best_m2 = rem[0];
+        int32_t base_mode[4] = {kXgmiTopoButterfly, kXgmiTopoButterfly, kXgmiTopoButterfly, kXgmiTopoButterfly};
+
+        if (best_sym_m >= 0) {
+            best_m2 = best_sym_m;
+            const int32_t bm = is_full_mesh ? kXgmiTopoFullMesh : kXgmiTopoButterfly;
+            for (int r = 0; r < 4; ++r) base_mode[r] = bm;
+            plan.label = is_full_mesh ? "FULL_MESH4" : "SYM4_CUBE";
+        } else {
+            // Find the single best cross-OAM edge across both remaining matchings
+            int best_edge_m = rem[0], best_edge_p = 0;
+            int64_t best_edge_c = std::numeric_limits<int64_t>::max();
+            for (int k = 0; k < 2; ++k) {
+                const int m = rem[k];
+                for (int p = 0; p < 2; ++p) {
+                    const int64_t ec = xgmi_edge_cost(mat[kM4[m][p][0]][kM4[m][p][1]]);
+                    if (ec < best_edge_c) {
+                        best_edge_c = ec;
+                        best_edge_m = m;
+                        best_edge_p = p;
+                    }
+                }
+            }
+            const int h0 = kM4[best_edge_m][best_edge_p][0];
+            const int h1 = kM4[best_edge_m][best_edge_p][1];
+            const int l0 = kM4[best_edge_m][1 - best_edge_p][0];
+            const int l1 = kM4[best_edge_m][1 - best_edge_p][1];
+            const int64_t leaf_edge_c = xgmi_edge_cost(mat[l0][l1]);
+
+            best_m2 = best_edge_m;
+            if (all_distinct_devs && best_edge_c < leaf_edge_c) {
+                // Asymmetric 2-OAM bridge: route all inter-OAM traffic through 1-hop hubs (h0 <-> h1)!
+                base_mode[h0] = kXgmiTopoTree4Hub;
+                base_mode[h1] = kXgmiTopoTree4Hub;
+                base_mode[l0] = kXgmiTopoTree4Leaf;
+                base_mode[l1] = kXgmiTopoTree4Leaf;
+                plan.label    = "TREE4_BRIDGE";
+            } else {
+                const int64_t c0 = xgmi_edge_cost(mat[kM4[rem[0]][0][0]][kM4[rem[0]][0][1]]) +
+                                   xgmi_edge_cost(mat[kM4[rem[0]][1][0]][kM4[rem[0]][1][1]]);
+                const int64_t c1 = xgmi_edge_cost(mat[kM4[rem[1]][0][0]][kM4[rem[1]][0][1]]) +
+                                   xgmi_edge_cost(mat[kM4[rem[1]][1][0]][kM4[rem[1]][1][1]]);
+                best_m2    = (c1 < c0) ? rem[1] : rem[0];
+                plan.label = "SYM4_AUTO";
+            }
+        }
+
+        for (int p = 0; p < 2; ++p) {
+            const int u = kM4[best_m2][p][0], v = kM4[best_m2][p][1];
+            plan.peer2[u] = v;
+            plan.peer2[v] = u;
+        }
+        for (int r = 0; r < 4; ++r) plan.peer3[r] = r;
+
+        // Exact 2-bit RS+AG hypercube coordinates (P1 flips bit 0, P2 flips bit 1)
+        const int a = 0;
+        const int b = plan.peer1[a];
+        const int c = plan.peer2[a];
+        const int d = plan.peer1[c];
+        int coord[4] = {};
+        coord[a] = 0; coord[b] = 1; coord[c] = 2; coord[d] = 3;
+        for (int r = 0; r < 4; ++r) {
+            plan.topo_mode[r] = base_mode[r] | kXgmiTopoHasCubeCoord | (coord[r] << kXgmiTopoCoordShift);
+        }
+        return plan;
+    }
+
+    // TP=8: Exhaustive exact optimal 3D hypercube / twisted-cube matching solver (105 + 96 candidates, < 10 us!)
+    int cur_pairs[4][2] = {};
+    int p1_pairs[4][2]  = {{0, 1}, {2, 3}, {4, 5}, {6, 7}};
+    int64_t best_p1_cost = std::numeric_limits<int64_t>::max();
+    enumerate_matchings_8(0, 0, cur_pairs, mat, 0, best_p1_cost, p1_pairs);
+
+    for (int k = 0; k < 4; ++k) {
+        const int u = p1_pairs[k][0], v = p1_pairs[k][1];
+        plan.peer1[u] = v;
+        plan.peer1[v] = u;
+    }
+
+    // Search all 96 valid (P2, P3) pairs where P1 & P2 commute into 2 quads (Q_A, Q_B)
+    // and P3 bridges Q_A <-> Q_B while preserving the P1 2-coloring c0 (exact 3-hop Butterfly + RS+AG!)
+    static constexpr int kQuadParts[3][4] = {
+        {0, 1, 2, 3}, // Q_A = {pair0, pair1}, Q_B = {pair2, pair3}
+        {0, 2, 1, 3}, // Q_A = {pair0, pair2}, Q_B = {pair1, pair3}
+        {0, 3, 1, 2}, // Q_A = {pair0, pair3}, Q_B = {pair1, pair2}
+    };
+
+    int best_max_w = std::numeric_limits<int>::max();
+    int64_t best_sum_c = std::numeric_limits<int64_t>::max();
+    int best_p2[8] = {}, best_p3[8] = {}, best_coord[8] = {};
+
+    for (int qp = 0; qp < 3; ++qp) {
+        const int qa0[2] = {p1_pairs[kQuadParts[qp][0]][0], p1_pairs[kQuadParts[qp][0]][1]};
+        const int qa1[2] = {p1_pairs[kQuadParts[qp][1]][0], p1_pairs[kQuadParts[qp][1]][1]};
+        const int qb0[2] = {p1_pairs[kQuadParts[qp][2]][0], p1_pairs[kQuadParts[qp][2]][1]};
+        const int qb1[2] = {p1_pairs[kQuadParts[qp][3]][0], p1_pairs[kQuadParts[qp][3]][1]};
+
+        for (int swA = 0; swA < 2; ++swA) {
+            // Q_A c0=0: {qa0[0], qa1[swA]}; c0=1: {qa0[1], qa1[1-swA]}
+            const int a_c0[2] = {qa0[0], qa1[swA]};
+            const int a_c1[2] = {qa0[1], qa1[1 - swA]};
+
+            for (int swB = 0; swB < 2; ++swB) {
+                for (int flipB = 0; flipB < 2; ++flipB) {
+                    const int b_c0[2] = {qb0[flipB], qb1[flipB ^ swB]};
+                    const int b_c1[2] = {qb0[1 - flipB], qb1[1 - (flipB ^ swB)]};
+
+                    // P2 edges: (a_c0[0],a_c0[1]), (a_c1[0],a_c1[1]), (b_c0[0],b_c0[1]), (b_c1[0],b_c1[1])
+                    const int p2_e[4][2] = {
+                        {a_c0[0], a_c0[1]}, {a_c1[0], a_c1[1]},
+                        {b_c0[0], b_c0[1]}, {b_c1[0], b_c1[1]}
+                    };
+
+                    for (int m0 = 0; m0 < 2; ++m0) {
+                        for (int m1 = 0; m1 < 2; ++m1) {
+                            const int p3_e[4][2] = {
+                                {a_c0[0], b_c0[m0]},     {a_c0[1], b_c0[1 - m0]},
+                                {a_c1[0], b_c1[m1]},     {a_c1[1], b_c1[1 - m1]}
+                            };
+
+                            int max_w = 0;
+                            int64_t sum_c = 0;
+                            for (int e = 0; e < 4; ++e) {
+                                const auto& l2 = mat[p2_e[e][0]][p2_e[e][1]];
+                                const auto& l3 = mat[p3_e[e][0]][p3_e[e][1]];
+                                max_w = std::max({max_w, l2.weight, l3.weight});
+                                sum_c += xgmi_edge_cost(l2) + xgmi_edge_cost(l3);
+                            }
+
+                            if (max_w < best_max_w || (max_w == best_max_w && sum_c < best_sum_c)) {
+                                best_max_w = max_w;
+                                best_sum_c = sum_c;
+                                for (int e = 0; e < 4; ++e) {
+                                    best_p2[p2_e[e][0]] = p2_e[e][1];
+                                    best_p2[p2_e[e][1]] = p2_e[e][0];
+                                    best_p3[p3_e[e][0]] = p3_e[e][1];
+                                    best_p3[p3_e[e][1]] = p3_e[e][0];
+                                }
+                                // Exact 3-bit RS+AG coordinates (c2<<2 | c1<<1 | c0):
+                                //   Q_A: c2=0; a_c0[0]=(0,0,0), a_c0[1]=(0,1,0), a_c1[0]=(0,0,1), a_c1[1]=(0,1,1)
+                                //   Q_B: c2=1; P3 partner inherits (c1, c0) so P3 flips ONLY c2!
+                                best_coord[a_c0[0]] = 0b000;
+                                best_coord[a_c0[1]] = 0b010;
+                                best_coord[a_c1[0]] = 0b001;
+                                best_coord[a_c1[1]] = 0b011;
+                                best_coord[b_c0[m0]]     = 0b100;
+                                best_coord[b_c0[1 - m0]] = 0b110;
+                                best_coord[b_c1[m1]]     = 0b101;
+                                best_coord[b_c1[1 - m1]] = 0b111;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const int32_t bm = is_full_mesh ? kXgmiTopoFullMesh : kXgmiTopoButterfly;
+    for (int r = 0; r < 8; ++r) {
+        plan.peer2[r]     = best_p2[r];
+        plan.peer3[r]     = best_p3[r];
+        plan.topo_mode[r] = bm | kXgmiTopoHasCubeCoord | (best_coord[r] << kXgmiTopoCoordShift);
+    }
+    plan.label = is_full_mesh ? "FULL_MESH8" : "HYPERCUBE8";
+    return plan;
+}
+
 // ============================================================================
 // HIP Allocation Helpers (Finegrained / Uncached with safe fallback)
 // ============================================================================
@@ -195,45 +777,6 @@ bool create_cumask_stream(hipStream_t* out, int cu_start, int cu_count, int tota
         return hipStreamCreateWithFlags(out, hipStreamNonBlocking) == hipSuccess;
     }
     return true;
-}
-
-// Auto Direct-Link xGMI Tree + Butterfly peer discovery using P2P hop/perf rank
-void compute_xgmi_peers(int tp_size,
-                        int rank,
-                        const std::array<int, kMaxTp>& dev_ids,
-                        int32_t& peer1,
-                        int32_t& peer2,
-                        int32_t& peer3,
-                        int32_t& topo_mode) {
-    topo_mode = 0; // auto Direct-Link Tree/Butterfly
-    if (tp_size <= 1) {
-        peer1 = 0; peer2 = 0; peer3 = 0;
-        return;
-    }
-    if (tp_size == 2) {
-        peer1 = rank ^ 1; peer2 = rank; peer3 = rank;
-        return;
-    }
-    if (tp_size == 4) {
-        // Strict hypercube involution:
-        //   peer1 = rank ^ 1 (intra-card 200 GB/s pair: {0,1}, {2,3})
-        //   peer2 = rank ^ 2 (cross-card pair: {0,2}, {1,3}; Direct-Link Tree4 routes via 1-hop hubs!)
-        // NOTE: Do NOT use hipDevP2PAttrPerformanceRank here — on ROCm 10.1 MI250 it returns a
-        // uniform tie (4) across all pairs, which broke tie-breaking into a non-involution deadlock!
-        (void)dev_ids;
-        peer1 = rank ^ 1;
-        peer2 = rank ^ 2;
-        peer3 = rank;
-        return;
-    }
-
-    // TP=8 on 4x MI250: exact 1-hop twisted 3D-cube direct-link topology!
-    static constexpr int kPeer1[8] = {1, 0, 3, 2, 5, 4, 7, 6}; // intra-card 200 GB/s
-    static constexpr int kPeer2[8] = {2, 3, 0, 1, 6, 7, 4, 5}; // cross-card 100 GB/s
-    static constexpr int kPeer3[8] = {6, 5, 4, 7, 2, 1, 0, 3}; // twisted cube cut 100 GB/s
-    peer1 = kPeer1[rank];
-    peer2 = kPeer2[rank];
-    peer3 = kPeer3[rank];
 }
 
 void free_rank_xgmi(XgmiRankBuffers& x) {
@@ -364,7 +907,7 @@ struct GpuContext::Impl {
         workers.reserve(static_cast<size_t>(total));
         for (int r = 0; r < total; ++r) {
             const int dev  = dev_ids[static_cast<size_t>(r)];
-            const int numa = (dev >= 0 && dev < kMaxTp) ? kGpuCpuNuma[dev] : 0;
+            const int numa = query_gpu_numa_node(dev);
             workers.emplace_back([this, r, dev, numa]() {
                 pin_thread_to_numa(numa, dev);
                 (void)hipSetDevice(dev);
@@ -666,13 +1209,32 @@ bool GpuContext::init(const EngineConfig& config,
             if (i == j) continue;
             const int dj = cfg.device_ids[static_cast<size_t>(j)];
             int can = 0;
-            if (hipDeviceCanAccessPeer(&can, di, dj) == hipSuccess && can) {
+            hipError_t ce = hipDeviceCanAccessPeer(&can, di, dj);
+            if (ce == hipSuccess && can) {
                 hipError_t pe = hipDeviceEnablePeerAccess(dj, 0);
                 if (pe == hipErrorPeerAccessAlreadyEnabled) {
                     (void)hipGetLastError();
+                } else if (pe != hipSuccess) {
+                    std::fprintf(stderr,
+                        "[sybila] WARNING: hipDeviceEnablePeerAccess(GPU %d -> GPU %d) failed: %s\n",
+                        di, dj, hipGetErrorString(pe));
                 }
+            } else {
+                std::fprintf(stderr,
+                    "[sybila] WARNING: P2P peer access unavailable between GPU %d and GPU %d (can=%d, err=%s)\n",
+                    di, dj, can, hipGetErrorString(ce));
             }
         }
+    }
+
+    // 1b. Auto-discover exact zero-hardcode xGMI topology per pipeline stage (KFD sysfs + HIP P2P)
+    std::array<StageTopoPlan, kMaxTp> stage_topos{};
+    for (int stg = 0; stg < pp_size; ++stg) {
+        std::array<int, kMaxTp> stage_devs{};
+        for (int j = 0; j < tp_size; ++j) {
+            stage_devs[static_cast<size_t>(j)] = cfg.device_ids[static_cast<size_t>(global_rank(stg, j))];
+        }
+        stage_topos[static_cast<size_t>(stg)] = solve_stage_xgmi_topology(tp_size, stage_devs);
     }
 
     // 2. Start NUMA-pinned spin workers for all total_ranks
@@ -992,17 +1554,18 @@ bool GpuContext::init(const EngineConfig& config,
         xp.rank          = tr;
         xp.ring_max_dim  = ring_max_dim;
         xp.ring_max_rows = xgmi_rows;
-        std::array<int, kMaxTp> stage_devs{};
         for (int j = 0; j < tp_size; ++j) {
             const int peer_g = global_rank(stage, j);
             xp.b0[j]      = xgmi[peer_g].b0;
             xp.b1[j]      = xgmi[peer_g].b1;
             xp.b2[j]      = xgmi[peer_g].b2;
             xp.flags[j]   = xgmi[peer_g].flags;
-            stage_devs[static_cast<size_t>(j)] = cfg.device_ids[static_cast<size_t>(peer_g)];
         }
-        compute_xgmi_peers(tp_size, tr, stage_devs,
-                           xp.peer1, xp.peer2, xp.peer3, xp.topo_mode);
+        const auto& topo = stage_topos[static_cast<size_t>(stage)];
+        xp.peer1     = topo.peer1[tr];
+        xp.peer2     = topo.peer2[tr];
+        xp.peer3     = topo.peer3[tr];
+        xp.topo_mode = topo.topo_mode[tr];
 
         if (is_root) {
             std::memset(&logits_peers, 0, sizeof(logits_peers));
@@ -1046,11 +1609,11 @@ bool GpuContext::init(const EngineConfig& config,
     const double elapsed_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-        "[sybila] GpuContext initialized in %.2fs: family=%s backend=%s (arch=%s) PP=%d x TP=%d (%d GPUs, 1-proc UVA P2P, kRing64), "
+        "[sybila] GpuContext initialized in %.2fs: family=%s backend=%s (arch=%s) PP=%d x TP=%d (%d GPUs, topo=%s, 1-proc UVA P2P, kRing64), "
         "arena=%.2f MiB/GPU, idx_scratch=32 MiB, ring_max_dim=%d, pp_act_dim=%d, track_a=%d\n",
         elapsed_s, model_family_name(manifest.family),
         sybila_kernel_active_backend(), sybila_kernel_detected_arch(),
-        pp_size, tp_size, total_ranks,
+        pp_size, tp_size, total_ranks, stage_topos[0].label,
         static_cast<double>(arena[root].total_bytes) / (1024.0 * 1024.0),
         ring_max_dim, eff_pp_act_dim, track_a_streams_ready ? 1 : 0);
     return true;

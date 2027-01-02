@@ -14,6 +14,7 @@
 
 namespace sybila::kernels::cdna_core {
 
+using U32x2 = uint32_t __attribute__((ext_vector_type(2)));
 using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ void wave_drain_vmcnt() {
@@ -71,6 +72,9 @@ __device__ __forceinline__ T load_opt(const T* p) {
         if constexpr (sizeof(T) == 16) {
             const U32x4 r = __builtin_nontemporal_load(reinterpret_cast<const U32x4*>(p));
             return __builtin_bit_cast(T, r);
+        } else if constexpr (sizeof(T) == 8) {
+            const U32x2 r = __builtin_nontemporal_load(reinterpret_cast<const U32x2*>(p));
+            return __builtin_bit_cast(T, r);
         } else {
             return __builtin_nontemporal_load(p);
         }
@@ -94,8 +98,16 @@ __device__ __forceinline__ float dpp_mov_f32(float v) {
 __device__ __forceinline__ float row16_sum_dpp(float v) {
     v += dpp_mov_f32<0x0B1>(v); // quad_perm [1,0,3,2] (xor 1)
     v += dpp_mov_f32<0x04E>(v); // quad_perm [2,3,0,1] (xor 2)
-    v += dpp_mov_f32<0x114>(v); // row_shl:4
-    v += dpp_mov_f32<0x118>(v); // row_shl:8
+    v += dpp_mov_f32<0x141>(v); // row_half_mirror (symmetric, 0 OOB lanes)
+    v += dpp_mov_f32<0x140>(v); // row_mirror (symmetric, 0 OOB lanes)
+    return v;
+}
+
+__device__ __forceinline__ float row16_max_dpp(float v) {
+    v = fmaxf(v, dpp_mov_f32<0x0B1>(v));
+    v = fmaxf(v, dpp_mov_f32<0x04E>(v));
+    v = fmaxf(v, dpp_mov_f32<0x141>(v));
+    v = fmaxf(v, dpp_mov_f32<0x140>(v));
     return v;
 }
 
@@ -109,10 +121,7 @@ __device__ __forceinline__ float wave64_sum_dpp(float v) {
 }
 
 __device__ __forceinline__ float wave64_max_dpp(float v) {
-    v = fmaxf(v, dpp_mov_f32<0x0B1>(v));
-    v = fmaxf(v, dpp_mov_f32<0x04E>(v));
-    v = fmaxf(v, dpp_mov_f32<0x114>(v));
-    v = fmaxf(v, dpp_mov_f32<0x118>(v));
+    v = row16_max_dpp(v);
     const float r0 = readlane_f32(v, 0);
     const float r1 = readlane_f32(v, 16);
     const float r2 = readlane_f32(v, 32);

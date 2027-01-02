@@ -22,7 +22,7 @@ extern "C" {
 // sybila_core Unified C ABI Kernel Contract (libsybila_kernels.so)
 //
 // Single-Source-of-Truth ABI:
-//   - All 154 kernel entry points are declared from `sybila/detail/ops_registry.def`
+//   - All 155 kernel entry points are declared from `sybila/detail/ops_registry.def`
 //     across 13 domains (comm, gemm, moe, norm, sampling, gdp, dsa, gdn, qsa,
 //     mla, vision, std, lora) and dispatched at runtime via a 3-tier OpTable:
 //       Tier 0: generic/  (portable pure HIP, Wave32/64, any GPU)

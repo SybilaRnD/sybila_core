@@ -16,6 +16,7 @@ void register_gfx90a_ops(OpTable& t) noexcept {
     SYBILA_BIND_OP(t, gemm, prepack_mxfp4_unified,                     gfx90a);
     SYBILA_BIND_OP(t, gemm, prepack_bf16_p16,                          gfx90a);
     SYBILA_BIND_OP(t, gemm, dsv41_router_topk_plan,                    gfx90a);
+    SYBILA_BIND_OP(t, moe,  dsv41_router_topk_vl,                      gfx90a);
     SYBILA_BIND_OP(t, gemm, dsv41_reduce_splitk_wqa_qkv_norm_swa,      gfx90a);
     SYBILA_BIND_OP(t, gemm, dsv41_reduce_splitk_dspark_ctx_kv_3layer,  gfx90a);
     SYBILA_BIND_OP(t, mla,  dspark_markov_step,                        gfx90a);

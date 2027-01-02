@@ -497,6 +497,115 @@ void uva_p2p_copy_bf16_kernel(const uint16_t* __restrict__ src, uint16_t* __rest
 }
 
 // ============================================================================
+// 5b. Generic Fused xGMI AllReduce + Residual Add + RMSNorm (TP1/2/4/8)
+// ============================================================================
+template <typename GetArFn>
+__device__ __forceinline__ void residual_rmsnorm_epilogue_token(
+    int32_t t, int32_t H, GetArFn get_ar,
+    const uint16_t* extra_bf16, int32_t extra_after_ar,
+    const uint16_t* res_in_bf16, const uint16_t* norm_w_bf16,
+    uint16_t* res_out_bf16, uint16_t* normed_out_bf16,
+    float eps, float* s_wave
+) {
+    const int tid = int(threadIdx.x);
+    const int64_t row_base = int64_t(t) * H;
+    const bool do_norm = (norm_w_bf16 != nullptr && normed_out_bf16 != nullptr);
+
+    float lsq = 0.0f;
+    for (int d = tid; d < H; d += 256) {
+        float ar = get_ar(d);
+        if (extra_after_ar && extra_bf16 != nullptr) {
+            ar = bf16_to_f32(f32_to_bf16_rne(ar)) + bf16_to_f32(extra_bf16[row_base + d]);
+        }
+        const float ar_b = bf16_to_f32(f32_to_bf16_rne(ar));
+        const uint16_t rb = f32_to_bf16_rne(bf16_to_f32(res_in_bf16[row_base + d]) + ar_b);
+        res_out_bf16[row_base + d] = rb;
+        if (do_norm) {
+            const float rf = bf16_to_f32(rb);
+            lsq += rf * rf;
+        }
+    }
+    if (do_norm) {
+        const float inv_rms = rsqrtf(block_sum_f32<256>(lsq, s_wave) / float(H) + eps);
+        for (int d = tid; d < H; d += 256) {
+            const float rf = bf16_to_f32(res_out_bf16[row_base + d]);
+            normed_out_bf16[row_base + d] = f32_to_bf16_rne((rf * inv_rms) * bf16_to_f32(norm_w_bf16[d]));
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void ar_residual_rmsnorm_tp1_kernel(
+    const void* __restrict__ partial_in, int32_t in_is_f32,
+    const uint16_t* __restrict__ extra_bf16, int32_t extra_before_ar,
+    const uint16_t* res_in_bf16, const uint16_t* __restrict__ norm_w_bf16,
+    uint16_t* res_out_bf16, uint16_t* __restrict__ normed_out_bf16,
+    int32_t num_tokens, int32_t H, float eps
+) {
+    __shared__ float s_wave[kWavesPerBlock<256>];
+    const int t = int(blockIdx.x);
+    if (t >= num_tokens) return;
+    const int64_t row_base = int64_t(t) * H;
+    residual_rmsnorm_epilogue_token(
+        t, H,
+        [&](int d) -> float {
+            float v = in_is_f32 ? static_cast<const float*>(partial_in)[row_base + d]
+                                : bf16_to_f32(static_cast<const uint16_t*>(partial_in)[row_base + d]);
+            if (extra_before_ar && extra_bf16 != nullptr) v += bf16_to_f32(extra_bf16[row_base + d]);
+            return v;
+        },
+        extra_bf16, (extra_before_ar == 0 && extra_bf16 != nullptr) ? 1 : 0,
+        res_in_bf16, norm_w_bf16, res_out_bf16, normed_out_bf16, eps, s_wave);
+}
+
+template <int TP_SIZE>
+__global__ __launch_bounds__(256)
+void xgmi_ar_residual_rmsnorm_chunk_kernel(
+    float* __restrict__ local_b0, float* __restrict__ local_b1, float* __restrict__ local_b2,
+    float* __restrict__ p1_b0,    float* __restrict__ p2_b1,    float* __restrict__ p3_b2,
+    uint64_t* __restrict__ local_flags, uint64_t* __restrict__ p1_flags,
+    uint64_t* __restrict__ p2_flags,    uint64_t* __restrict__ p3_flags,
+    uint64_t* __restrict__ seq_counter_dev, uint32_t lt_mask,
+    const void* __restrict__ partial_in, int32_t in_is_f32,
+    const uint16_t* __restrict__ extra_bf16, int32_t extra_before_ar,
+    const uint16_t* res_in_bf16, const uint16_t* __restrict__ norm_w_bf16,
+    uint16_t* res_out_bf16, uint16_t* __restrict__ normed_out_bf16,
+    int32_t tok_off, int32_t chunk_toks, int32_t H, float eps
+) {
+    __shared__ uint64_t s_seq;
+    __shared__ float s_wave[kWavesPerBlock<256>];
+    if (threadIdx.x == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    __syncthreads();
+    const uint64_t seq = s_seq;
+
+    cta_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq);
+
+    const int64_t elem_off = int64_t(tok_off) * H;
+    const int64_t total_f  = int64_t(chunk_toks) * H;
+    float* res = cta_butterfly_reduce_f32<TP_SIZE>(
+        local_b0, local_b1, local_b2, p1_b0, p2_b1, p3_b2,
+        local_flags, p1_flags, p2_flags, p3_flags, lt_mask, seq, total_f,
+        [&](int64_t i) -> float {
+            const int64_t ti = elem_off + i;
+            float v = in_is_f32 ? static_cast<const float*>(partial_in)[ti]
+                                : bf16_to_f32(static_cast<const uint16_t*>(partial_in)[ti]);
+            if (extra_before_ar && extra_bf16 != nullptr) v += bf16_to_f32(extra_bf16[ti]);
+            return v;
+        });
+
+    for (int32_t lt = 0; lt < chunk_toks; ++lt) {
+        const int64_t base = int64_t(lt) * H;
+        residual_rmsnorm_epilogue_token(
+            tok_off + lt, H, [&](int d) -> float { return nt_load_f32(&res[base + d]); },
+            extra_bf16, (extra_before_ar == 0 && extra_bf16 != nullptr) ? 1 : 0,
+            res_in_bf16, norm_w_bf16, res_out_bf16, normed_out_bf16, eps, s_wave);
+        __syncthreads();
+    }
+
+    cta_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq);
+}
+
+// ============================================================================
 // 6. Fused xGMI AR + Optional Latent + 3-Stream WideRes / Single-Stream MTP
 // ============================================================================
 template <typename GetMainFn, typename GetLatFn>
@@ -1049,6 +1158,47 @@ void sybila_uva_p2p_copy_bf16(const void* src_bf16, void* dst_peer_bf16, int64_t
     if (blocks > 65535) blocks = 65535;
     uva_p2p_copy_bf16_kernel<<<dim3(static_cast<unsigned>(blocks)), 256, 0, stream>>>(
         static_cast<const uint16_t*>(src_bf16), static_cast<uint16_t*>(dst_peer_bf16), num_elems);
+}
+
+void sybila_xgmi_ar_residual_rmsnorm(
+    const SybilaXgmiPeers* peers,
+    const void* partial_in, int32_t in_is_f32,
+    const void* extra_bf16, int32_t extra_before_ar,
+    const void* res_in_bf16, const void* norm_w_bf16,
+    void* res_out_bf16, void* normed_out_bf16,
+    int32_t num_tokens, int32_t hidden_size, float eps,
+    uint64_t* seq_counter_dev, hipStream_t stream
+) {
+    if (num_tokens <= 0 || hidden_size <= 0 || partial_in == nullptr ||
+        res_in_bf16 == nullptr || res_out_bf16 == nullptr) return;
+    const int32_t tp = (peers != nullptr) ? peers->tp_size : 1;
+    if (tp <= 1) {
+        ar_residual_rmsnorm_tp1_kernel<<<dim3(static_cast<unsigned>(num_tokens)), 256, 0, stream>>>(
+            partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar,
+            static_cast<const uint16_t*>(res_in_bf16), static_cast<const uint16_t*>(norm_w_bf16),
+            static_cast<uint16_t*>(res_out_bf16), static_cast<uint16_t*>(normed_out_bf16),
+            num_tokens, hidden_size, eps);
+        return;
+    }
+    if (!host_valid_peers(peers)) return;
+    const int32_t r = peers->rank, p1 = peers->peer1;
+    const int32_t p2 = (tp >= 4) ? peers->peer2 : r;
+    const int32_t p3 = (tp >= 8) ? peers->peer3 : r;
+    const uint32_t lt = host_lt_mask(peers);
+    const int64_t max_toks = (host_ring_rows(peers) * host_ring_dim(peers)) / int64_t(hidden_size);
+    if (max_toks <= 0) return;
+
+    float* lb0 = static_cast<float*>(peers->b0[r]);  float* lb1 = static_cast<float*>(peers->b1[r]);  float* lb2 = static_cast<float*>(peers->b2[r]);
+    float* pb0 = static_cast<float*>(peers->b0[p1]); float* pb1 = static_cast<float*>(peers->b1[p2]); float* pb2 = static_cast<float*>(peers->b2[p3]);
+    uint64_t* lfl = peers->flags[r], *p1fl = peers->flags[p1], *p2fl = peers->flags[p2], *p3fl = peers->flags[p3];
+
+    const int32_t step = (max_toks > 0x7FFFFFFFLL) ? 0x7FFFFFFF : int32_t(max_toks);
+    for (int32_t off = 0; off < num_tokens; off += step) {
+        const int32_t chunk = (num_tokens - off < step) ? (num_tokens - off) : step;
+        if (tp == 2)      xgmi_ar_residual_rmsnorm_chunk_kernel<2><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar, static_cast<const uint16_t*>(res_in_bf16), static_cast<const uint16_t*>(norm_w_bf16), static_cast<uint16_t*>(res_out_bf16), static_cast<uint16_t*>(normed_out_bf16), off, chunk, hidden_size, eps);
+        else if (tp == 4) xgmi_ar_residual_rmsnorm_chunk_kernel<4><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar, static_cast<const uint16_t*>(res_in_bf16), static_cast<const uint16_t*>(norm_w_bf16), static_cast<uint16_t*>(res_out_bf16), static_cast<uint16_t*>(normed_out_bf16), off, chunk, hidden_size, eps);
+        else              xgmi_ar_residual_rmsnorm_chunk_kernel<8><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar, static_cast<const uint16_t*>(res_in_bf16), static_cast<const uint16_t*>(norm_w_bf16), static_cast<uint16_t*>(res_out_bf16), static_cast<uint16_t*>(normed_out_bf16), off, chunk, hidden_size, eps);
+    }
 }
 
 void sybila_xgmi_ar_wide_write_read_norm(
