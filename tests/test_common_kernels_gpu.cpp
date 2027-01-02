@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "sybila/ops.h"
+#include "sybila/types.hpp"
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -1507,12 +1508,343 @@ void test_xgmi_p2p(std::mt19937& rng) {
         CHECK(dDst.download() == hSrc, "uva_p2p_copy_bf16 odd tail");
     }
 
+    // 6H. Universal Non-P2P Coherent Zero-Copy Host-Staged Fallback (kXgmiTopoHostStaged, TP=2 loopback)
+    {
+        void*     hb0[2] = {}; void*     hb1[2] = {}; void*     hb2[2] = {};
+        void*     hfl[2] = {}; void*     hsq[2] = {};
+        void*     db0[2] = {}; void*     db1[2] = {}; void*     db2[2] = {};
+        uint64_t* dfl[2] = {}; uint64_t* dsq[2] = {};
+        constexpr unsigned kHostFlags = hipHostMallocMapped | hipHostMallocCoherent;
+        for (int r = 0; r < 2; ++r) {
+            HIP_CHECK(hipHostMalloc(&hb0[r], buf_bytes, kHostFlags));
+            HIP_CHECK(hipHostMalloc(&hb1[r], buf_bytes, kHostFlags));
+            HIP_CHECK(hipHostMalloc(&hb2[r], buf_bytes, kHostFlags));
+            HIP_CHECK(hipHostMalloc(&hfl[r], 512 * sizeof(uint64_t), kHostFlags));
+            HIP_CHECK(hipHostMalloc(&hsq[r], sizeof(uint64_t), kHostFlags));
+            std::memset(hfl[r], 0, 512 * sizeof(uint64_t));
+            std::memset(hsq[r], 0, sizeof(uint64_t));
+            HIP_CHECK(hipHostGetDevicePointer(&db0[r], hb0[r], 0));
+            HIP_CHECK(hipHostGetDevicePointer(&db1[r], hb1[r], 0));
+            HIP_CHECK(hipHostGetDevicePointer(&db2[r], hb2[r], 0));
+            HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&dfl[r]), hfl[r], 0));
+            HIP_CHECK(hipHostGetDevicePointer(reinterpret_cast<void**>(&dsq[r]), hsq[r], 0));
+        }
+
+        auto make_hs_peers = [&](int r, int base_mode) {
+            SybilaXgmiPeers p{};
+            for (int i = 0; i < 2; ++i) {
+                p.b0[i] = db0[i]; p.b1[i] = db1[i]; p.b2[i] = db2[i]; p.flags[i] = dfl[i];
+            }
+            p.tp_size       = 2;
+            p.rank          = r;
+            p.peer1         = r ^ 1;
+            p.peer2         = r;
+            p.peer3         = r;
+            p.topo_mode     = base_mode | sybila::kXgmiTopoHasCubeCoord |
+                              (r << sybila::kXgmiTopoCoordShift) | sybila::kXgmiTopoHostStaged;
+            p.ring_max_dim  = kRingDim;
+            p.ring_max_rows = 8 * 64;
+            return p;
+        };
+
+        // Barrier over coherent mapped host memory
+        for (int r = 0; r < 2; ++r) {
+            auto p = make_hs_peers(r, sybila::kXgmiTopoButterfly);
+            sybila_xgmi_barrier(&p, streams[r]);
+        }
+        HIP_CHECK(hipDeviceSynchronize());
+
+        // AllReduce over coherent mapped host memory across 4 KB, 80 KB, and 256 KB
+        const std::pair<int, int> hs_shapes[] = {{1, 2048}, {8, 5120}, {64, 2048}};
+        for (size_t si = 0; si < 3; ++si) {
+            const int T = hs_shapes[si].first, D = hs_shapes[si].second;
+            std::vector<uint16_t> hIn[2];
+            DevBuf<uint16_t> dIn[2], dOut[2];
+            for (int r = 0; r < 2; ++r) {
+                hIn[r] = rand_bf16(rng, size_t(T) * D, 0.25f);
+                dIn[r].upload(hIn[r]);
+                dOut[r].alloc(size_t(T) * D);
+            }
+            const int bm = (si == 0) ? sybila::kXgmiTopoFullMesh : sybila::kXgmiTopoButterfly;
+            for (int r = 0; r < 2; ++r) {
+                auto p = make_hs_peers(r, bm);
+                sybila_xgmi_allreduce(&p, dIn[r].ptr, 0, nullptr, 0, dOut[r].ptr, T, D, dsq[r], streams[r]);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            auto g0 = dOut[0].download(), g1 = dOut[1].download();
+            std::vector<float> ref(size_t(T) * D);
+            for (size_t i = 0; i < ref.size(); ++i) {
+                ref[i] = bf16_to_f32(f32_to_bf16_rne(bf16_to_f32(hIn[0][i]) + bf16_to_f32(hIn[1][i])));
+            }
+            const float err = max_err_bf16(g0, ref);
+            CHECK(g0 == g1 && err <= 1e-3f,
+                  ("xgmi_allreduce host-staged TP=2 " + std::to_string(T) + "x" + std::to_string(D)).c_str());
+        }
+
+        // Fused AR + Residual + RMSNorm over coherent mapped host memory (T=4, H=2048)
+        {
+            const int T = 4, H = 2048;
+            const float eps = 1e-6f;
+            auto hRes = rand_bf16(rng, size_t(T) * H, 0.25f);
+            auto hNW  = rand_bf16(rng, H, 1.0f);
+            std::vector<uint16_t> hP[2];
+            DevBuf<uint16_t> dRes(hRes.size()), dNW(H), dP[2], dRO[2], dNO[2];
+            dRes.upload(hRes); dNW.upload(hNW);
+            for (int r = 0; r < 2; ++r) {
+                hP[r] = rand_bf16(rng, size_t(T) * H, 0.2f);
+                dP[r].upload(hP[r]);
+                dRO[r].alloc(size_t(T) * H);
+                dNO[r].alloc(size_t(T) * H);
+            }
+            for (int r = 0; r < 2; ++r) {
+                auto p = make_hs_peers(r, sybila::kXgmiTopoButterfly);
+                sybila_xgmi_ar_residual_rmsnorm(
+                    &p, dP[r].ptr, 0, nullptr, 0, dRes.ptr, dNW.ptr,
+                    dRO[r].ptr, dNO[r].ptr, T, H, eps, dsq[r], streams[r]);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+
+            std::vector<float> ref_res(size_t(T) * H), ref_norm(size_t(T) * H);
+            for (int t = 0; t < T; ++t) {
+                float sq = 0.0f;
+                for (int d = 0; d < H; ++d) {
+                    const size_t idx = size_t(t) * H + d;
+                    const float ar = bf16_to_f32(f32_to_bf16_rne(bf16_to_f32(hP[0][idx]) + bf16_to_f32(hP[1][idx])));
+                    const float rv = bf16_to_f32(f32_to_bf16_rne(bf16_to_f32(hRes[idx]) + ar));
+                    ref_res[idx] = rv;
+                    sq += rv * rv;
+                }
+                const float inv_rms = 1.0f / std::sqrt(sq / float(H) + eps);
+                for (int d = 0; d < H; ++d) {
+                    const size_t idx = size_t(t) * H + d;
+                    ref_norm[idx] = bf16_to_f32(f32_to_bf16_rne((ref_res[idx] * inv_rms) * bf16_to_f32(hNW[d])));
+                }
+            }
+            auto r0 = dRO[0].download(), r1 = dRO[1].download();
+            auto n0 = dNO[0].download(), n1 = dNO[1].download();
+            CHECK(r0 == r1 && n0 == n1 && max_err_bf16(r0, ref_res) <= 1e-3f && max_err_bf16(n0, ref_norm) <= 1e-3f,
+                  "xgmi_ar_residual_rmsnorm host-staged TP=2 parity <= 1e-3");
+        }
+
+        for (int r = 0; r < 2; ++r) {
+            (void)hipHostFree(hb0[r]); (void)hipHostFree(hb1[r]); (void)hipHostFree(hb2[r]);
+            (void)hipHostFree(hfl[r]); (void)hipHostFree(hsq[r]);
+        }
+    }
+
+    // 6I. Small-Payload TP=2 Flat Ring + FullMesh Decode & Prefill RS+AG for Qwen4 HC & NemoChonk WideRes
+    {
+        auto reset_rank_sync = [&]() {
+            for (int r = 0; r < kTP; ++r) {
+                HIP_CHECK(hipMemset(flags[r], 0, 512 * sizeof(uint64_t)));
+                HIP_CHECK(hipMemset(seqs[r], 0, sizeof(uint64_t)));
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+        };
+
+        // Reset before switching from TP=4 (6A..6F) to TP=2 (6I-1)
+        reset_rank_sync();
+
+        // 6I-1: TP=2 Flat 1-RTT Ring shapes (4 KB, 10 KB, 80 KB [8x5120 & 1x40960], 256 KB)
+        const std::pair<int, int> tp2_shapes[] = {
+            {1, 2048}, {1, 5120}, {8, 5120}, {1, 40960}, {64, 2048}
+        };
+        for (const auto& sh : tp2_shapes) {
+            const int T = sh.first, D = sh.second;
+            std::vector<uint16_t> hIn[2];
+            DevBuf<uint16_t> dIn[2], dOut[2];
+            for (int r = 0; r < 2; ++r) {
+                hIn[r] = rand_bf16(rng, size_t(T) * D, 0.2f);
+                dIn[r].upload(hIn[r]);
+                dOut[r].alloc(size_t(T) * D);
+            }
+            for (int r = 0; r < 2; ++r) {
+                auto p = make_peers(2, r, sybila::kXgmiTopoButterfly | sybila::kXgmiTopoHasCubeCoord |
+                                          (r << sybila::kXgmiTopoCoordShift));
+                p.ring_max_rows = 8 * 64;
+                sybila_xgmi_allreduce(&p, dIn[r].ptr, 0, nullptr, 0, dOut[r].ptr, T, D, seqs[r], streams[r]);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            auto g0 = dOut[0].download(), g1 = dOut[1].download();
+            bool ok = (g0 == g1);
+            for (size_t i = 0; i < g0.size() && ok; ++i) {
+                if (g0[i] != f32_to_bf16_rne(bf16_to_f32(hIn[0][i]) + bf16_to_f32(hIn[1][i]))) ok = false;
+            }
+            CHECK(ok, ("xgmi_allreduce TP=2 flat-ring bit-exact " + std::to_string(T) + "x" + std::to_string(D)).c_str());
+        }
+
+        // CRITICAL: Reset all 4 ranks' flags/seqs before switching back from TP=2 (ranks 0..1 at seq=5) to TP=4!
+        reset_rank_sync();
+
+        // 6I-2: 1-Shot FullMesh TP=4 Decode vs Butterfly vs Tree4 for Qwen4 HC (H=2048) & NemoChonk WideRes (H=3072+lat)
+        {
+            const int T = 2, H = 2048;
+            auto hHI = rand_bf16(rng, T * 4 * H, 0.2f), hNW = rand_bf16(rng, 4 * H, 0.1f);
+            std::vector<float> hIW(T * 4, 0.5f);
+            DevBuf<uint16_t> dHI(hHI.size()), dNW(hNW.size());
+            DevBuf<float> dIW(hIW.size());
+            dHI.upload(hHI); dNW.upload(hNW); dIW.upload(hIW);
+            std::vector<DevBuf<uint16_t>> dP(kTP), dYO_fm(kTP), dHO_fm(kTP), dHN_fm(kTP);
+            std::vector<DevBuf<uint16_t>> dYO_bf(kTP), dHO_bf(kTP), dHN_bf(kTP);
+            for (int r = 0; r < kTP; ++r) {
+                dP[r].upload(rand_bf16(rng, T * H, 0.1f));
+                dYO_fm[r].alloc(T * H); dHO_fm[r].alloc(T * 4 * H); dHN_fm[r].alloc(T * 4 * H);
+                dYO_bf[r].alloc(T * H); dHO_bf[r].alloc(T * 4 * H); dHN_bf[r].alloc(T * 4 * H);
+            }
+            // FullMesh 1-Shot (T=2 -> 2 CTAs/rank = 8 CTAs total on 1-GPU loopback)
+            for (int r = 0; r < kTP; ++r) {
+                auto p = make_peers(4, r, sybila::kXgmiTopoFullMesh | sybila::kXgmiTopoHasCubeCoord |
+                                          (r << sybila::kXgmiTopoCoordShift));
+                p.ring_max_rows = 8 * 64;
+                sybila_xgmi_ar_hc_combine_norm(&p, dP[r].ptr, 0, nullptr, dYO_fm[r].ptr, dHI.ptr, dIW.ptr,
+                                               dHO_fm[r].ptr, dNW.ptr, dHN_fm[r].ptr, T, H, 1e-6f, seqs[r], streams[r]);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            // Butterfly reference
+            for (int r = 0; r < kTP; ++r) {
+                auto p = make_peers(4, r, sybila::kXgmiTopoButterfly | sybila::kXgmiTopoHasCubeCoord |
+                                          (r << sybila::kXgmiTopoCoordShift));
+                p.ring_max_rows = 8 * 64;
+                sybila_xgmi_ar_hc_combine_norm(&p, dP[r].ptr, 0, nullptr, dYO_bf[r].ptr, dHI.ptr, dIW.ptr,
+                                               dHO_bf[r].ptr, dNW.ptr, dHN_bf[r].ptr, T, H, 1e-6f, seqs[r], streams[r]);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            CHECK(dYO_fm[0].download() == dYO_fm[3].download() &&
+                  dHO_fm[0].download() == dHO_fm[3].download() &&
+                  dHN_fm[0].download() == dHN_fm[3].download() &&
+                  dYO_fm[0].download() == dYO_bf[0].download() &&
+                  dHO_fm[0].download() == dHO_bf[0].download() &&
+                  dHN_fm[0].download() == dHN_bf[0].download(),
+                  "xgmi_ar_hc_combine_norm FullMesh TP=4 decode bit-exact vs Butterfly");
+        }
+        {
+            const int T = 2, H = 3072, L = 768;
+            auto hSI  = rand_bf16(rng, T * 3 * H, 0.2f);
+            auto hWL  = rand_bf16(rng, 3, 0.2f), hRL = rand_bf16(rng, 3, 0.2f);
+            auto hR1  = rand_bf16(rng, 3, 0.2f), hR2 = rand_bf16(rng, 3, 0.2f);
+            auto hNW1 = rand_bf16(rng, H, 1.0f), hNW2 = rand_bf16(rng, H, 1.0f), hLNW = rand_bf16(rng, L, 1.0f);
+            DevBuf<uint16_t> dSI(hSI.size()), dWL(3), dRL(3), dR1(3), dR2(3), dNW1(H), dNW2(H), dLNW(L);
+            dSI.upload(hSI); dWL.upload(hWL); dRL.upload(hRL); dR1.upload(hR1); dR2.upload(hR2);
+            dNW1.upload(hNW1); dNW2.upload(hNW2); dLNW.upload(hLNW);
+            std::vector<DevBuf<uint16_t>> dP(kTP), dSO_fm(kTP), dO1_fm(kTP), dO2_fm(kTP), dLO_fm(kTP);
+            std::vector<DevBuf<uint16_t>> dSO_bf(kTP), dO1_bf(kTP), dO2_bf(kTP), dLO_bf(kTP);
+            std::vector<DevBuf<float>> dLP(kTP);
+            for (int r = 0; r < kTP; ++r) {
+                dP[r].upload(rand_bf16(rng, T * H, 0.1f));
+                dLP[r].upload(std::vector<float>(T * L, 0.05f * float(r + 1)));
+                dSO_fm[r].alloc(T * 3 * H); dO1_fm[r].alloc(T * H); dO2_fm[r].alloc(T * H); dLO_fm[r].alloc(T * L);
+                dSO_bf[r].alloc(T * 3 * H); dO1_bf[r].alloc(T * H); dO2_bf[r].alloc(T * H); dLO_bf[r].alloc(T * L);
+            }
+            for (int r = 0; r < kTP; ++r) {
+                auto p = make_peers(4, r, sybila::kXgmiTopoFullMesh | sybila::kXgmiTopoHasCubeCoord |
+                                          (r << sybila::kXgmiTopoCoordShift));
+                p.ring_max_rows = 8 * 64;
+                sybila_xgmi_ar_wide_write_read_norm(
+                    &p, dP[r].ptr, 0, nullptr, 0, dLP[r].ptr, dLNW.ptr, dLO_fm[r].ptr,
+                    dSI.ptr, dWL.ptr, dRL.ptr, dSO_fm[r].ptr,
+                    dR1.ptr, dNW1.ptr, dO1_fm[r].ptr, dR2.ptr, dNW2.ptr, dO2_fm[r].ptr,
+                    T, H, L, 0.1f, 1e-5f, seqs[r], streams[r]);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            for (int r = 0; r < kTP; ++r) {
+                auto p = make_peers(4, r, sybila::kXgmiTopoButterfly | sybila::kXgmiTopoHasCubeCoord |
+                                          (r << sybila::kXgmiTopoCoordShift));
+                p.ring_max_rows = 8 * 64;
+                sybila_xgmi_ar_wide_write_read_norm(
+                    &p, dP[r].ptr, 0, nullptr, 0, dLP[r].ptr, dLNW.ptr, dLO_bf[r].ptr,
+                    dSI.ptr, dWL.ptr, dRL.ptr, dSO_bf[r].ptr,
+                    dR1.ptr, dNW1.ptr, dO1_bf[r].ptr, dR2.ptr, dNW2.ptr, dO2_bf[r].ptr,
+                    T, H, L, 0.1f, 1e-5f, seqs[r], streams[r]);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            CHECK(dSO_fm[0].download() == dSO_fm[3].download() &&
+                  dO1_fm[0].download() == dO1_fm[3].download() &&
+                  dO2_fm[0].download() == dO2_fm[3].download() &&
+                  dLO_fm[0].download() == dLO_fm[3].download() &&
+                  dSO_fm[0].download() == dSO_bf[0].download() &&
+                  dO1_fm[0].download() == dO1_bf[0].download() &&
+                  dO2_fm[0].download() == dO2_bf[0].download() &&
+                  dLO_fm[0].download() == dLO_bf[0].download(),
+                  "xgmi_ar_wide_write_read_norm FullMesh TP=4 decode bit-exact vs Butterfly");
+        }
+
+        // 6I-3: Prefill (T=69 -> 68 RS+AG + 1 tail!) TP=4 for Qwen4 HC (H=2048) & NemoChonk WideRes (H=3072+lat)
+        // Omit kXgmiTopoHasCubeCoord on 1-GPU loopback so host_resolve_topo detects max_ranks_per_gpu=4 & caps grid!
+        {
+            const int T = 69, H = 2048;
+            auto hHI = rand_bf16(rng, size_t(T) * 4 * H, 0.2f), hNW = rand_bf16(rng, 4 * H, 0.1f);
+            std::vector<float> hIW(size_t(T) * 4, 0.25f);
+            DevBuf<uint16_t> dHI(hHI.size()), dNW(hNW.size());
+            DevBuf<float> dIW(hIW.size());
+            dHI.upload(hHI); dNW.upload(hNW); dIW.upload(hIW);
+            std::vector<std::vector<uint16_t>> hP(kTP);
+            std::vector<DevBuf<uint16_t>> dP(kTP), dYO(kTP), dHO(kTP), dHN(kTP);
+            for (int r = 0; r < kTP; ++r) {
+                hP[r] = rand_bf16(rng, size_t(T) * H, 0.1f);
+                dP[r].upload(hP[r]);
+                dYO[r].alloc(size_t(T) * H); dHO[r].alloc(size_t(T) * 4 * H); dHN[r].alloc(size_t(T) * 4 * H);
+            }
+            for (int r = 0; r < kTP; ++r) {
+                auto p = make_peers(4, r, sybila::kXgmiTopoButterfly);
+                p.ring_max_rows = 8 * 64;
+                sybila_xgmi_ar_hc_combine_norm(&p, dP[r].ptr, 0, nullptr, dYO[r].ptr, dHI.ptr, dIW.ptr,
+                                               dHO[r].ptr, dNW.ptr, dHN[r].ptr, T, H, 1e-6f, seqs[r], streams[r]);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            auto y0 = dYO[0].download(), y3 = dYO[3].download();
+            auto h0 = dHO[0].download(), h3 = dHO[3].download();
+            auto n0 = dHN[0].download(), n3 = dHN[3].download();
+            bool ok = (y0 == y3) && (h0 == h3) && (n0 == n3);
+            for (size_t i = 0; i < y0.size() && ok; ++i) {
+                float s = (bf16_to_f32(hP[0][i]) + bf16_to_f32(hP[1][i])) +
+                          (bf16_to_f32(hP[2][i]) + bf16_to_f32(hP[3][i]));
+                if (y0[i] != f32_to_bf16_rne(s)) ok = false;
+            }
+            CHECK(ok, "xgmi_ar_hc_combine_norm prefill T=69 TP=4 RS+AG+tail bit-exact");
+        }
+        {
+            const int T = 69, H = 3072, L = 768;
+            auto hSI = rand_bf16(rng, size_t(T) * H, 0.2f), hNW = rand_bf16(rng, H, 1.0f), hLNW = rand_bf16(rng, L, 1.0f);
+            DevBuf<uint16_t> dSI(hSI.size()), dNW(H), dLNW(L);
+            dSI.upload(hSI); dNW.upload(hNW); dLNW.upload(hLNW);
+            std::vector<std::vector<uint16_t>> hP(kTP);
+            std::vector<DevBuf<uint16_t>> dP(kTP), dSO(kTP), dO1(kTP), dLO(kTP);
+            std::vector<DevBuf<float>> dLP(kTP);
+            for (int r = 0; r < kTP; ++r) {
+                hP[r] = rand_bf16(rng, size_t(T) * H, 0.1f);
+                dP[r].upload(hP[r]);
+                dLP[r].upload(std::vector<float>(size_t(T) * L, 0.05f * float(r + 1)));
+                dSO[r].alloc(size_t(T) * H); dO1[r].alloc(size_t(T) * H); dLO[r].alloc(size_t(T) * L);
+            }
+            for (int r = 0; r < kTP; ++r) {
+                auto p = make_peers(4, r, sybila::kXgmiTopoButterfly);
+                p.ring_max_rows = 8 * 64;
+                sybila_xgmi_ar_wide_write_read_norm(
+                    &p, dP[r].ptr, 0, nullptr, 0, dLP[r].ptr, dLNW.ptr, dLO[r].ptr,
+                    dSI.ptr, nullptr, nullptr, dSO[r].ptr,
+                    nullptr, dNW.ptr, dO1[r].ptr, nullptr, nullptr, nullptr,
+                    T, H, L, 0.1f, 1e-5f, seqs[r], streams[r]);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            auto so0 = dSO[0].download(), so3 = dSO[3].download();
+            auto o10 = dO1[0].download(), o13 = dO1[3].download();
+            auto lo0 = dLO[0].download(), lo3 = dLO[3].download();
+            bool ok = (so0 == so3) && (o10 == o13) && (lo0 == lo3);
+            for (size_t i = 0; i < so0.size() && ok; ++i) {
+                float u = (bf16_to_f32(hP[0][i]) + bf16_to_f32(hP[1][i])) +
+                          (bf16_to_f32(hP[2][i]) + bf16_to_f32(hP[3][i]));
+                if (so0[i] != f32_to_bf16_rne(bf16_to_f32(hSI[i]) + u)) ok = false;
+            }
+            CHECK(ok, "xgmi_ar_wide_write_read_norm prefill T=69 TP=4 RS+AG+tail bit-exact");
+        }
+    }
+
     for (int r = 0; r < kTP; ++r) {
         (void)hipStreamDestroy(streams[r]);
         (void)hipFree(b0[r]); (void)hipFree(b1[r]); (void)hipFree(b2[r]);
         (void)hipFree(flags[r]); (void)hipFree(seqs[r]);
     }
-    std::printf("[6] xgmi_p2p (TP=4 loopback + Tree4/Butterfly/AllGather/Argmax/Wide/HC/mHC): checked\n");
+    std::printf("[6] xgmi_p2p (TP=4 loopback + HostStaged/FlatRing/FullMesh/RS+AG/Tree4/Butterfly): checked\n");
 }
 
 // ============================================================================

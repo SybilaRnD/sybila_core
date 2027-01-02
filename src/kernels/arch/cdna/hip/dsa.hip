@@ -29,22 +29,45 @@ using Bf16x8 = __bf16   __attribute__((ext_vector_type(8)));
 using Fp16x8 = _Float16 __attribute__((ext_vector_type(8)));
 #endif
 using Float4 = float    __attribute__((ext_vector_type(4)));
+using U32x2  = uint32_t __attribute__((ext_vector_type(2)));
+using U32x4  = uint32_t __attribute__((ext_vector_type(4)));
 
 static inline int get_cached_cu_count() {
-    static std::atomic<int> cached{0};
-    int cu = cached.load(std::memory_order_relaxed);
+    static std::atomic<int> cached[64]{};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) dev = 0;
+    int cu = cached[dev].load(std::memory_order_relaxed);
     if (cu <= 0) {
-        int dev = 0;
-        (void)hipGetDevice(&dev);
         int attr = 0;
         if (hipDeviceGetAttribute(&attr, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && attr > 0) {
             cu = attr;
         } else {
             cu = 104;
         }
-        cached.store(cu, std::memory_order_relaxed);
+        cached[dev].store(cu, std::memory_order_relaxed);
     }
     return cu;
+}
+
+template <bool NT, typename T>
+__device__ __forceinline__ T load_kv_opt(const T* p) {
+    if constexpr (NT) {
+        if constexpr (sizeof(T) == 16) {
+            const U32x4 r = __builtin_nontemporal_load(reinterpret_cast<const U32x4*>(p));
+            return __builtin_bit_cast(T, r);
+        } else if constexpr (sizeof(T) == 8) {
+            const U32x2 r = __builtin_nontemporal_load(reinterpret_cast<const U32x2*>(p));
+            return __builtin_bit_cast(T, r);
+        } else {
+            return __builtin_nontemporal_load(p);
+        }
+    } else {
+        return *p;
+    }
+}
+
+__device__ __forceinline__ float hw_exp2(float x) {
+    return __builtin_amdgcn_exp2f(x);
 }
 
 __device__ __forceinline__ Float4 mfma_bf16_k32_pair(
@@ -3487,13 +3510,13 @@ void dsa_paged_mqa_prefill_wave64_mfma_kernel(
         m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 32, 64));
 
         const float m_new = fmaxf(m_cur, m_tile);
-        const float alpha = (m_cur == kNegInf || !isfinite(m_new)) ? 0.0f : exp2f(m_cur - m_new);
+        const float alpha = (m_cur == kNegInf || !isfinite(m_new)) ? 0.0f : hw_exp2(m_cur - m_new);
         float pv[4];
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int kl = lgrp * 4 + r;
             const bool ok = (((valid_mask >> kl) & 1u) != 0u) && isfinite(m_new) && isfinite(sc[r]);
-            pv[r] = ok ? exp2f(sc[r] - m_new) : 0.0f;
+            pv[r] = ok ? hw_exp2(sc[r] - m_new) : 0.0f;
         }
         float p_sum = (pv[0] + pv[1]) + (pv[2] + pv[3]);
         p_sum += __shfl_xor(p_sum, 16, 64);
@@ -3720,8 +3743,8 @@ void dsa_paged_mqa_prefill_dense_fa2_kernel(
                     }
                     float dot = wave64_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
                     const float nm = fmaxf(mm, dot);
-                    const float al = (mm == kNegInf || !isfinite(nm)) ? 0.0f : exp2f(mm - nm);
-                    const float pv = (isfinite(nm) && isfinite(dot)) ? exp2f(dot - nm) : 0.0f;
+                    const float al = (mm == kNegInf || !isfinite(nm)) ? 0.0f : hw_exp2(mm - nm);
+                    const float pv = (isfinite(nm) && isfinite(dot)) ? hw_exp2(dot - nm) : 0.0f;
                     ll = fmaf(ll, al, pv);
                     o0 = fmaf(o0, al, pv * v0); o1 = fmaf(o1, al, pv * v1);
                     o2 = fmaf(o2, al, pv * v2); o3 = fmaf(o3, al, pv * v3);
@@ -3917,13 +3940,13 @@ void dsa_paged_mqa_prefill_dense_fa2_kernel(
                                  fmaxf(fmaxf(sc_b[0], sc_b[1]), fmaxf(sc_b[2], sc_b[3])));
                 mt = fmaxf(mt, __shfl_xor(mt, 16, 64)); mt = fmaxf(mt, __shfl_xor(mt, 32, 64));
                 const float mn = fmaxf(m_cur, mt);
-                const float al = (m_cur == kNegInf || !isfinite(mn)) ? 0.0f : exp2f(m_cur - mn);
+                const float al = (m_cur == kNegInf || !isfinite(mn)) ? 0.0f : hw_exp2(m_cur - mn);
 
                 float pa[4], pb[4];
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    pa[r] = (ok_a[r] && isfinite(mn) && isfinite(sc_a[r])) ? exp2f(sc_a[r] - mn) : 0.0f;
-                    pb[r] = (ok_b[r] && isfinite(mn) && isfinite(sc_b[r])) ? exp2f(sc_b[r] - mn) : 0.0f;
+                    pa[r] = (ok_a[r] && isfinite(mn) && isfinite(sc_a[r])) ? hw_exp2(sc_a[r] - mn) : 0.0f;
+                    pb[r] = (ok_b[r] && isfinite(mn) && isfinite(sc_b[r])) ? hw_exp2(sc_b[r] - mn) : 0.0f;
                 }
                 float ps = ((pa[0] + pa[1]) + (pa[2] + pa[3])) + ((pb[0] + pb[1]) + (pb[2] + pb[3]));
                 ps += __shfl_xor(ps, 16, 64); ps += __shfl_xor(ps, 32, 64);
@@ -4019,13 +4042,13 @@ void dsa_paged_mqa_prefill_dense_fa2_kernel(
                 mt = fmaxf(mt, __shfl_xor(mt, 16, 64));
                 mt = fmaxf(mt, __shfl_xor(mt, 32, 64));
                 const float mn = fmaxf(m_cur, mt);
-                const float al = (m_cur == kNegInf || !isfinite(mn)) ? 0.0f : exp2f(m_cur - mn);
+                const float al = (m_cur == kNegInf || !isfinite(mn)) ? 0.0f : hw_exp2(m_cur - mn);
 
                 float pa[4], pb[4];
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    pa[r] = (ok_a[r] && isfinite(mn) && isfinite(sc_a[r])) ? exp2f(sc_a[r] - mn) : 0.0f;
-                    pb[r] = (ok_b[r] && isfinite(mn) && isfinite(sc_b[r])) ? exp2f(sc_b[r] - mn) : 0.0f;
+                    pa[r] = (ok_a[r] && isfinite(mn) && isfinite(sc_a[r])) ? hw_exp2(sc_a[r] - mn) : 0.0f;
+                    pb[r] = (ok_b[r] && isfinite(mn) && isfinite(sc_b[r])) ? hw_exp2(sc_b[r] - mn) : 0.0f;
                 }
                 float ps = ((pa[0] + pa[1]) + (pa[2] + pa[3])) + ((pb[0] + pb[1]) + (pb[2] + pb[3]));
                 ps += __shfl_xor(ps, 16, 64);
@@ -4087,9 +4110,12 @@ void dsa_paged_mqa_prefill_dense_fa2_kernel(
 }
 
 // ============================================================================
-// 5. V5 4/8-Wave In-LDS Merge + 0-Spill DPP/Readlane Paged MQA Decode (HQ=4/8)
+// 5. V6 4/8-Wave In-LDS Merge + 0-Spill DPP/Readlane Paged MQA Decode (HQ=4/8)
+//    - Single-launch splits==1 fastpath (skips Stage-2 reduce completely!)
+//    - Streaming NT_KV (slc=1) on KV cache loads for B <= 4 (zero L2 thrash!)
+//    - 2-stage software-pipelined K-then-V loads + wave-uniform hw_exp2 softmax!
 // ============================================================================
-template <int HQ, int NWAVES, bool SINGLE_PASS, bool IS_SPARSE, bool KV_FP8, int UNROLL_K>
+template <int HQ, int NWAVES, bool SINGLE_PASS, bool IS_SPARSE, bool KV_FP8, bool NT_KV>
 __global__ __launch_bounds__(NWAVES * 64, (NWAVES == 8 ? 1 : 2))
 void dsa_paged_mqa_decode_v5_kernel(
     const uint16_t* __restrict__ q_bf16,
@@ -4107,6 +4133,8 @@ void dsa_paged_mqa_decode_v5_kernel(
     int32_t                      q_heads_local,
     int32_t                      num_splits
 ) {
+    constexpr int kPipe = (KV_FP8 || HQ >= 8) ? 2 : 4;
+
     const int tok   = int(blockIdx.x);
     const int split = SINGLE_PASS ? 0 : int(blockIdx.y);
     const int h0    = int(blockIdx.z) * HQ;
@@ -4154,11 +4182,11 @@ void dsa_paged_mqa_decode_v5_kernel(
                 const float amax   = row16_max_dpp(fmaxf(fmaxf(fabsf(r0), fabsf(r1)), fmaxf(fabsf(r2), fabsf(r3))));
                 const float m0     = fmaxf(readlane_f32(amax, 0),  readlane_f32(amax, 16));
                 const float m1     = fmaxf(readlane_f32(amax, 32), readlane_f32(amax, 48));
-                const float qs0    = (m0 > 0.0f) ? ceil_pow2_ue8m0(m0) : 1.0f;
-                const float qs1    = (m1 > 0.0f) ? ceil_pow2_ue8m0(m1) : 1.0f;
+                const float qs0    = (m0 > 0.0f && isfinite(m0)) ? ceil_pow2_ue8m0(m0) : 1.0f;
+                const float qs1    = (m1 > 0.0f && isfinite(m1)) ? ceil_pow2_ue8m0(m1) : 1.0f;
                 const float inv_qs = (half == 0) ? (256.0f / qs0) : (256.0f / qs1);
-                qe[h] = Fp16x2{(_Float16)(r0 * inv_qs), (_Float16)(r2 * inv_qs)};
-                qo[h] = Fp16x2{(_Float16)(r1 * inv_qs), (_Float16)(r3 * inv_qs)};
+                qe[h] = __builtin_bit_cast(Fp16x2, __builtin_amdgcn_cvt_pkrtz(r0 * inv_qs, r2 * inv_qs));
+                qo[h] = __builtin_bit_cast(Fp16x2, __builtin_amdgcn_cvt_pkrtz(r1 * inv_qs, r3 * inv_qs));
                 qs0_log2[h] = qs0 * ((1.0f / 256.0f) * kDsaAttnScale * kLog2E);
                 qs1_log2[h] = qs1 * ((1.0f / 256.0f) * kDsaAttnScale * kLog2E);
             } else {
@@ -4193,10 +4221,53 @@ void dsa_paged_mqa_decode_v5_kernel(
             }
         }
         uint64_t vmask = __ballot(my_ptok >= 0);
+        if (vmask == 0ULL) continue;
         const uint32_t my_lo = uint32_t(uint64_t(my_ptok));
         const uint32_t my_hi = uint32_t(uint64_t(my_ptok) >> 32);
 
+        auto pop_batch = [&](int lanes_out[kPipe]) -> int {
+            int n_u = 0;
+            #pragma unroll
+            for (int u = 0; u < kPipe; ++u) {
+                if (vmask != 0ULL) {
+                    const int k = __builtin_ctzll(vmask);
+                    vmask &= (vmask - 1ULL);
+                    lanes_out[u] = k;
+                    n_u = u + 1;
+                } else {
+                    lanes_out[u] = -1;
+                }
+            }
+            return n_u;
+        };
+
+        auto read_pt = [&](int kl) -> int64_t {
+            return int64_t(
+                uint64_t(__builtin_amdgcn_readlane(my_lo, kl)) |
+                (uint64_t(__builtin_amdgcn_readlane(my_hi, kl)) << 32));
+        };
+
         if constexpr (KV_FP8) {
+            auto load_fp8 = [&](const int lanes_u[kPipe], int n_u,
+                                uint32_t ku[kPipe], uint32_t vu[kPipe], float4 sc[kPipe]) {
+                const uint8_t* rows[kPipe];
+                #pragma unroll
+                for (int u = 0; u < kPipe; ++u) {
+                    if (u < n_u) {
+                        const uint8_t* row = kv_cache_u8 + read_pt(lanes_u[u]) * kDsaKvFp8RowBytes;
+                        rows[u]            = row;
+                        ku[u]              = load_kv_opt<NT_KV>(reinterpret_cast<const uint32_t*>(row + lane * 4));
+                        sc[u]              = *reinterpret_cast<const float4*>(row + 512);
+                    }
+                }
+                #pragma unroll
+                for (int u = 0; u < kPipe; ++u) {
+                    if (u < n_u) {
+                        vu[u] = load_kv_opt<NT_KV>(reinterpret_cast<const uint32_t*>(rows[u] + 256 + lane * 4));
+                    }
+                }
+            };
+
             auto compute_one = [&](uint32_t ku, uint32_t vu, float4 sc) {
                 const float sv = (half == 0) ? sc.z : sc.w;
                 Fp16x2 ke, ko, ve, vo;
@@ -4215,106 +4286,120 @@ void dsa_paged_mqa_decode_v5_kernel(
                     const float s0 = readlane_f32(dot, 0)  + readlane_f32(dot, 16);
                     const float s1 = readlane_f32(dot, 32) + readlane_f32(dot, 48);
                     const float qk = fmaf(s0, sc.x * qs0_log2[h], s1 * (sc.y * qs1_log2[h]));
-
-                    const float nm = fmaxf(m_max[h], qk);
-                    const float al = (m_max[h] == kNegInf || !isfinite(nm)) ? 0.0f : exp2f(m_max[h] - nm);
-                    const float p  = (isfinite(nm) && isfinite(qk)) ? exp2f(qk - nm) : 0.0f;
-                    l_sum[h] = fmaf(l_sum[h], al, p);
-                    a0[h] = fmaf(a0[h], al, p * v0);
-                    a1[h] = fmaf(a1[h], al, p * v1);
-                    a2[h] = fmaf(a2[h], al, p * v2);
-                    a3[h] = fmaf(a3[h], al, p * v3);
-                    m_max[h] = nm;
-                }
-            };
-
-            while (vmask != 0ULL) {
-                int lanes_u[UNROLL_K];
-                int n_u = 0;
-                #pragma unroll
-                for (int u = 0; u < UNROLL_K; ++u) {
-                    if (vmask != 0ULL) {
-                        const int k = __builtin_ctzll(vmask);
-                        vmask &= (vmask - 1ULL);
-                        lanes_u[u] = k;
-                        n_u = u + 1;
-                    } else {
-                        lanes_u[u] = -1;
-                    }
-                }
-                uint32_t ku[UNROLL_K], vu[UNROLL_K];
-                float4   sc[UNROLL_K];
-                #pragma unroll
-                for (int u = 0; u < UNROLL_K; ++u) {
-                    if (u < n_u) {
-                        const uint64_t pt = uint64_t(__builtin_amdgcn_readlane(my_lo, lanes_u[u]))
-                                          | (uint64_t(__builtin_amdgcn_readlane(my_hi, lanes_u[u])) << 32);
-                        const uint8_t* row = kv_cache_u8 + int64_t(pt) * kDsaKvFp8RowBytes;
-                        ku[u] = *reinterpret_cast<const uint32_t*>(row + lane * 4);
-                        vu[u] = *reinterpret_cast<const uint32_t*>(row + 256 + lane * 4);
-                        sc[u] = *reinterpret_cast<const float4*>(row + 512);
-                    }
-                }
-                #pragma unroll
-                for (int u = 0; u < UNROLL_K; ++u) {
-                    if (u < n_u) compute_one(ku[u], vu[u], sc[u]);
-                }
-            }
-        } else {
-            while (vmask != 0ULL) {
-                int lanes_u[UNROLL_K];
-                int n_u = 0;
-                #pragma unroll
-                for (int u = 0; u < UNROLL_K; ++u) {
-                    if (vmask != 0ULL) {
-                        const int k = __builtin_ctzll(vmask);
-                        vmask &= (vmask - 1ULL);
-                        lanes_u[u] = k;
-                        n_u = u + 1;
-                    } else {
-                        lanes_u[u] = -1;
-                    }
-                }
-                uint2 kraw[UNROLL_K], vraw[UNROLL_K];
-                #pragma unroll
-                for (int u = 0; u < UNROLL_K; ++u) {
-                    if (u < n_u) {
-                        const uint64_t pt = uint64_t(__builtin_amdgcn_readlane(my_lo, lanes_u[u]))
-                                          | (uint64_t(__builtin_amdgcn_readlane(my_hi, lanes_u[u])) << 32);
-                        const uint8_t* row = kv_cache_u8 + int64_t(pt) * kDsaKvBf16RowBytes;
-                        kraw[u] = *reinterpret_cast<const uint2*>(row + lane * 8);
-                        vraw[u] = *reinterpret_cast<const uint2*>(row + 512 + lane * 8);
-                    }
-                }
-                #pragma unroll
-                for (int u = 0; u < UNROLL_K; ++u) {
-                    if (u < n_u) {
-                        const float k0 = bf16_to_f32(uint16_t(kraw[u].x & 0xFFFFu));
-                        const float k1 = bf16_to_f32(uint16_t(kraw[u].x >> 16));
-                        const float k2 = bf16_to_f32(uint16_t(kraw[u].y & 0xFFFFu));
-                        const float k3 = bf16_to_f32(uint16_t(kraw[u].y >> 16));
-                        const float v0 = bf16_to_f32(uint16_t(vraw[u].x & 0xFFFFu));
-                        const float v1 = bf16_to_f32(uint16_t(vraw[u].x >> 16));
-                        const float v2 = bf16_to_f32(uint16_t(vraw[u].y & 0xFFFFu));
-                        const float v3 = bf16_to_f32(uint16_t(vraw[u].y >> 16));
-                        #pragma unroll
-                        for (int h = 0; h < HQ; ++h) {
-                            float dot = fmaf(qf0[h], k0, fmaf(qf1[h], k1, fmaf(qf2[h], k2, qf3[h] * k3)));
-                            dot = row16_sum_dpp(dot);
-                            const float qk = (readlane_f32(dot, 0) + readlane_f32(dot, 16))
-                                           + (readlane_f32(dot, 32) + readlane_f32(dot, 48));
-                            const float nm = fmaxf(m_max[h], qk);
-                            const float al = (m_max[h] == kNegInf || !isfinite(nm)) ? 0.0f : exp2f(m_max[h] - nm);
-                            const float p  = (isfinite(nm) && isfinite(qk)) ? exp2f(qk - nm) : 0.0f;
-                            l_sum[h] = fmaf(l_sum[h], al, p);
-                            a0[h] = fmaf(a0[h], al, p * v0);
-                            a1[h] = fmaf(a1[h], al, p * v1);
-                            a2[h] = fmaf(a2[h], al, p * v2);
-                            a3[h] = fmaf(a3[h], al, p * v3);
-                            m_max[h] = nm;
+                    if (isfinite(qk)) {
+                        if (qk > m_max[h]) {
+                            const float al = (m_max[h] == kNegInf) ? 0.0f : hw_exp2(m_max[h] - qk);
+                            l_sum[h] = fmaf(l_sum[h], al, 1.0f);
+                            a0[h] = fmaf(a0[h], al, v0);
+                            a1[h] = fmaf(a1[h], al, v1);
+                            a2[h] = fmaf(a2[h], al, v2);
+                            a3[h] = fmaf(a3[h], al, v3);
+                            m_max[h] = qk;
+                        } else {
+                            const float p = hw_exp2(qk - m_max[h]);
+                            l_sum[h] += p;
+                            a0[h] = fmaf(p, v0, a0[h]);
+                            a1[h] = fmaf(p, v1, a1[h]);
+                            a2[h] = fmaf(p, v2, a2[h]);
+                            a3[h] = fmaf(p, v3, a3[h]);
                         }
                     }
                 }
+            };
+
+            int lanes_cur[kPipe];
+            int n_cur = pop_batch(lanes_cur);
+            uint32_t ku_c[kPipe], vu_c[kPipe];
+            float4   sc_c[kPipe];
+            load_fp8(lanes_cur, n_cur, ku_c, vu_c, sc_c);
+
+            while (n_cur > 0) {
+                int lanes_nxt[kPipe];
+                const int n_nxt = pop_batch(lanes_nxt);
+                uint32_t ku_n[kPipe], vu_n[kPipe];
+                float4   sc_n[kPipe];
+                if (n_nxt > 0) load_fp8(lanes_nxt, n_nxt, ku_n, vu_n, sc_n);
+
+                #pragma unroll
+                for (int u = 0; u < kPipe; ++u) {
+                    if (u < n_cur) compute_one(ku_c[u], vu_c[u], sc_c[u]);
+                }
+                n_cur = n_nxt;
+                if (n_nxt == 0) break;
+                #pragma unroll
+                for (int u = 0; u < kPipe; ++u) { ku_c[u] = ku_n[u]; vu_c[u] = vu_n[u]; sc_c[u] = sc_n[u]; }
+            }
+        } else {
+            auto load_bf16 = [&](const int lanes_u[kPipe], int n_u, uint2 kraw[kPipe], uint2 vraw[kPipe]) {
+                const uint8_t* rows[kPipe];
+                #pragma unroll
+                for (int u = 0; u < kPipe; ++u) {
+                    if (u < n_u) {
+                        const uint8_t* row = kv_cache_u8 + read_pt(lanes_u[u]) * kDsaKvBf16RowBytes;
+                        rows[u]            = row;
+                        kraw[u]            = load_kv_opt<NT_KV>(reinterpret_cast<const uint2*>(row + lane * 8));
+                    }
+                }
+                #pragma unroll
+                for (int u = 0; u < kPipe; ++u) {
+                    if (u < n_u) {
+                        vraw[u] = load_kv_opt<NT_KV>(reinterpret_cast<const uint2*>(rows[u] + 512 + lane * 8));
+                    }
+                }
+            };
+
+            int lanes_cur[kPipe];
+            int n_cur = pop_batch(lanes_cur);
+            uint2 kr_c[kPipe], vr_c[kPipe];
+            load_bf16(lanes_cur, n_cur, kr_c, vr_c);
+
+            while (n_cur > 0) {
+                int lanes_nxt[kPipe];
+                const int n_nxt = pop_batch(lanes_nxt);
+                uint2 kr_n[kPipe], vr_n[kPipe];
+                if (n_nxt > 0) load_bf16(lanes_nxt, n_nxt, kr_n, vr_n);
+
+                #pragma unroll
+                for (int u = 0; u < kPipe; ++u) {
+                    if (u >= n_cur) break;
+                    const float k0 = bf16_to_f32(uint16_t(kr_c[u].x & 0xFFFFu));
+                    const float k1 = bf16_to_f32(uint16_t(kr_c[u].x >> 16));
+                    const float k2 = bf16_to_f32(uint16_t(kr_c[u].y & 0xFFFFu));
+                    const float k3 = bf16_to_f32(uint16_t(kr_c[u].y >> 16));
+                    const float v0 = bf16_to_f32(uint16_t(vr_c[u].x & 0xFFFFu));
+                    const float v1 = bf16_to_f32(uint16_t(vr_c[u].x >> 16));
+                    const float v2 = bf16_to_f32(uint16_t(vr_c[u].y & 0xFFFFu));
+                    const float v3 = bf16_to_f32(uint16_t(vr_c[u].y >> 16));
+                    #pragma unroll
+                    for (int h = 0; h < HQ; ++h) {
+                        float dot = fmaf(qf0[h], k0, fmaf(qf1[h], k1, fmaf(qf2[h], k2, qf3[h] * k3)));
+                        dot = row16_sum_dpp(dot);
+                        const float qk = (readlane_f32(dot, 0) + readlane_f32(dot, 16))
+                                       + (readlane_f32(dot, 32) + readlane_f32(dot, 48));
+                        if (isfinite(qk)) {
+                            if (qk > m_max[h]) {
+                                const float al = (m_max[h] == kNegInf) ? 0.0f : hw_exp2(m_max[h] - qk);
+                                l_sum[h] = fmaf(l_sum[h], al, 1.0f);
+                                a0[h] = fmaf(a0[h], al, v0);
+                                a1[h] = fmaf(a1[h], al, v1);
+                                a2[h] = fmaf(a2[h], al, v2);
+                                a3[h] = fmaf(a3[h], al, v3);
+                                m_max[h] = qk;
+                            } else {
+                                const float p = hw_exp2(qk - m_max[h]);
+                                l_sum[h] += p;
+                                a0[h] = fmaf(p, v0, a0[h]);
+                                a1[h] = fmaf(p, v1, a1[h]);
+                                a2[h] = fmaf(p, v2, a2[h]);
+                                a3[h] = fmaf(p, v3, a3[h]);
+                            }
+                        }
+                    }
+                }
+                n_cur = n_nxt;
+                if (n_nxt == 0) break;
+                #pragma unroll
+                for (int u = 0; u < kPipe; ++u) { kr_c[u] = kr_n[u]; vr_c[u] = vr_n[u]; }
             }
         }
     }
@@ -4355,7 +4440,7 @@ void dsa_paged_mqa_decode_v5_kernel(
                 for (int w = 0; w < NWAVES; ++w) {
                     const float lw = s_l[hh][w];
                     if (lw <= 0.0f) continue;
-                    const float wt = exp2f(s_m[hh][w] - gm);
+                    const float wt = hw_exp2(s_m[hh][w] - gm);
                     gl = fmaf(lw, wt, gl);
                     const float4 ow = s_o[hh][w][lane];
                     go.x = fmaf(ow.x, wt, go.x);
@@ -4416,7 +4501,7 @@ void dsa_mqa_splitk_reduce_v5_kernel(
     __syncthreads();
 
     const float m_max = fmaxf(fmaxf(s_red_m[0], s_red_m[1]), fmaxf(s_red_m[2], s_red_m[3]));
-    const float my_w  = (tid < num_splits && my_l > 0.0f && isfinite(m_max)) ? exp2f(my_m - m_max) : 0.0f;
+    const float my_w  = (tid < num_splits && my_l > 0.0f && isfinite(m_max)) ? hw_exp2(my_m - m_max) : 0.0f;
     s_w[tid] = my_w;
 
     float w_l = row16_sum_dpp(my_l * my_w);
@@ -4473,7 +4558,7 @@ void dsa_mqa_splitk_reduce_kernel(
         for (int s = 0; s < num_splits; ++s) {
             const float ls = split_l[base + s];
             if (ls <= 0.0f) continue;
-            const float w = exp2f(split_m[base + s] - m_max);
+            const float w = hw_exp2(split_m[base + s] - m_max);
             l_tot = fmaf(ls, w, l_tot);
             const float4 os = *reinterpret_cast<const float4*>(split_o + (base + s) * 256 + lane * 4);
             o0 = fmaf(os.x, w, o0);
@@ -4500,29 +4585,33 @@ static inline void launch_mqa_decode_v5(
     int32_t num_tokens, int32_t q_heads_local, int32_t num_splits,
     bool is_sparse, hipStream_t stream
 ) {
-    constexpr int kUnroll4 = KV_FP8 ? 4 : 2;
     const int32_t safe_splits = SINGLE_PASS ? 1 : ((num_splits > 65535) ? 65535 : num_splits);
     const int     cu          = get_cached_cu_count();
+    // MQA shares 1 KV head across all Q-head groups: keep KV L2-cached whenever >= 2 CTAs share it!
+    const bool    nt_kv       = (num_tokens == 1 && q_heads_local <= 4);
     const uint16_t* q16       = reinterpret_cast<const uint16_t*>(q_bf16);
     const uint8_t*  kv_u8     = reinterpret_cast<const uint8_t*>(kv_cache);
     uint2*          out2      = reinterpret_cast<uint2*>(out_bf16);
 
-    // Large batch: HQ=8 shares each KV token across 8 Q-heads (halves KV HBM reads!)
+    #define LA_DSA_V5(HQ_, NW_, SP_, NT_) \
+        dsa_paged_mqa_decode_v5_kernel<HQ_, NW_, SINGLE_PASS, SP_, KV_FP8, NT_> \
+            <<<grid, dim3(static_cast<unsigned>((NW_) * 64)), 0, stream>>>( \
+                q16, kv_u8, block_table, bt_stride, token_to_req_slot, positions, \
+                (SP_) ? topk_indices : nullptr, (SP_) ? num_indices : 0, \
+                split_m, split_l, split_o, out2, q_heads_local, num_splits)
+
+    // Large batch or high split count: HQ=8 shares each KV token across 8 Q-heads (halves KV HBM reads!)
     if (q_heads_local >= 8 && (q_heads_local % 8) == 0) {
         const int32_t h_groups8 = q_heads_local / 8;
         const int64_t ctas8     = int64_t(num_tokens) * safe_splits * h_groups8;
-        if (ctas8 >= cu || num_tokens >= 12) {
+        if (ctas8 >= cu / 2 || num_tokens >= 12) {
             const dim3 grid(num_tokens, safe_splits, h_groups8);
-            if (is_sparse) {
-                dsa_paged_mqa_decode_v5_kernel<8, 4, SINGLE_PASS, true, KV_FP8, 2><<<grid, dim3(256), 0, stream>>>(
-                    q16, kv_u8, block_table, bt_stride, token_to_req_slot, positions,
-                    topk_indices, num_indices, split_m, split_l, split_o, out2,
-                    q_heads_local, num_splits);
+            if (ctas8 <= cu) {
+                if (is_sparse) { if (nt_kv) LA_DSA_V5(8, 8, true, true);  else LA_DSA_V5(8, 8, true, false); }
+                else           { if (nt_kv) LA_DSA_V5(8, 8, false, true); else LA_DSA_V5(8, 8, false, false); }
             } else {
-                dsa_paged_mqa_decode_v5_kernel<8, 4, SINGLE_PASS, false, KV_FP8, 2><<<grid, dim3(256), 0, stream>>>(
-                    q16, kv_u8, block_table, bt_stride, token_to_req_slot, positions,
-                    nullptr, 0, split_m, split_l, split_o, out2,
-                    q_heads_local, num_splits);
+                if (is_sparse) { if (nt_kv) LA_DSA_V5(8, 4, true, true);  else LA_DSA_V5(8, 4, true, false); }
+                else           { if (nt_kv) LA_DSA_V5(8, 4, false, true); else LA_DSA_V5(8, 4, false, false); }
             }
             return;
         }
@@ -4532,33 +4621,14 @@ static inline void launch_mqa_decode_v5(
     const int64_t ctas4     = int64_t(num_tokens) * safe_splits * h_groups4;
     const dim3 grid(num_tokens, safe_splits, h_groups4);
 
-    // Small grid (<= CU count): NWAVES=8 halves KV tokens/wave with zero spill!
     if (ctas4 <= cu) {
-        if (is_sparse) {
-            dsa_paged_mqa_decode_v5_kernel<4, 8, SINGLE_PASS, true, KV_FP8, kUnroll4><<<grid, dim3(512), 0, stream>>>(
-                q16, kv_u8, block_table, bt_stride, token_to_req_slot, positions,
-                topk_indices, num_indices, split_m, split_l, split_o, out2,
-                q_heads_local, num_splits);
-        } else {
-            dsa_paged_mqa_decode_v5_kernel<4, 8, SINGLE_PASS, false, KV_FP8, kUnroll4><<<grid, dim3(512), 0, stream>>>(
-                q16, kv_u8, block_table, bt_stride, token_to_req_slot, positions,
-                nullptr, 0, split_m, split_l, split_o, out2,
-                q_heads_local, num_splits);
-        }
-        return;
-    }
-
-    if (is_sparse) {
-        dsa_paged_mqa_decode_v5_kernel<4, 4, SINGLE_PASS, true, KV_FP8, kUnroll4><<<grid, dim3(256), 0, stream>>>(
-            q16, kv_u8, block_table, bt_stride, token_to_req_slot, positions,
-            topk_indices, num_indices, split_m, split_l, split_o, out2,
-            q_heads_local, num_splits);
+        if (is_sparse) { if (nt_kv) LA_DSA_V5(4, 8, true, true);  else LA_DSA_V5(4, 8, true, false); }
+        else           { if (nt_kv) LA_DSA_V5(4, 8, false, true); else LA_DSA_V5(4, 8, false, false); }
     } else {
-        dsa_paged_mqa_decode_v5_kernel<4, 4, SINGLE_PASS, false, KV_FP8, kUnroll4><<<grid, dim3(256), 0, stream>>>(
-            q16, kv_u8, block_table, bt_stride, token_to_req_slot, positions,
-            nullptr, 0, split_m, split_l, split_o, out2,
-            q_heads_local, num_splits);
+        if (is_sparse) { if (nt_kv) LA_DSA_V5(4, 4, true, true);  else LA_DSA_V5(4, 4, true, false); }
+        else           { if (nt_kv) LA_DSA_V5(4, 4, false, true); else LA_DSA_V5(4, 4, false, false); }
     }
+    #undef LA_DSA_V5
 }
 
 template <bool SINGLE_PASS, bool KV_FP8>
@@ -4889,8 +4959,28 @@ void sybila_dsa_paged_mqa_decode(
     hipStream_t    stream
 ) {
     if (num_tokens <= 0 || q_heads_local <= 0 || bt_stride <= 0) return;
-    const int32_t splits = (num_splits > 1 && split_m != nullptr && split_l != nullptr && split_o != nullptr)
+    int32_t splits = (num_splits > 1 && split_m != nullptr && split_l != nullptr && split_o != nullptr)
         ? num_splits : 1;
+    if (splits > 65535) splits = 65535;
+    // Dynamic cu_count-aware splits==1 auto-collapse (never exceeds caller num_splits!):
+    // When base grid already saturates all CUs, fuse O/l & skip Stage-2 reduce completely!
+    if (splits > 1) {
+        const int cu = sybila_dsa_k::get_cached_cu_count();
+        const bool use_hq8 = (q_heads_local >= 8 && (q_heads_local % 8) == 0 &&
+                              (num_tokens >= 12 || int64_t(num_tokens) * (q_heads_local / 8) * splits >= cu / 2));
+        const int64_t base_ctas = int64_t(num_tokens) * (use_hq8 ? (q_heads_local / 8) : ((q_heads_local + 3) / 4));
+        if (base_ctas >= cu) {
+            splits = 1;
+        } else if (base_ctas * splits > cu) {
+            const int32_t sp_1x = static_cast<int32_t>(cu / base_ctas);
+            const int32_t sp_2x = static_cast<int32_t>((int64_t(2) * cu) / base_ctas);
+            if (sp_1x >= 2 && base_ctas * sp_1x >= (int64_t(cu) * 3) / 4) {
+                splits = sp_1x;
+            } else if (sp_2x >= 2 && splits > sp_2x) {
+                splits = sp_2x;
+            }
+        }
+    }
     const bool is_sparse = (topk_indices != nullptr && num_indices > 0);
 
     if (splits == 1) {

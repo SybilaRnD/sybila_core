@@ -88,6 +88,7 @@ inline int query_pci_numa_node(int domain, int bus, int dev, int func = 0) noexc
 //     4 = Tree4 Hub (asymmetric TP=4: this rank is an inter-OAM hub)
 //     5 = Tree4 Leaf (asymmetric TP=4: this rank is an intra-OAM leaf)
 //   bit 4 (0x10): has valid 3-bit RS+AG hypercube coordinate in bits [7:5] (c2<<2 | c1<<1 | c0)
+//   bit 8 (0x100): zero-copy coherent host-staged fallback (non-P2P PCIe racks, hipHostMallocCoherent)
 constexpr int32_t kXgmiTopoMask         = 0x0F;
 constexpr int32_t kXgmiTopoAuto         = 0;
 constexpr int32_t kXgmiTopoForceTree4   = 1;
@@ -98,6 +99,15 @@ constexpr int32_t kXgmiTopoTree4Leaf    = 5;
 constexpr int32_t kXgmiTopoHasCubeCoord = 0x10;
 constexpr int32_t kXgmiTopoCoordShift   = 5;
 constexpr int32_t kXgmiTopoCoordMask    = 0x07;
+constexpr int32_t kXgmiTopoHostStaged   = 0x100; // bit 8 (bits [7:5] are 3-bit RS+AG cube coord!)
+
+inline constexpr int32_t xgmi_topo_base_mode(int32_t topo_mode) noexcept {
+    return (topo_mode & ~kXgmiTopoHostStaged) & kXgmiTopoMask;
+}
+
+inline constexpr bool xgmi_topo_is_host_staged(int32_t topo_mode) noexcept {
+    return (topo_mode & kXgmiTopoHostStaged) != 0;
+}
 
 enum class ModelFamily : uint8_t {
     kUnknown   = 0,

@@ -8,6 +8,7 @@
 //   - Single-CTA chunked execution -> deadlock-free even on 1-GPU loopback.
 // ============================================================================
 
+#include "sybila/types.hpp"
 #include "kernels/api/kernel_ops.hpp"
 #include "kernels/core/arch_traits.cuh"
 #include "kernels/core/math_safe.cuh"
@@ -68,11 +69,13 @@ __device__ __forceinline__ void signal_sys_u64(uint64_t* peer_flag, uint64_t val
     __hip_atomic_store(peer_flag, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
+// Relaxed spin-poll (0 L2 invalidations inside spin!) + system-scope acquire fence on exit.
+// 100% coherent across both UVA P2P xGMI and non-P2P host-staged (kXgmiTopoHostStaged) PCIe racks!
 __device__ __forceinline__ void wait_sys_u64(const uint64_t* local_flag, uint64_t target) {
-    while (__hip_atomic_load(local_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < target) {
+    while (__hip_atomic_load(local_flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < target) {
         spin_pause();
     }
-    system_fence();
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 template <int TP_SIZE>
@@ -200,6 +203,10 @@ static inline bool host_valid_peers(const SybilaXgmiPeers* p) {
     if (p->rank < 0 || p->rank >= 8 || p->peer1 < 0 || p->peer1 >= 8) return false;
     if (tp >= 4 && (p->peer2 < 0 || p->peer2 >= 8)) return false;
     if (tp >= 8 && (p->peer3 < 0 || p->peer3 >= 8)) return false;
+    // Generic backend always runs system-scope coherent deterministic Butterfly
+    // (safe across P2P xGMI and non-P2P kXgmiTopoHostStaged racks; never assumes FullMesh).
+    (void)sybila::xgmi_topo_base_mode(p->topo_mode);
+    (void)sybila::xgmi_topo_is_host_staged(p->topo_mode);
     return true;
 }
 

@@ -129,12 +129,12 @@ __device__ __forceinline__ float silu_fast_f32(float x) {
 }
 
 // Exact BF16 -> FP16x2 conversion in even/odd order ({x0,x2}, {x1,x3}) via 2x v_cvt_pkrtz_f16_f32.
-// Bit-exact for ALL normal BF16 in [6.1e-5, 65504] and saturates |x| > 65504 to finite +-65504.
+// Under IEEE-754 RTZ hardware semantics, all finite BF16 |x| > 65504 saturate cleanly to +-65504.0h!
 __device__ __forceinline__ void bf16x4_to_fp16x2_evenodd(
     uint32_t p0, uint32_t p1, Fp16x2& even_out, Fp16x2& odd_out
 ) {
-    even_out = __builtin_amdgcn_cvt_pkrtz(bf16_lo_to_f32(p0), bf16_lo_to_f32(p1));
-    odd_out  = __builtin_amdgcn_cvt_pkrtz(bf16_hi_to_f32(p0), bf16_hi_to_f32(p1));
+    even_out = __builtin_bit_cast(Fp16x2, __builtin_amdgcn_cvt_pkrtz(bf16_lo_to_f32(p0), bf16_lo_to_f32(p1)));
+    odd_out  = __builtin_bit_cast(Fp16x2, __builtin_amdgcn_cvt_pkrtz(bf16_hi_to_f32(p0), bf16_hi_to_f32(p1)));
 }
 
 // Branchless 254/254 finite-exact OCP FP8 E4M3FN -> NORMAL FP16 (even={b0,b2}, odd={b1,b3}).
@@ -202,18 +202,26 @@ __device__ __forceinline__ float dot8_fp16_fp8(const Fp16x2 x[4], const uint2& w
 
 template <int CTRL>
 __device__ __forceinline__ float dpp_add(float v) {
-    int i = __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), CTRL, 0xF, 0xF, false);
+    int i = __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), CTRL, 0xF, 0xF, true);
     return v + __builtin_bit_cast(float, i);
+}
+
+__device__ __forceinline__ float dpp_rl_f32(float v, int src_lane) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), src_lane));
 }
 
 template <int K_LANES>
 __device__ __forceinline__ float subwave_sum_dpp(float v) {
-    v = dpp_add<0xB1>(v);
-    v = dpp_add<0x4E>(v);
-    if constexpr (K_LANES >= 8)  v = dpp_add<0x104>(v);
-    if constexpr (K_LANES >= 16) v = dpp_add<0x108>(v);
-    if constexpr (K_LANES >= 32) v += __shfl_down(v, 16, 64);
-    if constexpr (K_LANES >= 64) v += __shfl_down(v, 32, 64);
+    v = dpp_add<0x0B1>(v);
+    v = dpp_add<0x04E>(v);
+    if constexpr (K_LANES >= 8)  v = dpp_add<0x141>(v);
+    if constexpr (K_LANES >= 16) v = dpp_add<0x140>(v);
+    if constexpr (K_LANES == 32) {
+        v += __shfl_xor(v, 16, 64);
+    } else if constexpr (K_LANES == 64) {
+        // Pure 1-cycle DPP + readlane (ZERO ds_bpermute!)
+        v = (dpp_rl_f32(v, 0) + dpp_rl_f32(v, 16)) + (dpp_rl_f32(v, 32) + dpp_rl_f32(v, 48));
+    }
     return v;
 }
 
@@ -358,23 +366,66 @@ void moe_fp8_g1_swiglu_k128_kernel(
         u_tot[r] = 0.0f;
     }
     const int h_u4 = hidden_size >> 4;
-
-    for (int k_u4 = lane; k_u4 < h_u4; k_u4 += 64) {
-        const int kb = (k_u4 >> 3);
-        const float sg = sg_ptr[kb];
-        const float su = su_ptr[kb];
-        uint4 wg[ROWS_PER_WAVE], wu[ROWS_PER_WAVE];
+    if (lane < h_u4) {
+        uint4 wg_c[ROWS_PER_WAVE], wu_c[ROWS_PER_WAVE];
         #pragma unroll
         for (int r = 0; r < ROWS_PER_WAVE; ++r) {
-            wg[r] = load_u4<NT_LOAD>(reinterpret_cast<const uint4*>(exp_w13 + int64_t(n0 + r) * hidden_size) + k_u4);
-            wu[r] = load_u4<NT_LOAD>(reinterpret_cast<const uint4*>(exp_w13 + int64_t(inter_local + n0 + r) * hidden_size) + k_u4);
+            wg_c[r] = load_u4<NT_LOAD>(reinterpret_cast<const uint4*>(exp_w13 + int64_t(n0 + r) * hidden_size) + lane);
         }
-        Fp16x2 xf[8];
-        load_x16_to_fp16(x_row_u4[k_u4 * 2 + 0], x_row_u4[k_u4 * 2 + 1], xf);
+        uint4 xa_c = x_row_u4[lane * 2 + 0];
+        uint4 xb_c = x_row_u4[lane * 2 + 1];
         #pragma unroll
         for (int r = 0; r < ROWS_PER_WAVE; ++r) {
-            g_tot[r] = fmaf(dot16_fp16_fp8(xf, wg[r]), sg, g_tot[r]);
-            u_tot[r] = fmaf(dot16_fp16_fp8(xf, wu[r]), su, u_tot[r]);
+            wu_c[r] = load_u4<NT_LOAD>(reinterpret_cast<const uint4*>(exp_w13 + int64_t(inter_local + n0 + r) * hidden_size) + lane);
+        }
+        float sg_c = sg_ptr[lane >> 3];
+        float su_c = su_ptr[lane >> 3];
+
+        // 2-stage software-pipelined nt_load_u4 loop (overlaps next gate/x/up loads w/ fdot2!)
+        for (int k_u4 = lane; k_u4 < h_u4; k_u4 += 64) {
+            const int nk_u4 = k_u4 + 64;
+            const bool has_nxt = (nk_u4 < h_u4);
+
+            Fp16x2 xf[8];
+            load_x16_to_fp16(xa_c, xb_c, xf);
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WAVE; ++r) {
+                g_tot[r] = fmaf(dot16_fp16_fp8(xf, wg_c[r]), sg_c, g_tot[r]);
+            }
+
+            uint4 wg_n[ROWS_PER_WAVE], wu_n[ROWS_PER_WAVE];
+            uint4 xa_n{}, xb_n{};
+            float sg_n = 0.0f, su_n = 0.0f;
+            if (has_nxt) {
+                const int nkb = nk_u4 >> 3;
+                sg_n = sg_ptr[nkb];
+                su_n = su_ptr[nkb];
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WAVE; ++r) {
+                    wg_n[r] = load_u4<NT_LOAD>(reinterpret_cast<const uint4*>(exp_w13 + int64_t(n0 + r) * hidden_size) + nk_u4);
+                }
+                xa_n = x_row_u4[nk_u4 * 2 + 0];
+                xb_n = x_row_u4[nk_u4 * 2 + 1];
+            }
+
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WAVE; ++r) {
+                u_tot[r] = fmaf(dot16_fp16_fp8(xf, wu_c[r]), su_c, u_tot[r]);
+            }
+
+            if (has_nxt) {
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WAVE; ++r) {
+                    wu_n[r] = load_u4<NT_LOAD>(reinterpret_cast<const uint4*>(exp_w13 + int64_t(inter_local + n0 + r) * hidden_size) + nk_u4);
+                }
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WAVE; ++r) {
+                    wg_c[r] = wg_n[r];
+                    wu_c[r] = wu_n[r];
+                }
+                xa_c = xa_n; xb_c = xb_n;
+                sg_c = sg_n; su_c = su_n;
+            }
         }
     }
 
@@ -599,15 +650,20 @@ void moe_fp8_dedup_g1_m16_n32_mfma_kernel(
 
     auto store_x_pair = [&](const uint4& xv_a, const uint4& xv_b) {
         const int sw = r0 & 15;
-        Fp16x2 e0, o0, e1, o1;
+        const int hi = xk2 >> 2; // 0 for xk2=0..3, 1 for xk2=4..7 -> 0 bank conflicts on ds_write_b64!
+        Fp16x2 e0, o0, e1, o1, e2, o2, e3, o3;
         bf16x4_to_fp16x2_evenodd(xv_a.x, xv_a.y, e0, o0);
         bf16x4_to_fp16x2_evenodd(xv_a.z, xv_a.w, e1, o1);
-        smem_x.x[r0][(xk2 * 4 + 0) ^ sw] = make_uint2(__builtin_bit_cast(uint32_t, e0), __builtin_bit_cast(uint32_t, o0));
-        smem_x.x[r0][(xk2 * 4 + 1) ^ sw] = make_uint2(__builtin_bit_cast(uint32_t, e1), __builtin_bit_cast(uint32_t, o1));
-        bf16x4_to_fp16x2_evenodd(xv_b.x, xv_b.y, e0, o0);
-        bf16x4_to_fp16x2_evenodd(xv_b.z, xv_b.w, e1, o1);
-        smem_x.x[r0][(xk2 * 4 + 2) ^ sw] = make_uint2(__builtin_bit_cast(uint32_t, e0), __builtin_bit_cast(uint32_t, o0));
-        smem_x.x[r0][(xk2 * 4 + 3) ^ sw] = make_uint2(__builtin_bit_cast(uint32_t, e1), __builtin_bit_cast(uint32_t, o1));
+        bf16x4_to_fp16x2_evenodd(xv_b.x, xv_b.y, e2, o2);
+        bf16x4_to_fp16x2_evenodd(xv_b.z, xv_b.w, e3, o3);
+        const uint2 u0 = make_uint2(__builtin_bit_cast(uint32_t, e0), __builtin_bit_cast(uint32_t, o0));
+        const uint2 u1 = make_uint2(__builtin_bit_cast(uint32_t, e1), __builtin_bit_cast(uint32_t, o1));
+        const uint2 u2 = make_uint2(__builtin_bit_cast(uint32_t, e2), __builtin_bit_cast(uint32_t, o2));
+        const uint2 u3 = make_uint2(__builtin_bit_cast(uint32_t, e3), __builtin_bit_cast(uint32_t, o3));
+        smem_x.x[r0][(xk2 * 4 + (hi ? 2 : 0)) ^ sw] = hi ? u2 : u0;
+        smem_x.x[r0][(xk2 * 4 + (hi ? 3 : 1)) ^ sw] = hi ? u3 : u1;
+        smem_x.x[r0][(xk2 * 4 + (hi ? 0 : 2)) ^ sw] = hi ? u0 : u2;
+        smem_x.x[r0][(xk2 * 4 + (hi ? 1 : 3)) ^ sw] = hi ? u1 : u3;
     };
 
     auto store_w_swiz = [&](const uint4& w0, const uint4& w1) {
@@ -926,6 +982,7 @@ void moe_fp8_g2_reduce_mrow_kernel(
     }
 }
 
+template <int NT_LOAD>
 __global__ __launch_bounds__(64, 8)
 void moe_fp8_g2_reduce_generic_kernel(
     const uint16_t* __restrict__ inter_bf16,
@@ -963,12 +1020,28 @@ void moe_fp8_g2_reduce_generic_kernel(
             const int n_u4 = inter_local >> 4;
             const uint4* w_u4 = reinterpret_cast<const uint4*>(w_row);
             const uint4* x_u4 = reinterpret_cast<const uint4*>(x_row);
-            for (int k4 = lane; k4 < n_u4; k4 += 64) {
-                const int kb = (k4 >> 3);
+            int k4 = lane;
+            // 2x unrolled nt_load_u4 on FP8 weights for full HBM latency hiding!
+            for (; k4 + 64 < n_u4; k4 += 128) {
+                const uint4 wv0 = load_u4<NT_LOAD>(w_u4 + k4);
+                const uint4 wv1 = load_u4<NT_LOAD>(w_u4 + k4 + 64);
+                const int kb0 = k4 >> 3;
+                const int kb1 = (k4 + 64) >> 3;
+                const float sc0 = s_row[(kb0 < n_sc_l) ? kb0 : (n_sc_l - 1)] * rw;
+                const float sc1 = s_row[(kb1 < n_sc_l) ? kb1 : (n_sc_l - 1)] * rw;
+                Fp16x2 xf0[8], xf1[8];
+                load_x16_to_fp16(x_u4[k4 * 2 + 0], x_u4[k4 * 2 + 1], xf0);
+                load_x16_to_fp16(x_u4[(k4 + 64) * 2 + 0], x_u4[(k4 + 64) * 2 + 1], xf1);
+                acc = fmaf(dot16_fp16_fp8(xf0, wv0), sc0, acc);
+                acc = fmaf(dot16_fp16_fp8(xf1, wv1), sc1, acc);
+            }
+            if (k4 < n_u4) {
+                const uint4 wv = load_u4<NT_LOAD>(w_u4 + k4);
+                const int kb   = k4 >> 3;
                 const float sc = s_row[(kb < n_sc_l) ? kb : (n_sc_l - 1)] * rw;
                 Fp16x2 xf[8];
                 load_x16_to_fp16(x_u4[k4 * 2 + 0], x_u4[k4 * 2 + 1], xf);
-                acc = fmaf(dot16_fp16_fp8(xf, w_u4[k4]), sc, acc);
+                acc = fmaf(dot16_fp16_fp8(xf, wv), sc, acc);
             }
         } else {
             for (int k = lane; k < inter_local; k += 64) {
@@ -993,7 +1066,7 @@ void moe_fp8_g2_reduce_generic_kernel(
 //    - Loops m_off += MAX_M so ANY tile_count is 100% exact without silent clamping!
 // ============================================================================
 template <int NT_LOAD, int N_TILES, int MAX_M>
-__global__ __launch_bounds__(256, (MAX_M <= 32 ? 4 : 2))
+__global__ __launch_bounds__(256, (MAX_M == 16 ? 4 : ((MAX_M == 32 && N_TILES == 1) ? 4 : (MAX_M == 32 ? 3 : 2))))
 void moe_fp8_grouped_g1_mfma_kernel(
     const uint16_t* __restrict__ x_bf16,
     const uint8_t*  __restrict__ w13_fp8,
@@ -1081,8 +1154,11 @@ void moe_fp8_grouped_g1_mfma_kernel(
         bf16x4_to_fp16x2_evenodd(xv.x, xv.y, e0, o0);
         bf16x4_to_fp16x2_evenodd(xv.z, xv.w, e1, o1);
         const int sw = row & 15;
-        smem_x.x[row][(xk * 2 + 0) ^ sw] = make_uint2(__builtin_bit_cast(uint32_t, e0), __builtin_bit_cast(uint32_t, o0));
-        smem_x.x[row][(xk * 2 + 1) ^ sw] = make_uint2(__builtin_bit_cast(uint32_t, e1), __builtin_bit_cast(uint32_t, o1));
+        const int hi = xk >> 3; // eliminates 2-way ds_write_b64 bank conflict between xk=0..7 & 8..15!
+        const uint2 u0 = make_uint2(__builtin_bit_cast(uint32_t, e0), __builtin_bit_cast(uint32_t, o0));
+        const uint2 u1 = make_uint2(__builtin_bit_cast(uint32_t, e1), __builtin_bit_cast(uint32_t, o1));
+        smem_x.x[row][(xk * 2 + hi) ^ sw]       = hi ? u1 : u0;
+        smem_x.x[row][(xk * 2 + (1 ^ hi)) ^ sw] = hi ? u0 : u1;
     };
 
     auto store_w_swiz = [&](const uint4& w0, const uint4& w1) {
@@ -1397,10 +1473,12 @@ void moe_fp8_grouped_g2_k128_mfma_kernel(
         Fp16x2 e0, o0, e1, o1;
         bf16x4_to_fp16x2_evenodd(xv.x, xv.y, e0, o0);
         bf16x4_to_fp16x2_evenodd(xv.z, xv.w, e1, o1);
-        *reinterpret_cast<uint2*>(&s_x[row][xk * 8 + 0]) =
-            make_uint2(__builtin_bit_cast(uint32_t, e0), __builtin_bit_cast(uint32_t, o0));
-        *reinterpret_cast<uint2*>(&s_x[row][xk * 8 + 4]) =
-            make_uint2(__builtin_bit_cast(uint32_t, e1), __builtin_bit_cast(uint32_t, o1));
+        const int hi = xk >> 3; // eliminates 2-way ds_write_b64 bank conflict between xk=0..7 & 8..15!
+        const uint2 u0 = make_uint2(__builtin_bit_cast(uint32_t, e0), __builtin_bit_cast(uint32_t, o0));
+        const uint2 u1 = make_uint2(__builtin_bit_cast(uint32_t, e1), __builtin_bit_cast(uint32_t, o1));
+        uint2* p = reinterpret_cast<uint2*>(&s_x[row][xk * 8]);
+        p[hi]     = hi ? u1 : u0;
+        p[1 ^ hi] = hi ? u0 : u1;
     };
     auto store_w_raw = [&](const uint4& w0, const uint4& w1) {
         *reinterpret_cast<uint2*>(&s_w[wave][r8][k8 * 4 + 0])     = make_uint2(w0.x, w0.y);
@@ -1550,7 +1628,7 @@ void moe_fp8_grouped_g2_k128_mfma_kernel(
 }
 
 template <int NT_LOAD, int N_TILES, int MAX_M>
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(256, (MAX_M <= 32 ? 4 : 2))
 void moe_fp8_grouped_g2_bk64_mfma_kernel(
     const uint16_t* __restrict__ inter_bf16,
     const uint8_t*  __restrict__ w2_fp8,
@@ -1810,8 +1888,12 @@ __device__ __forceinline__ uint16_t f32_to_bf16_rne(float x) {
 __device__ __forceinline__ uint32_t f32x2_to_bf16x2_rne(float a, float b) {
     return uint32_t(f32_to_bf16_rne(a)) | (uint32_t(f32_to_bf16_rne(b)) << 16);
 }
-__device__ __forceinline__ float silu_f32(float x) { return x / (1.0f + expf(-x)); }
-__device__ __forceinline__ float sigmoid_f32(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float silu_f32(float x) {
+    return x / (1.0f + __builtin_amdgcn_exp2f(-x * 1.44269504088896340736f));
+}
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + __builtin_amdgcn_exp2f(-x * 1.44269504088896340736f));
+}
 __device__ __forceinline__ uint4 nt_load_u4(const uint4* ptr) {
     U32x4 v = __builtin_nontemporal_load(reinterpret_cast<const U32x4*>(ptr));
     return make_uint4(v[0], v[1], v[2], v[3]);
@@ -2343,8 +2425,13 @@ void sybila_moe_fp8_g2_reduce(
         }
     }
 
-    sybila_moe_fp8_k::moe_fp8_g2_reduce_generic_kernel<<<dim3(num_tokens, hidden_size), dim3(64), 0, stream>>>(
-        i_u16, w2_fp8, s2_f32, topk_ids, topk_weights, out_f32, hidden_size, inter_local, n_sc_l, topk);
+    if (num_tokens <= 4) {
+        sybila_moe_fp8_k::moe_fp8_g2_reduce_generic_kernel<1><<<dim3(num_tokens, hidden_size), dim3(64), 0, stream>>>(
+            i_u16, w2_fp8, s2_f32, topk_ids, topk_weights, out_f32, hidden_size, inter_local, n_sc_l, topk);
+    } else {
+        sybila_moe_fp8_k::moe_fp8_g2_reduce_generic_kernel<0><<<dim3(num_tokens, hidden_size), dim3(64), 0, stream>>>(
+            i_u16, w2_fp8, s2_f32, topk_ids, topk_weights, out_f32, hidden_size, inter_local, n_sc_l, topk);
+    }
 }
 
 void sybila_moe_fp8_grouped_g1_swiglu(

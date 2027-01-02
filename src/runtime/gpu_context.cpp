@@ -235,6 +235,7 @@ struct StageTopoPlan {
     int32_t     peer2[kMaxTp]     = {};
     int32_t     peer3[kMaxTp]     = {};
     int32_t     topo_mode[kMaxTp] = {};
+    bool        host_staged       = false;
     const char* label             = "TP1";
 };
 
@@ -744,6 +745,43 @@ StageTopoPlan solve_stage_xgmi_topology(int tp_size, const std::array<int, kMaxT
 // HIP Allocation Helpers (Finegrained / Uncached with safe fallback)
 // ============================================================================
 
+struct HostStagedRankAlloc {
+    bool  xgmi_host_staged      = false;
+    void* b0                    = nullptr;
+    void* b1                    = nullptr;
+    void* b2                    = nullptr;
+    void* flags                 = nullptr;
+    void* seq_cnt               = nullptr;
+    bool  arena_host_staged     = false;
+    void* local_logits_f32      = nullptr;
+    void* sampling_emitted_ids  = nullptr;
+    void* sampling_num_accepted = nullptr;
+    void* sampling_draft_preds  = nullptr;
+};
+
+bool env_force_host_staging() noexcept {
+    const char* env = std::getenv("SYBILA_XGMI_FORCE_HOST_STAGING");
+    return (env != nullptr && env[0] == '1');
+}
+
+hipError_t alloc_host_staged(void** dev_ptr, void** host_ptr, size_t bytes) {
+    *dev_ptr  = nullptr;
+    *host_ptr = nullptr;
+    if (bytes == 0) return hipSuccess;
+    void* hptr = nullptr;
+    hipError_t e = hipHostMalloc(&hptr, bytes, hipHostMallocMapped | hipHostMallocCoherent);
+    if (e != hipSuccess) return e;
+    void* dptr = nullptr;
+    e = hipHostGetDevicePointer(&dptr, hptr, 0);
+    if (e != hipSuccess) {
+        (void)hipHostFree(hptr);
+        return e;
+    }
+    *host_ptr = hptr;
+    *dev_ptr  = dptr;
+    return hipSuccess;
+}
+
 hipError_t alloc_finegrained(void** ptr, size_t bytes) {
     *ptr = nullptr;
     if (bytes == 0) return hipSuccess;
@@ -779,7 +817,17 @@ bool create_cumask_stream(hipStream_t* out, int cu_start, int cu_count, int tota
     return true;
 }
 
-void free_rank_xgmi(XgmiRankBuffers& x) {
+void free_rank_xgmi(XgmiRankBuffers& x, HostStagedRankAlloc* hs = nullptr) {
+    if (hs && hs->xgmi_host_staged) {
+        if (hs->b0)      { (void)hipHostFree(hs->b0);      hs->b0 = nullptr; }
+        if (hs->b1)      { (void)hipHostFree(hs->b1);      hs->b1 = nullptr; }
+        if (hs->b2)      { (void)hipHostFree(hs->b2);      hs->b2 = nullptr; }
+        if (hs->flags)   { (void)hipHostFree(hs->flags);   hs->flags = nullptr; }
+        if (hs->seq_cnt) { (void)hipHostFree(hs->seq_cnt); hs->seq_cnt = nullptr; }
+        hs->xgmi_host_staged = false;
+        x = XgmiRankBuffers{};
+        return;
+    }
     if (x.b0)      { (void)hipFree(x.b0);      x.b0 = nullptr; }
     if (x.b1)      { (void)hipFree(x.b1);      x.b1 = nullptr; }
     if (x.b2)      { (void)hipFree(x.b2);      x.b2 = nullptr; }
@@ -787,11 +835,17 @@ void free_rank_xgmi(XgmiRankBuffers& x) {
     if (x.seq_cnt) { (void)hipFree(x.seq_cnt); x.seq_cnt = nullptr; }
 }
 
-void free_rank_arena(CommonScratchArena& a, bool is_root) {
-    if (a.base)             { (void)hipFree(a.base);             a.base = nullptr; }
-    if (a.local_logits_f32) { (void)hipFree(a.local_logits_f32); a.local_logits_f32 = nullptr; }
-    if (a.pp_act_in)        { (void)hipFree(a.pp_act_in);        a.pp_act_in = nullptr; }
-    if (a.pp_act_out)       { (void)hipFree(a.pp_act_out);       a.pp_act_out = nullptr; }
+void free_rank_arena(CommonScratchArena& a, bool is_root, HostStagedRankAlloc* hs = nullptr) {
+    if (a.base) { (void)hipFree(a.base); a.base = nullptr; }
+    if (hs && hs->arena_host_staged) {
+        if (hs->local_logits_f32) { (void)hipHostFree(hs->local_logits_f32); hs->local_logits_f32 = nullptr; }
+        a.local_logits_f32 = nullptr;
+    } else if (a.local_logits_f32) {
+        (void)hipFree(a.local_logits_f32);
+        a.local_logits_f32 = nullptr;
+    }
+    if (a.pp_act_in)  { (void)hipFree(a.pp_act_in);  a.pp_act_in = nullptr; }
+    if (a.pp_act_out) { (void)hipFree(a.pp_act_out); a.pp_act_out = nullptr; }
     if (is_root) {
         if (a.pinned_ring_toks)      { (void)hipHostFree(a.pinned_ring_toks); a.pinned_ring_toks = nullptr; }
         if (a.pinned_ring_nacc)      { (void)hipHostFree(a.pinned_ring_nacc); a.pinned_ring_nacc = nullptr; }
@@ -799,12 +853,22 @@ void free_rank_arena(CommonScratchArena& a, bool is_root) {
         if (a.device_stop_flag)      { (void)hipHostFree(a.device_stop_flag); a.device_stop_flag = nullptr; }
         if (a.pinned_eos_ids)        { (void)hipHostFree(a.pinned_eos_ids);   a.pinned_eos_ids = nullptr; }
         if (a.pinned_mb_drafts)      { (void)hipHostFree(a.pinned_mb_drafts); a.pinned_mb_drafts = nullptr; }
-        if (a.sampling_emitted_ids)  { (void)hipFree(a.sampling_emitted_ids);  a.sampling_emitted_ids = nullptr; }
-        if (a.sampling_num_accepted) { (void)hipFree(a.sampling_num_accepted); a.sampling_num_accepted = nullptr; }
-        if (a.sampling_draft_preds)  { (void)hipFree(a.sampling_draft_preds);  a.sampling_draft_preds = nullptr; }
+        if (hs && hs->arena_host_staged) {
+            if (hs->sampling_emitted_ids)  { (void)hipHostFree(hs->sampling_emitted_ids);  hs->sampling_emitted_ids = nullptr; }
+            if (hs->sampling_num_accepted) { (void)hipHostFree(hs->sampling_num_accepted); hs->sampling_num_accepted = nullptr; }
+            if (hs->sampling_draft_preds)  { (void)hipHostFree(hs->sampling_draft_preds);  hs->sampling_draft_preds = nullptr; }
+            a.sampling_emitted_ids  = nullptr;
+            a.sampling_num_accepted = nullptr;
+            a.sampling_draft_preds  = nullptr;
+        } else {
+            if (a.sampling_emitted_ids)  { (void)hipFree(a.sampling_emitted_ids);  a.sampling_emitted_ids = nullptr; }
+            if (a.sampling_num_accepted) { (void)hipFree(a.sampling_num_accepted); a.sampling_num_accepted = nullptr; }
+            if (a.sampling_draft_preds)  { (void)hipFree(a.sampling_draft_preds);  a.sampling_draft_preds = nullptr; }
+        }
         if (a.root_staging_base)     { (void)hipFree(a.root_staging_base);     a.root_staging_base = nullptr; }
         if (a.vocab_bitmask_host)    { (void)hipHostFree(a.vocab_bitmask_host); a.vocab_bitmask_host = nullptr; }
     }
+    if (hs) hs->arena_host_staged = false;
     a = CommonScratchArena{};
 }
 
@@ -881,10 +945,11 @@ struct GpuContext::Impl {
         const std::function<void(int)>* fn = nullptr;
     };
 
-    bool   initialized   = false;
-    bool   shutdown_done = false;
-    int    num_ranks     = 0;
-    size_t vram_bytes[kMaxTp] = {};
+    bool                initialized   = false;
+    bool                shutdown_done = false;
+    int                 num_ranks     = 0;
+    size_t              vram_bytes[kMaxTp] = {};
+    HostStagedRankAlloc host_staged_alloc[kMaxTp] = {};
 
     std::vector<std::thread> workers;
     WorkerSlot               slots[kMaxTp];
@@ -1198,7 +1263,9 @@ bool GpuContext::init(const EngineConfig& config,
     }
 
     // 1. Enable all-pairs direct UVA P2P across ALL total_ranks (intra-stage + inter-stage!)
+    bool p2p_ok[kMaxTp][kMaxTp] = {};
     for (int i = 0; i < total_ranks; ++i) {
+        p2p_ok[i][i] = true;
         const int di = cfg.device_ids[static_cast<size_t>(i)];
         if (hipSetDevice(di) != hipSuccess) return false;
         size_t free_b = 0, total_b = 0;
@@ -1214,27 +1281,60 @@ bool GpuContext::init(const EngineConfig& config,
                 hipError_t pe = hipDeviceEnablePeerAccess(dj, 0);
                 if (pe == hipErrorPeerAccessAlreadyEnabled) {
                     (void)hipGetLastError();
-                } else if (pe != hipSuccess) {
+                    p2p_ok[i][j] = true;
+                } else if (pe == hipSuccess) {
+                    p2p_ok[i][j] = true;
+                } else {
                     std::fprintf(stderr,
                         "[sybila] WARNING: hipDeviceEnablePeerAccess(GPU %d -> GPU %d) failed: %s\n",
                         di, dj, hipGetErrorString(pe));
                 }
-            } else {
+            } else if (ce != hipSuccess) {
                 std::fprintf(stderr,
-                    "[sybila] WARNING: P2P peer access unavailable between GPU %d and GPU %d (can=%d, err=%s)\n",
-                    di, dj, can, hipGetErrorString(ce));
+                    "[sybila] WARNING: hipDeviceCanAccessPeer(GPU %d -> GPU %d) failed: %s\n",
+                    di, dj, hipGetErrorString(ce));
             }
         }
     }
 
     // 1b. Auto-discover exact zero-hardcode xGMI topology per pipeline stage (KFD sysfs + HIP P2P)
+    //     and transparently trigger zero-copy coherent host-staged fallback on non-P2P PCIe racks!
+    const bool force_host_staging = env_force_host_staging();
+    bool any_host_staged = false;
     std::array<StageTopoPlan, kMaxTp> stage_topos{};
     for (int stg = 0; stg < pp_size; ++stg) {
         std::array<int, kMaxTp> stage_devs{};
+        bool stage_all_p2p = true;
         for (int j = 0; j < tp_size; ++j) {
             stage_devs[static_cast<size_t>(j)] = cfg.device_ids[static_cast<size_t>(global_rank(stg, j))];
         }
-        stage_topos[static_cast<size_t>(stg)] = solve_stage_xgmi_topology(tp_size, stage_devs);
+        for (int i = 0; i < tp_size && stage_all_p2p; ++i) {
+            for (int j = 0; j < tp_size; ++j) {
+                if (i == j) continue;
+                if (!p2p_ok[global_rank(stg, i)][global_rank(stg, j)]) {
+                    stage_all_p2p = false;
+                    break;
+                }
+            }
+        }
+        auto plan = solve_stage_xgmi_topology(tp_size, stage_devs);
+        if (tp_size > 1 && (!stage_all_p2p || force_host_staging)) {
+            plan.host_staged = true;
+            any_host_staged  = true;
+            for (int r = 0; r < tp_size; ++r) {
+                const int32_t coord_bits = plan.topo_mode[r] &
+                    (kXgmiTopoHasCubeCoord | (kXgmiTopoCoordMask << kXgmiTopoCoordShift));
+                plan.topo_mode[r] = kXgmiTopoButterfly | coord_bits | kXgmiTopoHostStaged;
+            }
+            plan.label = "HOST_STAGED_PCIE";
+            std::fprintf(stderr,
+                "[sybila] INFO: Stage %d (TP=%d): %s -> using zero-copy coherent host-staged collectives (topo=%s)\n",
+                stg, tp_size,
+                force_host_staging ? "SYBILA_XGMI_FORCE_HOST_STAGING=1"
+                                   : "non-P2P PCIe topology detected (hipDeviceCanAccessPeer=0)",
+                plan.label);
+        }
+        stage_topos[static_cast<size_t>(stg)] = plan;
     }
 
     // 2. Start NUMA-pinned spin workers for all total_ranks
@@ -1317,20 +1417,40 @@ bool GpuContext::init(const EngineConfig& config,
             return;
         }
 
-        // 64-bit wrap-free kRing64 xGMI buffers
+        // 64-bit wrap-free kRing64 xGMI buffers (zero-copy coherent host-staged on non-P2P PCIe racks!)
         const size_t xgmi_bytes =
             static_cast<size_t>(xgmi_rows) * static_cast<size_t>(ring_max_dim) * sizeof(float);
+        const bool use_host_staged = stage_topos[static_cast<size_t>(stage)].host_staged;
         auto& xb = xgmi[rank];
-        if (alloc_finegrained(&xb.b0, xgmi_bytes) != hipSuccess ||
-            alloc_finegrained(&xb.b1, xgmi_bytes) != hipSuccess ||
-            alloc_finegrained(&xb.b2, xgmi_bytes) != hipSuccess ||
-            alloc_uncached(reinterpret_cast<void**>(&xb.flags), 512ULL * sizeof(uint64_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&xb.seq_cnt), sizeof(uint64_t)) != hipSuccess) {
-            init_ok.store(false);
-            return;
+        auto& hs = impl_->host_staged_alloc[rank];
+        if (use_host_staged) {
+            hs.xgmi_host_staged = true;
+            void* d_flags = nullptr;
+            void* d_seq   = nullptr;
+            if (alloc_host_staged(&xb.b0,   &hs.b0,      xgmi_bytes) != hipSuccess ||
+                alloc_host_staged(&xb.b1,   &hs.b1,      xgmi_bytes) != hipSuccess ||
+                alloc_host_staged(&xb.b2,   &hs.b2,      xgmi_bytes) != hipSuccess ||
+                alloc_host_staged(&d_flags, &hs.flags,   512ULL * sizeof(uint64_t)) != hipSuccess ||
+                alloc_host_staged(&d_seq,   &hs.seq_cnt, sizeof(uint64_t)) != hipSuccess) {
+                init_ok.store(false);
+                return;
+            }
+            xb.flags   = static_cast<uint64_t*>(d_flags);
+            xb.seq_cnt = static_cast<uint64_t*>(d_seq);
+            std::memset(hs.flags,   0, 512ULL * sizeof(uint64_t));
+            std::memset(hs.seq_cnt, 0, sizeof(uint64_t));
+        } else {
+            if (alloc_finegrained(&xb.b0, xgmi_bytes) != hipSuccess ||
+                alloc_finegrained(&xb.b1, xgmi_bytes) != hipSuccess ||
+                alloc_finegrained(&xb.b2, xgmi_bytes) != hipSuccess ||
+                alloc_uncached(reinterpret_cast<void**>(&xb.flags), 512ULL * sizeof(uint64_t)) != hipSuccess ||
+                hipMalloc(reinterpret_cast<void**>(&xb.seq_cnt), sizeof(uint64_t)) != hipSuccess) {
+                init_ok.store(false);
+                return;
+            }
+            (void)hipMemsetAsync(xb.flags,   0, 512ULL * sizeof(uint64_t), main_streams[rank]);
+            (void)hipMemsetAsync(xb.seq_cnt, 0, sizeof(uint64_t),          main_streams[rank]);
         }
-        (void)hipMemsetAsync(xb.flags,   0, 512ULL * sizeof(uint64_t), main_streams[rank]);
-        (void)hipMemsetAsync(xb.seq_cnt, 0, sizeof(uint64_t),          main_streams[rank]);
 
         // Carve unified fixed-address CommonScratchArena (0 runtime hipMalloc!)
         auto& ar = arena[rank];
@@ -1475,13 +1595,23 @@ bool GpuContext::init(const EngineConfig& config,
             }
         }
 
-        // Finegrained UVA local_logits_f32 on last stage ranks (all ranks when pp_size == 1)
+        // Finegrained UVA (or coherent host-staged on non-P2P racks) local_logits_f32 on last stage ranks
         if (is_last_stage(rank)) {
             const size_t local_logits_bytes =
                 static_cast<size_t>(max_dec_toks) * static_cast<size_t>(vocab_local) * sizeof(float);
-            if (alloc_finegrained(reinterpret_cast<void**>(&ar.local_logits_f32), local_logits_bytes) != hipSuccess) {
-                init_ok.store(false);
-                return;
+            if (use_host_staged) {
+                hs.arena_host_staged = true;
+                void* d_ll = nullptr;
+                if (alloc_host_staged(&d_ll, &hs.local_logits_f32, local_logits_bytes) != hipSuccess) {
+                    init_ok.store(false);
+                    return;
+                }
+                ar.local_logits_f32 = static_cast<float*>(d_ll);
+            } else {
+                if (alloc_finegrained(reinterpret_cast<void**>(&ar.local_logits_f32), local_logits_bytes) != hipSuccess) {
+                    init_ok.store(false);
+                    return;
+                }
             }
         }
 
@@ -1493,14 +1623,33 @@ bool GpuContext::init(const EngineConfig& config,
             ar.sampling_argmax  = static_cast<int32_t*>(ptr_at(off_samp_argmax));
             ar.sampling_descs   = static_cast<SybilaSlotSamplingDesc*>(ptr_at(off_samp_descs));
 
-            if (alloc_finegrained(reinterpret_cast<void**>(&ar.sampling_emitted_ids),
-                                  static_cast<size_t>(max_dec_toks) * sizeof(int32_t)) != hipSuccess ||
-                alloc_finegrained(reinterpret_cast<void**>(&ar.sampling_num_accepted),
-                                  static_cast<size_t>(max_reqs) * sizeof(int32_t)) != hipSuccess ||
-                alloc_finegrained(reinterpret_cast<void**>(&ar.sampling_draft_preds),
-                                  static_cast<size_t>(max_reqs) * sizeof(int32_t)) != hipSuccess) {
-                init_ok.store(false);
-                return;
+            if (use_host_staged) {
+                hs.arena_host_staged = true;
+                void* d_em = nullptr;
+                void* d_na = nullptr;
+                void* d_dp = nullptr;
+                if (alloc_host_staged(&d_em, &hs.sampling_emitted_ids,
+                                      static_cast<size_t>(max_dec_toks) * sizeof(int32_t)) != hipSuccess ||
+                    alloc_host_staged(&d_na, &hs.sampling_num_accepted,
+                                      static_cast<size_t>(max_reqs) * sizeof(int32_t)) != hipSuccess ||
+                    alloc_host_staged(&d_dp, &hs.sampling_draft_preds,
+                                      static_cast<size_t>(max_reqs) * sizeof(int32_t)) != hipSuccess) {
+                    init_ok.store(false);
+                    return;
+                }
+                ar.sampling_emitted_ids  = static_cast<int32_t*>(d_em);
+                ar.sampling_num_accepted = static_cast<int32_t*>(d_na);
+                ar.sampling_draft_preds  = static_cast<int32_t*>(d_dp);
+            } else {
+                if (alloc_finegrained(reinterpret_cast<void**>(&ar.sampling_emitted_ids),
+                                      static_cast<size_t>(max_dec_toks) * sizeof(int32_t)) != hipSuccess ||
+                    alloc_finegrained(reinterpret_cast<void**>(&ar.sampling_num_accepted),
+                                      static_cast<size_t>(max_reqs) * sizeof(int32_t)) != hipSuccess ||
+                    alloc_finegrained(reinterpret_cast<void**>(&ar.sampling_draft_preds),
+                                      static_cast<size_t>(max_reqs) * sizeof(int32_t)) != hipSuccess) {
+                    init_ok.store(false);
+                    return;
+                }
             }
 
             // Host-pinned coherent burst ring (64-bit seq!)
@@ -1609,11 +1758,12 @@ bool GpuContext::init(const EngineConfig& config,
     const double elapsed_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-        "[sybila] GpuContext initialized in %.2fs: family=%s backend=%s (arch=%s) PP=%d x TP=%d (%d GPUs, topo=%s, 1-proc UVA P2P, kRing64), "
+        "[sybila] GpuContext initialized in %.2fs: family=%s backend=%s (arch=%s) PP=%d x TP=%d (%d GPUs, topo=%s, %s, kRing64), "
         "arena=%.2f MiB/GPU, idx_scratch=32 MiB, ring_max_dim=%d, pp_act_dim=%d, track_a=%d\n",
         elapsed_s, model_family_name(manifest.family),
         sybila_kernel_active_backend(), sybila_kernel_detected_arch(),
         pp_size, tp_size, total_ranks, stage_topos[0].label,
+        any_host_staged ? "1-proc Host-Staged PCIe" : "1-proc UVA P2P",
         static_cast<double>(arena[root].total_bytes) / (1024.0 * 1024.0),
         ring_max_dim, eff_pp_act_dim, track_a_streams_ready ? 1 : 0);
     return true;
@@ -1734,8 +1884,8 @@ void GpuContext::shutdown() {
             if (aux_dec_streams[rank])  (void)hipStreamSynchronize(aux_dec_streams[rank]);
 
             rocblas[rank].destroy();
-            free_rank_arena(arena[rank], is_root);
-            free_rank_xgmi(xgmi[rank]);
+            free_rank_arena(arena[rank], is_root, &impl_->host_staged_alloc[rank]);
+            free_rank_xgmi(xgmi[rank], &impl_->host_staged_alloc[rank]);
             std::memset(&xgmi_peers[rank], 0, sizeof(xgmi_peers[rank]));
 
             if (aux_fork_ev[rank])      { (void)hipEventDestroy(aux_fork_ev[rank]);      aux_fork_ev[rank] = nullptr; }

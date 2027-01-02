@@ -38,6 +38,7 @@
 namespace sybila_gdn_k {
 
 using bf16x4_t = short    __attribute__((ext_vector_type(4)));
+using Float2   = float    __attribute__((ext_vector_type(2)));
 using f32x4_t  = float    __attribute__((ext_vector_type(4)));
 using u32x4_t  = uint32_t __attribute__((ext_vector_type(4)));
 
@@ -64,11 +65,24 @@ __device__ __forceinline__ uint16_t f32_to_bf16_rne(float x) {
     }
     return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
+__device__ __forceinline__ Float2 unpack_u32_bf16x2_f2(uint32_t w) {
+    uint32_t u0 = w << 16;
+    uint32_t u1 = w & 0xFFFF0000u;
+    return {__builtin_bit_cast(float, u0), __builtin_bit_cast(float, u1)};
+}
 __device__ __forceinline__ uint32_t f32x2_to_bf16x2_fast(float a, float b) {
-    return uint32_t(f32_to_bf16_fast(a)) | (uint32_t(f32_to_bf16_fast(b)) << 16);
+    const uint32_t ua = __builtin_bit_cast(uint32_t, a);
+    const uint32_t ub = __builtin_bit_cast(uint32_t, b);
+    const uint32_t ha = ((ua & 0x7FFFFFFFu) > 0x7F800000u)
+        ? (ua | 0x00400000u)
+        : (ua + 0x7FFFu + ((ua >> 16) & 1u));
+    const uint32_t hb = ((ub & 0x7FFFFFFFu) > 0x7F800000u)
+        ? (ub | 0x00400000u)
+        : (ub + 0x7FFFu + ((ub >> 16) & 1u));
+    return __builtin_amdgcn_perm(hb, ha, 0x07060302u);
 }
 __device__ __forceinline__ uint32_t f32x2_to_bf16x2_rne(float a, float b) {
-    return uint32_t(f32_to_bf16_rne(a)) | (uint32_t(f32_to_bf16_rne(b)) << 16);
+    return f32x2_to_bf16x2_fast(a, b);
 }
 
 __device__ __forceinline__ float fast_expf(float x) {
@@ -99,7 +113,7 @@ __device__ __forceinline__ float4 nt_load_f4(const float4* ptr) {
 
 template <int CTRL>
 __device__ __forceinline__ float dpp_add(float v) {
-    int i = __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), CTRL, 0xF, 0xF, false);
+    int i = __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), CTRL, 0xF, 0xF, true);
     return v + __builtin_bit_cast(float, i);
 }
 
@@ -145,24 +159,18 @@ __device__ __forceinline__ float conv1d_k4_step(
     return fast_silu(val);
 }
 
-__device__ __forceinline__ float conv1d_k4_eval_lo(
-    uint32_t c0, uint32_t c1, uint32_t c2, uint32_t x_cur, const uint2& w_packed
+__device__ __forceinline__ Float2 conv1d_k4_eval_pair(
+    uint32_t c0, uint32_t c1, uint32_t c2, uint32_t x_cur, const uint2& w0, const uint2& w1
 ) {
-    float val = bf16_lo_to_f32(c0) * bf16_lo_to_f32(w_packed.x);
-    val = fmaf(bf16_lo_to_f32(c1), bf16_hi_to_f32(w_packed.x), val);
-    val = fmaf(bf16_lo_to_f32(c2), bf16_lo_to_f32(w_packed.y), val);
-    val = fmaf(bf16_lo_to_f32(x_cur), bf16_hi_to_f32(w_packed.y), val);
-    return fast_silu(val);
-}
-
-__device__ __forceinline__ float conv1d_k4_eval_hi(
-    uint32_t c0, uint32_t c1, uint32_t c2, uint32_t x_cur, const uint2& w_packed
-) {
-    float val = bf16_hi_to_f32(c0) * bf16_lo_to_f32(w_packed.x);
-    val = fmaf(bf16_hi_to_f32(c1), bf16_hi_to_f32(w_packed.x), val);
-    val = fmaf(bf16_hi_to_f32(c2), bf16_lo_to_f32(w_packed.y), val);
-    val = fmaf(bf16_hi_to_f32(x_cur), bf16_hi_to_f32(w_packed.y), val);
-    return fast_silu(val);
+    const Float2 wt0 = {bf16_lo_to_f32(w0.x), bf16_lo_to_f32(w1.x)};
+    const Float2 wt1 = {bf16_hi_to_f32(w0.x), bf16_hi_to_f32(w1.x)};
+    const Float2 wt2 = {bf16_lo_to_f32(w0.y), bf16_lo_to_f32(w1.y)};
+    const Float2 wt3 = {bf16_hi_to_f32(w0.y), bf16_hi_to_f32(w1.y)};
+    Float2 val = unpack_u32_bf16x2_f2(c0) * wt0;
+    val = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(c1), wt1, val);
+    val = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(c2), wt2, val);
+    val = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(x_cur), wt3, val);
+    return {fast_silu(val[0]), fast_silu(val[1])};
 }
 
 // ============================================================================
@@ -244,21 +252,19 @@ void gdn_fused_conv_delta_v4_kernel(
     float* s_q = reinterpret_cast<float*>(s_q_f4);
     float* s_k = reinterpret_cast<float*>(s_k_f4);
 
-    float sa[4], sb[4];
+    Float2 sa0 = {0.0f, 0.0f}, sa1 = {0.0f, 0.0f};
+    Float2 sb0 = {0.0f, 0.0f}, sb1 = {0.0f, 0.0f};
     uint32_t cq_t0 = 0u, cq_t1 = 0u, cq_t2 = 0u;
     uint32_t ck_t0 = 0u, ck_t1 = 0u, ck_t2 = 0u;
     uint16_t cv_0  = 0u, cv_1  = 0u, cv_2  = 0u;
 
-    if (prefill_mode == 1) {
-        sa[0] = 0.0f; sa[1] = 0.0f; sa[2] = 0.0f; sa[3] = 0.0f;
-        sb[0] = 0.0f; sb[1] = 0.0f; sb[2] = 0.0f; sb[3] = 0.0f;
-    } else {
+    if (prefill_mode != 1) {
         const float4* s_in_f4 = reinterpret_cast<const float4*>(
             ssm_state_pool + s_cta_base + int64_t(base_slot) * s_slot_stride);
         const float4 sa_v = NT_SSM ? nt_load_f4(&s_in_f4[s_lane_f4_off])      : s_in_f4[s_lane_f4_off];
         const float4 sb_v = NT_SSM ? nt_load_f4(&s_in_f4[s_lane_f4_off + 16]) : s_in_f4[s_lane_f4_off + 16];
-        sa[0] = sa_v.x; sa[1] = sa_v.y; sa[2] = sa_v.z; sa[3] = sa_v.w;
-        sb[0] = sb_v.x; sb[1] = sb_v.y; sb[2] = sb_v.z; sb[3] = sb_v.w;
+        sa0 = {sa_v.x, sa_v.y}; sa1 = {sa_v.z, sa_v.w};
+        sb0 = {sb_v.x, sb_v.y}; sb1 = {sb_v.z, sb_v.w};
 
         const uint16_t* c_in = conv_state_pool + c_req_base + int64_t(base_slot) * c_slot_stride;
         // Coalesced 3 x uint32_t (12 contiguous bytes = 6 BF16 taps for [d2, d2+1]) + v_perm_b32 unpack!
@@ -289,12 +295,10 @@ void gdn_fused_conv_delta_v4_kernel(
         const float a_f32     = bf16_to_f32(row[a_col]);
         const float b_f32     = bf16_to_f32(row[b_col]);
 
-        const float q0 = conv1d_k4_eval_lo(cq_t0, cq_t1, cq_t2, xq_cur, wq0);
-        const float q1 = conv1d_k4_eval_hi(cq_t0, cq_t1, cq_t2, xq_cur, wq1);
+        const Float2 qv = conv1d_k4_eval_pair(cq_t0, cq_t1, cq_t2, xq_cur, wq0, wq1);
         cq_t0 = cq_t1; cq_t1 = cq_t2; cq_t2 = xq_cur;
 
-        const float k0 = conv1d_k4_eval_lo(ck_t0, ck_t1, ck_t2, xk_cur, wk0);
-        const float k1 = conv1d_k4_eval_hi(ck_t0, ck_t1, ck_t2, xk_cur, wk1);
+        const Float2 kv_c = conv1d_k4_eval_pair(ck_t0, ck_t1, ck_t2, xk_cur, wk0, wk1);
         ck_t0 = ck_t1; ck_t1 = ck_t2; ck_t2 = xk_cur;
 
         if (k_sub == 0) {
@@ -302,8 +306,10 @@ void gdn_fused_conv_delta_v4_kernel(
         }
 
         // Zero-LDS 1-cycle DPP wave64 all-sum!
-        const float q_sq  = wave64_allsum_dpp(q0 * q0 + q1 * q1);
-        const float k_sq  = wave64_allsum_dpp(k0 * k0 + k1 * k1);
+        const Float2 qv_sq = qv * qv;
+        const Float2 kv_sq = kv_c * kv_c;
+        const float q_sq  = wave64_allsum_dpp(qv_sq[0] + qv_sq[1]);
+        const float k_sq  = wave64_allsum_dpp(kv_sq[0] + kv_sq[1]);
         const float q_inv = rsqrtf(q_sq + 1.0e-6f) * kInvSqrt128;
         const float k_inv = rsqrtf(k_sq + 1.0e-6f);
 
@@ -311,50 +317,43 @@ void gdn_fused_conv_delta_v4_kernel(
         const float log_g = fmaxf(neg_exp_a * fast_softplus(a_f32 + dt_b), -104.0f);
         const float decay = fast_expf(log_g);
 
-        reinterpret_cast<float2*>(s_q)[lane] = make_float2(q0 * q_inv, q1 * q_inv);
-        reinterpret_cast<float2*>(s_k)[lane] = make_float2(k0 * k_inv, k1 * k_inv);
+        reinterpret_cast<float2*>(s_q)[lane] = make_float2(qv[0] * q_inv, qv[1] * q_inv);
+        reinterpret_cast<float2*>(s_k)[lane] = make_float2(kv_c[0] * k_inv, kv_c[1] * k_inv);
         __builtin_amdgcn_wave_barrier();
 
         const float4 ka   = s_k_f4[k_sub];
         const float4 kb   = s_k_f4[16 + k_sub];
         const float v_val = s_v[v_sub];
 
-        sa[0] *= decay; sa[1] *= decay; sa[2] *= decay; sa[3] *= decay;
-        sb[0] *= decay; sb[1] *= decay; sb[2] *= decay; sb[3] *= decay;
+        // 2x-throughput packed FP32 (v_pk_mul_f32 / v_pk_fma_f32) decay + matvec + rank-1 update!
+        const Float2 decay2 = {decay, decay};
+        sa0 *= decay2; sa1 *= decay2;
+        sb0 *= decay2; sb1 *= decay2;
 
-        float kv0 = sa[0] * ka.x;
-        float kv1 = sb[0] * kb.x;
-        kv0 = fmaf(sa[1], ka.y, kv0);
-        kv1 = fmaf(sb[1], kb.y, kv1);
-        kv0 = fmaf(sa[2], ka.z, kv0);
-        kv1 = fmaf(sb[2], kb.z, kv1);
-        kv0 = fmaf(sa[3], ka.w, kv0);
-        kv1 = fmaf(sb[3], kb.w, kv1);
-        const float kv = sub16_allsum_dpp(kv0 + kv1);
+        const Float2 ka0 = {ka.x, ka.y}, ka1 = {ka.z, ka.w};
+        const Float2 kb0 = {kb.x, kb.y}, kb1 = {kb.z, kb.w};
+        const Float2 kv_a = __builtin_elementwise_fma(sa1, ka1, sa0 * ka0);
+        const Float2 kv_b = __builtin_elementwise_fma(sb1, kb1, sb0 * kb0);
+        const Float2 kv2  = kv_a + kv_b;
+        const float kv    = sub16_allsum_dpp(kv2[0] + kv2[1]);
 
-        const float delta = (v_val - kv) * beta;
+        const float delta   = (v_val - kv) * beta;
+        const Float2 delta2 = {delta, delta};
 
-        sa[0] = fmaf(ka.x, delta, sa[0]);
-        sa[1] = fmaf(ka.y, delta, sa[1]);
-        sa[2] = fmaf(ka.z, delta, sa[2]);
-        sa[3] = fmaf(ka.w, delta, sa[3]);
+        sa0 = __builtin_elementwise_fma(ka0, delta2, sa0);
+        sa1 = __builtin_elementwise_fma(ka1, delta2, sa1);
         const float4 qa = s_q_f4[k_sub];
 
-        sb[0] = fmaf(kb.x, delta, sb[0]);
-        sb[1] = fmaf(kb.y, delta, sb[1]);
-        sb[2] = fmaf(kb.z, delta, sb[2]);
-        sb[3] = fmaf(kb.w, delta, sb[3]);
+        sb0 = __builtin_elementwise_fma(kb0, delta2, sb0);
+        sb1 = __builtin_elementwise_fma(kb1, delta2, sb1);
         const float4 qb = s_q_f4[16 + k_sub];
 
-        float o0 = sa[0] * qa.x;
-        float o1 = sb[0] * qb.x;
-        o0 = fmaf(sa[1], qa.y, o0);
-        o1 = fmaf(sb[1], qb.y, o1);
-        o0 = fmaf(sa[2], qa.z, o0);
-        o1 = fmaf(sb[2], qb.z, o1);
-        o0 = fmaf(sa[3], qa.w, o0);
-        o1 = fmaf(sb[3], qb.w, o1);
-        const float o = sub16_allsum_dpp(o0 + o1);
+        const Float2 qa0 = {qa.x, qa.y}, qa1 = {qa.z, qa.w};
+        const Float2 qb0 = {qb.x, qb.y}, qb1 = {qb.z, qb.w};
+        const Float2 o_a = __builtin_elementwise_fma(sa1, qa1, sa0 * qa0);
+        const Float2 o_b = __builtin_elementwise_fma(sb1, qb1, sb0 * qb0);
+        const Float2 o2  = o_a + o_b;
+        const float o    = sub16_allsum_dpp(o2[0] + o2[1]);
 
         if (k_sub == 0) {
             core_out_bf16[int64_t(tok) * vd_l + int64_t(hv) * 128 + v_col] = f32_to_bf16_rne(o);
@@ -365,11 +364,11 @@ void gdn_fused_conv_delta_v4_kernel(
             float4* s_out_f4 = reinterpret_cast<float4*>(
                 ssm_state_pool + s_cta_base + int64_t(dst_slot) * s_slot_stride);
             if constexpr (NT_SSM) {
-                nt_store_f4(&s_out_f4[s_lane_f4_off],      make_float4(sa[0], sa[1], sa[2], sa[3]));
-                nt_store_f4(&s_out_f4[s_lane_f4_off + 16], make_float4(sb[0], sb[1], sb[2], sb[3]));
+                nt_store_f4(&s_out_f4[s_lane_f4_off],      make_float4(sa0[0], sa0[1], sa1[0], sa1[1]));
+                nt_store_f4(&s_out_f4[s_lane_f4_off + 16], make_float4(sb0[0], sb0[1], sb1[0], sb1[1]));
             } else {
-                s_out_f4[s_lane_f4_off]      = make_float4(sa[0], sa[1], sa[2], sa[3]);
-                s_out_f4[s_lane_f4_off + 16] = make_float4(sb[0], sb[1], sb[2], sb[3]);
+                s_out_f4[s_lane_f4_off]      = make_float4(sa0[0], sa0[1], sa1[0], sa1[1]);
+                s_out_f4[s_lane_f4_off + 16] = make_float4(sb0[0], sb0[1], sb1[0], sb1[1]);
             }
 
             uint16_t* c_out = conv_state_pool + c_req_base + int64_t(dst_slot) * c_slot_stride;
@@ -394,8 +393,8 @@ void gdn_fused_conv_delta_v4_kernel(
         const int dst_slot = (prefill_mode == 1 || state_pool_slots < 2) ? 0 : ((base_slot == 0) ? 1 : 0);
         float4* s_out_f4 = reinterpret_cast<float4*>(
             ssm_state_pool + s_cta_base + int64_t(dst_slot) * s_slot_stride);
-        nt_store_f4(&s_out_f4[s_lane_f4_off],      make_float4(sa[0], sa[1], sa[2], sa[3]));
-        nt_store_f4(&s_out_f4[s_lane_f4_off + 16], make_float4(sb[0], sb[1], sb[2], sb[3]));
+        nt_store_f4(&s_out_f4[s_lane_f4_off],      make_float4(sa0[0], sa0[1], sa1[0], sa1[1]));
+        nt_store_f4(&s_out_f4[s_lane_f4_off + 16], make_float4(sb0[0], sb0[1], sb1[0], sb1[1]));
 
         uint16_t* c_out = conv_state_pool + c_req_base + int64_t(dst_slot) * c_slot_stride;
         if (owns_qk_write) {
@@ -562,35 +561,33 @@ void gdn_wy_s1_prep_v4_kernel(
             for (int tok = tok_start; tok < tok_end; ++tok) {
                 const uint16_t* row = qkvz_ab_bf16 + int64_t(tok) * in_proj_rows;
                 const uint32_t xv = *reinterpret_cast<const uint32_t*>(row + v_ch);
-                const float v0 = conv1d_k4_eval_lo(cv0, cv1, cv2, xv, wv0);
-                const float v1 = conv1d_k4_eval_hi(cv0, cv1, cv2, xv, wv1);
+                const Float2 vv = conv1d_k4_eval_pair(cv0, cv1, cv2, xv, wv0, wv1);
                 cv0 = cv1; cv1 = cv2; cv2 = xv;
-                *reinterpret_cast<uint32_t*>(V_out + (hv_off + tok) * 128 + d2) = f32x2_to_bf16x2_fast(v0, v1);
+                *reinterpret_cast<uint32_t*>(V_out + (hv_off + tok) * 128 + d2) = f32x2_to_bf16x2_fast(vv[0], vv[1]);
 
                 const uint32_t xq = *reinterpret_cast<const uint32_t*>(row + q_ch);
-                const float q0 = conv1d_k4_eval_lo(cq0, cq1, cq2, xq, wq0);
-                const float q1 = conv1d_k4_eval_hi(cq0, cq1, cq2, xq, wq1);
+                const Float2 qv = conv1d_k4_eval_pair(cq0, cq1, cq2, xq, wq0, wq1);
                 cq0 = cq1; cq1 = cq2; cq2 = xq;
-                const float q_inv = rsqrtf(wave64_allsum_dpp(q0 * q0 + q1 * q1) + 1.0e-6f) * kInvSqrt128;
+                const Float2 qsq = qv * qv;
+                const float q_inv = rsqrtf(wave64_allsum_dpp(qsq[0] + qsq[1]) + 1.0e-6f) * kInvSqrt128;
 
                 const uint32_t xk = *reinterpret_cast<const uint32_t*>(row + k_ch);
-                const float k0 = conv1d_k4_eval_lo(ck0, ck1, ck2, xk, wk0);
-                const float k1 = conv1d_k4_eval_hi(ck0, ck1, ck2, xk, wk1);
+                const Float2 kv = conv1d_k4_eval_pair(ck0, ck1, ck2, xk, wk0, wk1);
                 ck0 = ck1; ck1 = ck2; ck2 = xk;
-                const float k_inv = rsqrtf(wave64_allsum_dpp(k0 * k0 + k1 * k1) + 1.0e-6f);
+                const Float2 ksq = kv * kv;
+                const float k_inv = rsqrtf(wave64_allsum_dpp(ksq[0] + ksq[1]) + 1.0e-6f);
 
                 const int64_t qk_o = (hk_off + tok) * 128 + d2;
-                *reinterpret_cast<uint32_t*>(Q_out + qk_o) = f32x2_to_bf16x2_fast(q0 * q_inv, q1 * q_inv);
-                *reinterpret_cast<uint32_t*>(K_out + qk_o) = f32x2_to_bf16x2_fast(k0 * k_inv, k1 * k_inv);
+                *reinterpret_cast<uint32_t*>(Q_out + qk_o) = f32x2_to_bf16x2_fast(qv[0] * q_inv, qv[1] * q_inv);
+                *reinterpret_cast<uint32_t*>(K_out + qk_o) = f32x2_to_bf16x2_fast(kv[0] * k_inv, kv[1] * k_inv);
             }
         } else {
             for (int tok = tok_start; tok < tok_end; ++tok) {
                 const uint16_t* row = qkvz_ab_bf16 + int64_t(tok) * in_proj_rows;
                 const uint32_t xv = *reinterpret_cast<const uint32_t*>(row + v_ch);
-                const float v0 = conv1d_k4_eval_lo(cv0, cv1, cv2, xv, wv0);
-                const float v1 = conv1d_k4_eval_hi(cv0, cv1, cv2, xv, wv1);
+                const Float2 vv = conv1d_k4_eval_pair(cv0, cv1, cv2, xv, wv0, wv1);
                 cv0 = cv1; cv1 = cv2; cv2 = xv;
-                *reinterpret_cast<uint32_t*>(V_out + (hv_off + tok) * 128 + d2) = f32x2_to_bf16x2_fast(v0, v1);
+                *reinterpret_cast<uint32_t*>(V_out + (hv_off + tok) * 128 + d2) = f32x2_to_bf16x2_fast(vv[0], vv[1]);
             }
         }
     }

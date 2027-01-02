@@ -87,6 +87,16 @@ __device__ __forceinline__ Float2 dot8_bf16_u4_pk(uint4 a, uint4 b, Float2 acc) 
 #endif
 }
 
+__device__ __forceinline__ Float2 dot8_bf16_u4_preunpacked_pk(
+    uint4 a, Float2 b0, Float2 b1, Float2 b2, Float2 b3, Float2 acc
+) {
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.x), b0, acc);
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.y), b1, acc);
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.z), b2, acc);
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.w), b3, acc);
+    return acc;
+}
+
 __device__ __forceinline__ Float4 mfma_bf16_k32(
     uint2 a0, uint2 a1, uint2 b0, uint2 b1, Float4 acc
 ) {
@@ -141,10 +151,11 @@ __device__ __forceinline__ float wave64_reduce_sum(float v) {
            (dpp_readlane_f32(v, 32) + dpp_readlane_f32(v, 48));
 }
 
-__device__ __forceinline__ float subwarp32_reduce_sum(float v) {
-    v = row16_sum_dpp(v);
-    v += __shfl_xor(v, 16, 64);
-    return v;
+__device__ __forceinline__ float subwarp32_reduce_sum(float v, int lane) {
+    const float s16 = row16_sum_dpp(v);
+    return ((lane >> 5) == 0)
+        ? (dpp_readlane_f32(s16, 0) + dpp_readlane_f32(s16, 16))
+        : (dpp_readlane_f32(s16, 32) + dpp_readlane_f32(s16, 48));
 }
 
 template <int CTRL>
@@ -203,18 +214,31 @@ void gemm_bf16_gemv_smallk_kernel(
     const uint4* b_row = B + int64_t(row) * K8;
     for (int k = k_sub; k < K8; k += 32) {
         const uint4 bv = load_u4_opt<NT_LOAD>(b_row + k);
+#if defined(__gfx950__)
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (M_FIXED > 0 || m < M) {
                 acc[m] = dot8_bf16_u4_pk(A[int64_t(m) * a_stride8 + a_col_off8 + k], bv, acc[m]);
             }
         }
+#else
+        const Float2 b0 = unpack_u32_bf16x2_f2(bv.x);
+        const Float2 b1 = unpack_u32_bf16x2_f2(bv.y);
+        const Float2 b2 = unpack_u32_bf16x2_f2(bv.z);
+        const Float2 b3 = unpack_u32_bf16x2_f2(bv.w);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (M_FIXED > 0 || m < M) {
+                acc[m] = dot8_bf16_u4_preunpacked_pk(A[int64_t(m) * a_stride8 + a_col_off8 + k], b0, b1, b2, b3, acc[m]);
+            }
+        }
+#endif
     }
 
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
         if (M_FIXED > 0 || m < M) {
-            float sum = subwarp32_reduce_sum(acc[m][0] + acc[m][1]);
+            float sum = subwarp32_reduce_sum(acc[m][0] + acc[m][1], lane);
             if (k_sub == 0) {
                 if constexpr (OUT_F32) {
                     reinterpret_cast<float*>(C_out)[int64_t(m) * N + row] = sum;
@@ -253,12 +277,25 @@ void gemm_bf16_gemv_splitk4_kernel(
     const uint4* b_row = B + int64_t(row) * K8;
     for (int k = tid; k < K8; k += 256) {
         const uint4 bv = load_u4_opt<NT_LOAD>(b_row + k);
+#if defined(__gfx950__)
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (M_FIXED > 0 || m < M) {
                 acc[m] = dot8_bf16_u4_pk(A[int64_t(m) * a_stride8 + a_col_off8 + k], bv, acc[m]);
             }
         }
+#else
+        const Float2 b0 = unpack_u32_bf16x2_f2(bv.x);
+        const Float2 b1 = unpack_u32_bf16x2_f2(bv.y);
+        const Float2 b2 = unpack_u32_bf16x2_f2(bv.z);
+        const Float2 b3 = unpack_u32_bf16x2_f2(bv.w);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (M_FIXED > 0 || m < M) {
+                acc[m] = dot8_bf16_u4_preunpacked_pk(A[int64_t(m) * a_stride8 + a_col_off8 + k], b0, b1, b2, b3, acc[m]);
+            }
+        }
+#endif
     }
 
     __shared__ float s_red[4][MAX_M];
@@ -309,6 +346,7 @@ void gemm_bf16_gemv_1w_kernel(
     for (; k + 64 < K8; k += 128) {
         const uint4 b0 = load_u4_opt<NT_LOAD>(b_row + k);
         const uint4 b1 = load_u4_opt<NT_LOAD>(b_row + k + 64);
+#if defined(__gfx950__)
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (M_FIXED > 0 || m < M) {
@@ -317,21 +355,139 @@ void gemm_bf16_gemv_1w_kernel(
                 acc[m] = dot8_bf16_u4_pk(a_row[k + 64], b1, acc[m]);
             }
         }
+#else
+        const Float2 b0_0 = unpack_u32_bf16x2_f2(b0.x), b0_1 = unpack_u32_bf16x2_f2(b0.y);
+        const Float2 b0_2 = unpack_u32_bf16x2_f2(b0.z), b0_3 = unpack_u32_bf16x2_f2(b0.w);
+        const Float2 b1_0 = unpack_u32_bf16x2_f2(b1.x), b1_1 = unpack_u32_bf16x2_f2(b1.y);
+        const Float2 b1_2 = unpack_u32_bf16x2_f2(b1.z), b1_3 = unpack_u32_bf16x2_f2(b1.w);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (M_FIXED > 0 || m < M) {
+                const uint4* a_row = A + int64_t(m) * a_stride8 + a_col_off8;
+                acc[m] = dot8_bf16_u4_preunpacked_pk(a_row[k],      b0_0, b0_1, b0_2, b0_3, acc[m]);
+                acc[m] = dot8_bf16_u4_preunpacked_pk(a_row[k + 64], b1_0, b1_1, b1_2, b1_3, acc[m]);
+            }
+        }
+#endif
     }
     if (k < K8) {
         const uint4 bv = load_u4_opt<NT_LOAD>(b_row + k);
+#if defined(__gfx950__)
         #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (M_FIXED > 0 || m < M) {
                 acc[m] = dot8_bf16_u4_pk(A[int64_t(m) * a_stride8 + a_col_off8 + k], bv, acc[m]);
             }
         }
+#else
+        const Float2 b0 = unpack_u32_bf16x2_f2(bv.x), b1 = unpack_u32_bf16x2_f2(bv.y);
+        const Float2 b2 = unpack_u32_bf16x2_f2(bv.z), b3 = unpack_u32_bf16x2_f2(bv.w);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (M_FIXED > 0 || m < M) {
+                acc[m] = dot8_bf16_u4_preunpacked_pk(A[int64_t(m) * a_stride8 + a_col_off8 + k], b0, b1, b2, b3, acc[m]);
+            }
+        }
+#endif
     }
 
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
         if (M_FIXED > 0 || m < M) {
             float sum = wave64_reduce_sum(acc[m][0] + acc[m][1]);
+            if (lane == 0) {
+                if constexpr (OUT_F32) {
+                    reinterpret_cast<float*>(C_out)[int64_t(m) * N + row] = sum;
+                } else {
+                    reinterpret_cast<uint16_t*>(C_out)[int64_t(m) * N + row] = f32_to_bf16_rne(sum);
+                }
+            }
+        }
+    }
+}
+
+// Path A3b: Multi-M Weight-Reuse 4-Wave LDS GEMV (M in {2, 3}, K >= 512, M*K*2 <= 16 KiB):
+// Cooperatively caches A[0..M-1] in 0-conflict LDS (1 barrier, immune to L1D eviction by B loads!),
+// streams B ONCE (2x unrolled nt_load_u4), unpacks B ONCE, and accumulates Float2 acc[M_FIXED] via v_pk_fma_f32!
+template <int M_FIXED, int R_WAVE, int OUT_F32, int NT_LOAD>
+__global__ __launch_bounds__(256, 4)
+void gemm_bf16_gemv_4w_lds_kernel(
+    const uint4* __restrict__ A,
+    int32_t a_stride8,
+    int32_t a_col_off8,
+    const uint4* __restrict__ B,
+    void*        __restrict__ C_out,
+    int32_t N, int32_t K8
+) {
+    const int tid  = int(threadIdx.x);
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+
+    extern __shared__ uint4 s_x[];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) {
+        const uint4* a_row  = A + int64_t(m) * a_stride8 + a_col_off8;
+        uint4*       sx_row = s_x + m * K8;
+        for (int k = tid; k < K8; k += 256) sx_row[k] = a_row[k];
+    }
+    __syncthreads();
+
+    const int row0 = int(blockIdx.x) * (4 * R_WAVE) + wave * R_WAVE;
+    #pragma unroll
+    for (int r = 0; r < R_WAVE; ++r) {
+        const int row = row0 + r;
+        if (row >= N) break;
+
+        Float2 acc[M_FIXED];
+        #pragma unroll
+        for (int m = 0; m < M_FIXED; ++m) acc[m] = {0.0f, 0.0f};
+
+        const uint4* b_row = B + int64_t(row) * K8;
+        int k = lane;
+        #pragma unroll 1
+        for (; k + 64 < K8; k += 128) {
+            const uint4 b0 = load_u4_opt<NT_LOAD>(b_row + k);
+            const uint4 b1 = load_u4_opt<NT_LOAD>(b_row + k + 64);
+#if defined(__gfx950__)
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) {
+                const uint4* sx = &s_x[m * K8];
+                acc[m] = dot8_bf16_u4_pk(sx[k],      b0, acc[m]);
+                acc[m] = dot8_bf16_u4_pk(sx[k + 64], b1, acc[m]);
+            }
+#else
+            const Float2 b0_0 = unpack_u32_bf16x2_f2(b0.x), b0_1 = unpack_u32_bf16x2_f2(b0.y);
+            const Float2 b0_2 = unpack_u32_bf16x2_f2(b0.z), b0_3 = unpack_u32_bf16x2_f2(b0.w);
+            const Float2 b1_0 = unpack_u32_bf16x2_f2(b1.x), b1_1 = unpack_u32_bf16x2_f2(b1.y);
+            const Float2 b1_2 = unpack_u32_bf16x2_f2(b1.z), b1_3 = unpack_u32_bf16x2_f2(b1.w);
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) {
+                const uint4* sx = &s_x[m * K8];
+                acc[m] = dot8_bf16_u4_preunpacked_pk(sx[k],      b0_0, b0_1, b0_2, b0_3, acc[m]);
+                acc[m] = dot8_bf16_u4_preunpacked_pk(sx[k + 64], b1_0, b1_1, b1_2, b1_3, acc[m]);
+            }
+#endif
+        }
+        if (k < K8) {
+            const uint4 bv = load_u4_opt<NT_LOAD>(b_row + k);
+#if defined(__gfx950__)
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) {
+                acc[m] = dot8_bf16_u4_pk(s_x[m * K8 + k], bv, acc[m]);
+            }
+#else
+            const Float2 b0 = unpack_u32_bf16x2_f2(bv.x), b1 = unpack_u32_bf16x2_f2(bv.y);
+            const Float2 b2 = unpack_u32_bf16x2_f2(bv.z), b3 = unpack_u32_bf16x2_f2(bv.w);
+            #pragma unroll
+            for (int m = 0; m < M_FIXED; ++m) {
+                acc[m] = dot8_bf16_u4_preunpacked_pk(s_x[m * K8 + k], b0, b1, b2, b3, acc[m]);
+            }
+#endif
+        }
+
+        #pragma unroll
+        for (int m = 0; m < M_FIXED; ++m) {
+            const float sum = wave64_reduce_sum(acc[m][0] + acc[m][1]);
             if (lane == 0) {
                 if constexpr (OUT_F32) {
                     reinterpret_cast<float*>(C_out)[int64_t(m) * N + row] = sum;
@@ -598,16 +754,19 @@ void gemm_bf16_mfma_4w_bk128_kernel(
     [[maybe_unused]] const int mr1 = m_base + 16 + xr;
 
     auto store_x = [&](int buf, int row, const uint4& xv) {
-        const int sw = row & 15;
+        // Exact bijection c ^ (row & 15) ^ (c >> 4): 0 write bank conflicts (eliminates xk vs xk+8!) & 0 read bank conflicts!
+        const int sw = (row & 15) ^ (xk >> 3);
         s_x[buf][row][(xk * 2 + 0) ^ sw] = make_uint2(xv.x, xv.y);
         s_x[buf][row][(xk * 2 + 1) ^ sw] = make_uint2(xv.z, xv.w);
     };
     auto store_w = [&](const uint4 wv[4]) {
+        const int k_hi = k16 >> 3;
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int wr = s * 4 + r4;
-            s_w[wave][wr][(k16 * 2 + 0) ^ wr] = make_uint2(wv[s].x, wv[s].y);
-            s_w[wave][wr][(k16 * 2 + 1) ^ wr] = make_uint2(wv[s].z, wv[s].w);
+            const int sw = wr ^ k_hi;
+            s_w[wave][wr][(k16 * 2 + 0) ^ sw] = make_uint2(wv[s].x, wv[s].y);
+            s_w[wave][wr][(k16 * 2 + 1) ^ sw] = make_uint2(wv[s].z, wv[s].w);
         }
     };
     auto load_w = [&](int kb, uint4 wv[4]) {
@@ -659,8 +818,9 @@ void gemm_bf16_mfma_4w_bk128_kernel(
 
             #pragma unroll
             for (int ks2 = 0; ks2 < 4; ++ks2) {
-                const int c0 = (ks2 * 8 + lgrp) ^ lcol;
-                const int c1 = (ks2 * 8 + 4 + lgrp) ^ lcol;
+                const int sw_r = lcol ^ (ks2 >> 1);
+                const int c0 = (ks2 * 8 + lgrp) ^ sw_r;
+                const int c1 = (ks2 * 8 + 4 + lgrp) ^ sw_r;
                 const uint2 bu0 = s_w[wave][lcol][c0];
                 const uint2 bu1 = s_w[wave][lcol][c1];
                 const uint2 a00 = s_x[cur][lcol][c0];
@@ -929,6 +1089,7 @@ void lm_head_greedy_argmax_small_t_kernel(
         for (; k + 64 < K8; k += 128) {
             const uint4 w0 = nt_load_u4(w_row + k);
             const uint4 w1 = nt_load_u4(w_row + k + 64);
+#if defined(__gfx950__)
             #pragma unroll
             for (int t = 0; t < MAX_T; ++t) {
                 if (T_FIXED > 0 || t < T) {
@@ -937,9 +1098,24 @@ void lm_head_greedy_argmax_small_t_kernel(
                     acc[t] = dot8_bf16_u4_pk(xp[k + 64], w1, acc[t]);
                 }
             }
+#else
+            const Float2 w0_0 = unpack_u32_bf16x2_f2(w0.x), w0_1 = unpack_u32_bf16x2_f2(w0.y);
+            const Float2 w0_2 = unpack_u32_bf16x2_f2(w0.z), w0_3 = unpack_u32_bf16x2_f2(w0.w);
+            const Float2 w1_0 = unpack_u32_bf16x2_f2(w1.x), w1_1 = unpack_u32_bf16x2_f2(w1.y);
+            const Float2 w1_2 = unpack_u32_bf16x2_f2(w1.z), w1_3 = unpack_u32_bf16x2_f2(w1.w);
+            #pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (T_FIXED > 0 || t < T) {
+                    const uint4* xp = USE_SX_LDS ? &s_dyn[t * K8] : (x_bf16 + int64_t(t) * K8);
+                    acc[t] = dot8_bf16_u4_preunpacked_pk(xp[k],      w0_0, w0_1, w0_2, w0_3, acc[t]);
+                    acc[t] = dot8_bf16_u4_preunpacked_pk(xp[k + 64], w1_0, w1_1, w1_2, w1_3, acc[t]);
+                }
+            }
+#endif
         }
         if (k < K8) {
             const uint4 w0 = nt_load_u4(w_row + k);
+#if defined(__gfx950__)
             #pragma unroll
             for (int t = 0; t < MAX_T; ++t) {
                 if (T_FIXED > 0 || t < T) {
@@ -947,6 +1123,17 @@ void lm_head_greedy_argmax_small_t_kernel(
                     acc[t] = dot8_bf16_u4_pk(xp[k], w0, acc[t]);
                 }
             }
+#else
+            const Float2 w0_0 = unpack_u32_bf16x2_f2(w0.x), w0_1 = unpack_u32_bf16x2_f2(w0.y);
+            const Float2 w0_2 = unpack_u32_bf16x2_f2(w0.z), w0_3 = unpack_u32_bf16x2_f2(w0.w);
+            #pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (T_FIXED > 0 || t < T) {
+                    const uint4* xp = USE_SX_LDS ? &s_dyn[t * K8] : (x_bf16 + int64_t(t) * K8);
+                    acc[t] = dot8_bf16_u4_preunpacked_pk(xp[k], w0_0, w0_1, w0_2, w0_3, acc[t]);
+                }
+            }
+#endif
         }
 
         const uint32_t g_id = static_cast<uint32_t>(vocab_offset + v);
@@ -1244,8 +1431,9 @@ void lm_head_greedy_argmax_generic_kernel(
     }
 }
 
-// Small-T (T <= 4, 0-spill!) Full FP32 BF16 LM-Head Logits.
-// Uses dynamic LDS for s_x [T * K8] (only launched when T * K8 <= 2048 => <= 32 KiB LDS!).
+// Small-T (T <= 4, 0-spill!) Persistent Full FP32 BF16 LM-Head Logits.
+// Uses dynamic LDS for s_x [T * K8] loaded ONCE per persistent CTA (only launched when <= 32 KiB LDS!),
+// 2x unrolled nt_load_u4 + pre-unpacked Float2 v_pk_fma_f32 (v_dot2_f32_bf16 on gfx950).
 template <int T_FIXED>
 __global__ __launch_bounds__(256, (T_FIXED == 1 || T_FIXED == 2) ? 4 : 2)
 void lm_head_logits_small_t_kernel(
@@ -1256,8 +1444,7 @@ void lm_head_logits_small_t_kernel(
     int32_t K8,
     int32_t vocab_local
 ) {
-    constexpr int MAX_T  = (T_FIXED > 0) ? T_FIXED : 4;
-    constexpr int R_WAVE = 16;
+    constexpr int MAX_T = (T_FIXED > 0) ? T_FIXED : 4;
     const int T    = (T_FIXED > 0) ? T_FIXED : T_arg;
     const int tid  = int(threadIdx.x);
     const int wave = tid >> 6;
@@ -1268,12 +1455,9 @@ void lm_head_logits_small_t_kernel(
     for (int i = tid; i < total_u4; i += 256) s_x[i] = x_bf16[i];
     __syncthreads();
 
-    const int v_base = int(blockIdx.x) * (4 * R_WAVE) + wave * R_WAVE;
+    const int v_stride = int(gridDim.x) * 4;
     #pragma unroll 1
-    for (int r = 0; r < R_WAVE; ++r) {
-        const int v = v_base + r;
-        if (v >= vocab_local) break;
-
+    for (int v = int(blockIdx.x) * 4 + wave; v < vocab_local; v += v_stride) {
         const uint4* w_row = lm_head_bf16 + int64_t(v) * K8;
         Float2 acc[MAX_T];
         #pragma unroll
@@ -1284,6 +1468,7 @@ void lm_head_logits_small_t_kernel(
         for (; k + 64 < K8; k += 128) {
             const uint4 w0 = nt_load_u4(w_row + k);
             const uint4 w1 = nt_load_u4(w_row + k + 64);
+#if defined(__gfx950__)
             #pragma unroll
             for (int t = 0; t < MAX_T; ++t) {
                 if (T_FIXED > 0 || t < T) {
@@ -1292,15 +1477,40 @@ void lm_head_logits_small_t_kernel(
                     acc[t] = dot8_bf16_u4_pk(sx[k + 64], w1, acc[t]);
                 }
             }
+#else
+            const Float2 w0_0 = unpack_u32_bf16x2_f2(w0.x), w0_1 = unpack_u32_bf16x2_f2(w0.y);
+            const Float2 w0_2 = unpack_u32_bf16x2_f2(w0.z), w0_3 = unpack_u32_bf16x2_f2(w0.w);
+            const Float2 w1_0 = unpack_u32_bf16x2_f2(w1.x), w1_1 = unpack_u32_bf16x2_f2(w1.y);
+            const Float2 w1_2 = unpack_u32_bf16x2_f2(w1.z), w1_3 = unpack_u32_bf16x2_f2(w1.w);
+            #pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (T_FIXED > 0 || t < T) {
+                    const uint4* sx = &s_x[t * K8];
+                    acc[t] = dot8_bf16_u4_preunpacked_pk(sx[k],      w0_0, w0_1, w0_2, w0_3, acc[t]);
+                    acc[t] = dot8_bf16_u4_preunpacked_pk(sx[k + 64], w1_0, w1_1, w1_2, w1_3, acc[t]);
+                }
+            }
+#endif
         }
         if (k < K8) {
             const uint4 w0 = nt_load_u4(w_row + k);
+#if defined(__gfx950__)
             #pragma unroll
             for (int t = 0; t < MAX_T; ++t) {
                 if (T_FIXED > 0 || t < T) {
                     acc[t] = dot8_bf16_u4_pk(s_x[t * K8 + k], w0, acc[t]);
                 }
             }
+#else
+            const Float2 w0_0 = unpack_u32_bf16x2_f2(w0.x), w0_1 = unpack_u32_bf16x2_f2(w0.y);
+            const Float2 w0_2 = unpack_u32_bf16x2_f2(w0.z), w0_3 = unpack_u32_bf16x2_f2(w0.w);
+            #pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (T_FIXED > 0 || t < T) {
+                    acc[t] = dot8_bf16_u4_preunpacked_pk(s_x[t * K8 + k], w0_0, w0_1, w0_2, w0_3, acc[t]);
+                }
+            }
+#endif
         }
 
         #pragma unroll
@@ -1401,17 +1611,41 @@ static void dispatch_gemm_bf16_strided(
     if (M <= 8) {
         if (K <= 256 && N >= 2) {
             dim3 grid((N + 1) / 2);
-            if (M == 1)      gemm_bf16_gemv_smallk_kernel<1, OUT_F32, NT_LOAD><<<grid, 64, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 1, N, K8);
-            else if (M == 4) gemm_bf16_gemv_smallk_kernel<4, OUT_F32, NT_LOAD><<<grid, 64, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 4, N, K8);
-            else             gemm_bf16_gemv_smallk_kernel<0, OUT_F32, NT_LOAD><<<grid, 64, 0, stream>>>(Au, astr8, acol8, Bu, C_out, M, N, K8);
+            switch (M) {
+                case 1: gemm_bf16_gemv_smallk_kernel<1, OUT_F32, NT_LOAD><<<grid, 64, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 1, N, K8); break;
+                case 2: gemm_bf16_gemv_smallk_kernel<2, OUT_F32, NT_LOAD><<<grid, 64, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 2, N, K8); break;
+                case 3: gemm_bf16_gemv_smallk_kernel<3, OUT_F32, NT_LOAD><<<grid, 64, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 3, N, K8); break;
+                case 4: gemm_bf16_gemv_smallk_kernel<4, OUT_F32, NT_LOAD><<<grid, 64, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 4, N, K8); break;
+                default: gemm_bf16_gemv_smallk_kernel<0, OUT_F32, NT_LOAD><<<grid, 64, 0, stream>>>(Au, astr8, acol8, Bu, C_out, M, N, K8); break;
+            }
             return;
         }
         if (K >= 512 && N <= 512) {
             dim3 grid(N);
-            if (M == 1)      gemm_bf16_gemv_splitk4_kernel<1, OUT_F32, NT_LOAD><<<grid, 256, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 1, N, K8);
-            else if (M == 4) gemm_bf16_gemv_splitk4_kernel<4, OUT_F32, NT_LOAD><<<grid, 256, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 4, N, K8);
-            else             gemm_bf16_gemv_splitk4_kernel<0, OUT_F32, NT_LOAD><<<grid, 256, 0, stream>>>(Au, astr8, acol8, Bu, C_out, M, N, K8);
+            switch (M) {
+                case 1: gemm_bf16_gemv_splitk4_kernel<1, OUT_F32, NT_LOAD><<<grid, 256, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 1, N, K8); break;
+                case 2: gemm_bf16_gemv_splitk4_kernel<2, OUT_F32, NT_LOAD><<<grid, 256, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 2, N, K8); break;
+                case 3: gemm_bf16_gemv_splitk4_kernel<3, OUT_F32, NT_LOAD><<<grid, 256, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 3, N, K8); break;
+                case 4: gemm_bf16_gemv_splitk4_kernel<4, OUT_F32, NT_LOAD><<<grid, 256, 0, stream>>>(Au, astr8, acol8, Bu, C_out, 4, N, K8); break;
+                default: gemm_bf16_gemv_splitk4_kernel<0, OUT_F32, NT_LOAD><<<grid, 256, 0, stream>>>(Au, astr8, acol8, Bu, C_out, M, N, K8); break;
+            }
             return;
+        }
+        // Multi-M (M = 2, 3) 4-wave LDS weight-reuse GEMV when s_x <= 16 KiB (4 CTAs/CU, 0 L1D eviction by B!)
+        if ((M == 2 || M == 3) && K >= 512 && N >= 8 * cu_count) {
+            const size_t x_bytes = static_cast<size_t>(M) * static_cast<size_t>(K8) * sizeof(uint4);
+            if (x_bytes <= 16384u) {
+                if (N >= 16 * cu_count) {
+                    dim3 grid((N + 7) / 8);
+                    if (M == 2) gemm_bf16_gemv_4w_lds_kernel<2, 2, OUT_F32, NT_LOAD><<<grid, 256, x_bytes, stream>>>(Au, astr8, acol8, Bu, C_out, N, K8);
+                    else        gemm_bf16_gemv_4w_lds_kernel<3, 2, OUT_F32, NT_LOAD><<<grid, 256, x_bytes, stream>>>(Au, astr8, acol8, Bu, C_out, N, K8);
+                } else {
+                    dim3 grid((N + 3) / 4);
+                    if (M == 2) gemm_bf16_gemv_4w_lds_kernel<2, 1, OUT_F32, NT_LOAD><<<grid, 256, x_bytes, stream>>>(Au, astr8, acol8, Bu, C_out, N, K8);
+                    else        gemm_bf16_gemv_4w_lds_kernel<3, 1, OUT_F32, NT_LOAD><<<grid, 256, x_bytes, stream>>>(Au, astr8, acol8, Bu, C_out, N, K8);
+                }
+                return;
+            }
         }
         dim3 grid(N);
         switch (M) {
@@ -1528,6 +1762,7 @@ void sybila_lm_head_greedy_argmax_f32(
                 switch (num_tokens) {
                     case 1: sybila_gemm_bf16::lm_head_greedy_argmax_small_t_kernel<1, 1><<<blocks, 256, dyn_bytes, stream>>>(xu, wu, row_best_u64, 1, K8, vocab_local, vocab_offset); return;
                     case 2: sybila_gemm_bf16::lm_head_greedy_argmax_small_t_kernel<2, 1><<<blocks, 256, dyn_bytes, stream>>>(xu, wu, row_best_u64, 2, K8, vocab_local, vocab_offset); return;
+                    case 3: sybila_gemm_bf16::lm_head_greedy_argmax_small_t_kernel<3, 1><<<blocks, 256, dyn_bytes, stream>>>(xu, wu, row_best_u64, 3, K8, vocab_local, vocab_offset); return;
                     case 4: sybila_gemm_bf16::lm_head_greedy_argmax_small_t_kernel<4, 1><<<blocks, 256, dyn_bytes, stream>>>(xu, wu, row_best_u64, 4, K8, vocab_local, vocab_offset); return;
                     default: sybila_gemm_bf16::lm_head_greedy_argmax_small_t_kernel<0, 1><<<blocks, 256, dyn_bytes, stream>>>(xu, wu, row_best_u64, num_tokens, K8, vocab_local, vocab_offset); return;
                 }
@@ -1535,6 +1770,7 @@ void sybila_lm_head_greedy_argmax_f32(
                 switch (num_tokens) {
                     case 1: sybila_gemm_bf16::lm_head_greedy_argmax_small_t_kernel<1, 0><<<blocks, 256, dyn_bytes, stream>>>(xu, wu, row_best_u64, 1, K8, vocab_local, vocab_offset); return;
                     case 2: sybila_gemm_bf16::lm_head_greedy_argmax_small_t_kernel<2, 0><<<blocks, 256, dyn_bytes, stream>>>(xu, wu, row_best_u64, 2, K8, vocab_local, vocab_offset); return;
+                    case 3: sybila_gemm_bf16::lm_head_greedy_argmax_small_t_kernel<3, 0><<<blocks, 256, dyn_bytes, stream>>>(xu, wu, row_best_u64, 3, K8, vocab_local, vocab_offset); return;
                     case 4: sybila_gemm_bf16::lm_head_greedy_argmax_small_t_kernel<4, 0><<<blocks, 256, dyn_bytes, stream>>>(xu, wu, row_best_u64, 4, K8, vocab_local, vocab_offset); return;
                     default: sybila_gemm_bf16::lm_head_greedy_argmax_small_t_kernel<0, 0><<<blocks, 256, dyn_bytes, stream>>>(xu, wu, row_best_u64, num_tokens, K8, vocab_local, vocab_offset); return;
                 }
@@ -1580,12 +1816,17 @@ void sybila_lm_head_logits_f32(
     if (aligned && num_tokens <= 4 && smem_bytes <= 32768u) {
         const uint4* xu = reinterpret_cast<const uint4*>(x_bf16);
         const uint4* wu = reinterpret_cast<const uint4*>(lm_head_bf16);
-        dim3 grid((vocab_local + 63) / 64);
+        const int32_t cu_count = sybila_gemm_bf16::get_cdna_cu_count();
+        const int32_t max_ctas = (vocab_local + 3) / 4;
+        const int32_t cap_ctas = (smem_bytes > 21845u) ? (2 * cu_count)
+                               : ((smem_bytes > 16384u) ? (3 * cu_count) : (4 * cu_count));
+        const int32_t blocks   = (max_ctas < cap_ctas) ? max_ctas : cap_ctas;
         switch (num_tokens) {
-            case 1: sybila_gemm_bf16::lm_head_logits_small_t_kernel<1><<<grid, 256, smem_bytes, stream>>>(xu, wu, out_logits_f32, 1, K8, vocab_local); break;
-            case 2: sybila_gemm_bf16::lm_head_logits_small_t_kernel<2><<<grid, 256, smem_bytes, stream>>>(xu, wu, out_logits_f32, 2, K8, vocab_local); break;
-            case 4: sybila_gemm_bf16::lm_head_logits_small_t_kernel<4><<<grid, 256, smem_bytes, stream>>>(xu, wu, out_logits_f32, 4, K8, vocab_local); break;
-            default: sybila_gemm_bf16::lm_head_logits_small_t_kernel<0><<<grid, 256, smem_bytes, stream>>>(xu, wu, out_logits_f32, num_tokens, K8, vocab_local); break;
+            case 1: sybila_gemm_bf16::lm_head_logits_small_t_kernel<1><<<blocks, 256, smem_bytes, stream>>>(xu, wu, out_logits_f32, 1, K8, vocab_local); break;
+            case 2: sybila_gemm_bf16::lm_head_logits_small_t_kernel<2><<<blocks, 256, smem_bytes, stream>>>(xu, wu, out_logits_f32, 2, K8, vocab_local); break;
+            case 3: sybila_gemm_bf16::lm_head_logits_small_t_kernel<3><<<blocks, 256, smem_bytes, stream>>>(xu, wu, out_logits_f32, 3, K8, vocab_local); break;
+            case 4: sybila_gemm_bf16::lm_head_logits_small_t_kernel<4><<<blocks, 256, smem_bytes, stream>>>(xu, wu, out_logits_f32, 4, K8, vocab_local); break;
+            default: sybila_gemm_bf16::lm_head_logits_small_t_kernel<0><<<blocks, 256, smem_bytes, stream>>>(xu, wu, out_logits_f32, num_tokens, K8, vocab_local); break;
         }
         return;
     }

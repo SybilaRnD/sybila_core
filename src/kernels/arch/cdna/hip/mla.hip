@@ -194,12 +194,9 @@ __device__ __forceinline__ float xor1_dpp_f32(float x) {
 }
 
 __device__ __forceinline__ uint4 nt_load_u4(const uint4* p) {
-    return {
-        __builtin_nontemporal_load(&p->x),
-        __builtin_nontemporal_load(&p->y),
-        __builtin_nontemporal_load(&p->z),
-        __builtin_nontemporal_load(&p->w),
-    };
+    using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
+    const U32x4 v = __builtin_nontemporal_load(reinterpret_cast<const U32x4*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
 #if !defined(__gfx942__) && !defined(__gfx950__)
@@ -383,9 +380,10 @@ void compressor_r2_pool_kv_insert_kernel(
     const float kv1 = cur_row[d];
     const float sc1 = cur_row[512 + d];
 
+    constexpr float kLog2E = 1.4426950408889634f;
     const float sm     = fmaxf(sc0, sc1);
-    const float e0     = isfinite(sm) ? expf(sc0 - sm) : 0.5f;
-    const float e1     = isfinite(sm) ? expf(sc1 - sm) : 0.5f;
+    const float e0     = isfinite(sm) ? hw_exp2((sc0 - sm) * kLog2E) : 0.5f;
+    const float e1     = isfinite(sm) ? hw_exp2((sc1 - sm) * kLog2E) : 0.5f;
     const float denom  = e0 + e1;
     const float pooled = (denom > 0.0f && isfinite(denom))
         ? ((kv0 * e0 + kv1 * e1) / denom)
@@ -633,7 +631,7 @@ void idx_wk_norm_rope_store_tiled_kernel(
     float   eps
 ) {
     constexpr int K8    = 64;
-    constexpr int X_STR = 520;
+    constexpr int X_STR = 516; // 1032 B/row = 258 banks = 2 mod 32 -> 0 bank conflicts on a_reg ds_read_b64!
     constexpr int W_STR = 132;
 
     const int t_base = int(blockIdx.x) * 16;
@@ -654,7 +652,7 @@ void idx_wk_norm_rope_store_tiled_kernel(
         uint16_t s_x[16][X_STR];
         union {
             uint16_t s_w[8][16][W_STR];
-            float    s_red[4][16][128];
+            float    s_red[4][16][132]; // 33,792 B == sizeof(s_w), 0 extra LDS, 0 write bank conflicts!
         } u;
         int64_t s_slots[16];
     };
@@ -723,11 +721,14 @@ void idx_wk_norm_rope_store_tiled_kernel(
             }
         }
 
+        const int hi16 = k16 >> 3;
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
             uint2* dst_w = reinterpret_cast<uint2*>(&smem.u.s_w[wave][s * 4 + r4][k16 * 8]);
-            dst_w[0] = {w_cur[s].x, w_cur[s].y};
-            dst_w[1] = {w_cur[s].z, w_cur[s].w};
+            const uint2 u_lo = {w_cur[s].x, w_cur[s].y};
+            const uint2 u_hi = {w_cur[s].z, w_cur[s].w};
+            dst_w[hi16]     = hi16 ? u_hi : u_lo;
+            dst_w[1 ^ hi16] = hi16 ? u_lo : u_hi;
         }
         asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
@@ -816,8 +817,12 @@ void idx_wk_norm_rope_store_tiled_kernel(
         const int ht0 = lane >> 4;
         const int hd  = lane & 15;
         const int ht1 = 4 + (lane >> 4);
-        sub_base[ht0 * 256 + hd] = q0;
-        sub_base[ht1 * 256 + hd] = q1;
+        const uint32_t pq0 = pack4_fp8_dpp(q0);
+        const uint32_t pq1 = pack4_fp8_dpp(q1);
+        if ((hd & 3) == 0) {
+            *reinterpret_cast<uint32_t*>(sub_base + ht0 * 256 + hd) = pq0;
+            *reinterpret_cast<uint32_t*>(sub_base + ht1 * 256 + hd) = pq1;
+        }
 
         if (lane == 0) {
             kv_scale_cache[blk_idx * sc_blk_stride + pos_in_blk] = k_scale;
@@ -2229,7 +2234,7 @@ struct PrefetchedKey16 {
     uint8_t  ok;
 };
 
-template<int BS_FIXED>
+template<int BS_FIXED, bool NT_KV = false>
 __device__ __forceinline__ bool load_16_keys_from_slot(
     const uint8_t* __restrict__ cache, int64_t cache_stride0, int block_size, int num_rows,
     int slot, bool valid_any, int wave, int lgrp, PrefetchedKey16& pk
@@ -2259,18 +2264,24 @@ __device__ __forceinline__ bool load_16_keys_from_slot(
         const uint8_t* blk_ptr  = cache + int64_t(blk) * cache_stride0;
         const uint8_t* tok_data = blk_ptr + pos * 576;
         if (wave < 7) {
-            pk.raw0 = *reinterpret_cast<const uint4*>(tok_data + wave * 64 + lgrp * 16);
-            if (lgrp == 0) pk.eb = uint32_t(blk_ptr[sc_off_base + pos * 8 + wave]);
+            const uint4* dp = reinterpret_cast<const uint4*>(tok_data + wave * 64 + lgrp * 16);
+            pk.raw0 = NT_KV ? nt_load_u4(dp) : *dp;
+            if (lgrp == 0) {
+                const uint8_t* ep = blk_ptr + sc_off_base + pos * 8 + wave;
+                pk.eb = uint32_t(NT_KV ? __builtin_nontemporal_load(ep) : *ep);
+            }
         } else {
             const uint8_t* rp = tok_data + 448 + lgrp * 32;
-            pk.raw0 = *reinterpret_cast<const uint4*>(rp);
-            pk.raw1 = *reinterpret_cast<const uint4*>(rp + 16);
+            const uint4* rp0  = reinterpret_cast<const uint4*>(rp);
+            const uint4* rp1  = reinterpret_cast<const uint4*>(rp + 16);
+            pk.raw0 = NT_KV ? nt_load_u4(rp0) : *rp0;
+            pk.raw1 = NT_KV ? nt_load_u4(rp1) : *rp1;
         }
     }
     return ok;
 }
 
-template<int BS_FIXED>
+template<int BS_FIXED, bool NT_KV = false>
 __device__ __forceinline__ void load_16_keys_v21(
     const uint8_t* __restrict__ cache, int64_t cache_stride0, int block_size, int num_rows,
     const int32_t* __restrict__ indices, int seg_start, int ks, int seg_len,
@@ -2279,7 +2290,7 @@ __device__ __forceinline__ void load_16_keys_v21(
     const int k_pos = ks + lcol;
     const bool in_r = (k_pos < seg_len);
     const int slot  = in_r ? indices[seg_start + k_pos] : -1;
-    (void)load_16_keys_from_slot<BS_FIXED>(
+    (void)load_16_keys_from_slot<BS_FIXED, NT_KV>(
         cache, cache_stride0, block_size, num_rows, slot, in_r, wave, lgrp, pk);
 }
 
@@ -2399,7 +2410,7 @@ __device__ __forceinline__ void stash_tail_args(SparseAttnTailArgs& dst, const S
     lds_store_vol(dst.flags,           src.flags);
 }
 
-template<bool SINGLE_PASS, bool HAS_EXTRA, int MAIN_BS_FIXED, int EXTRA_BS_FIXED, int COOP_TAIL>
+template<bool SINGLE_PASS, bool HAS_EXTRA, int MAIN_BS_FIXED, int EXTRA_BS_FIXED, int COOP_TAIL, bool NT_KV>
 __global__ __launch_bounds__(512, 2)
 void sparse_attn_decode_bk32_8w_kernel(
     const uint16_t* __restrict__ q_ptr,
@@ -2431,7 +2442,7 @@ void sparse_attn_decode_bk32_8w_kernel(
 
     __shared__ alignas(16) uint2    s_v[8][4][4][16];
     __shared__ float    s_qk[8][8][33];
-    __shared__ uint16_t s_p[8][32];
+    __shared__ alignas(8) uint16_t s_p[8][36]; // 72 B/row = 18 banks -> 0 bank conflicts on ds_read_b64!
     __shared__ float    s_alpha[8];
     __shared__ float    s_m[8];
     __shared__ float    s_l[8];
@@ -2504,11 +2515,11 @@ void sparse_attn_decode_bk32_8w_kernel(
         auto load_tile = [&](int tile, PrefetchedKey16& pk) {
             const bool ex = HAS_EXTRA && (tile >= m_tiles);
             if (ex) {
-                load_16_keys_v21<EXTRA_BS_FIXED>(
+                load_16_keys_v21<EXTRA_BS_FIXED, NT_KV>(
                     extra_cache, extra_cache_stride0, extra_block_size, extra_num_rows,
                     extra_indices, e_start, (tile - m_tiles) * 16, e_len, wave, lcol, lgrp, pk);
             } else {
-                load_16_keys_v21<MAIN_BS_FIXED>(
+                load_16_keys_v21<MAIN_BS_FIXED, NT_KV>(
                     main_cache, main_cache_stride0, main_block_size, main_num_rows,
                     main_indices, m_start, tile * 16, m_len, wave, lcol, lgrp, pk);
             }
@@ -2842,7 +2853,7 @@ __device__ __forceinline__ bool check_shared_2tok_seg(
     return false;
 }
 
-template<bool SINGLE_PASS, bool HAS_EXTRA, int MAIN_BS_FIXED, int EXTRA_BS_FIXED, int COOP_TAIL>
+template<bool SINGLE_PASS, bool HAS_EXTRA, int MAIN_BS_FIXED, int EXTRA_BS_FIXED, int COOP_TAIL, bool NT_KV>
 __global__ __launch_bounds__(512, 2)
 void sparse_attn_decode_bk16_2tok_8w_kernel(
     const uint16_t* __restrict__ q_ptr,
@@ -2878,7 +2889,7 @@ void sparse_attn_decode_bk16_2tok_8w_kernel(
 
     __shared__ alignas(16) uint2    s_v[8][4][4][16]; // 16,384 B
     __shared__ float    s_qk[8][16][17];              //  8,704 B
-    __shared__ uint16_t s_p[16][16];                  //    512 B
+    __shared__ alignas(8) uint16_t s_p[16][20];       //    640 B (40 B/row = 10 banks -> 0 bank conflicts!)
     __shared__ float    s_alpha[16];                  //     64 B
     __shared__ float    s_m[16];                      //     64 B
     __shared__ float    s_l[16];                      //     64 B
@@ -3006,7 +3017,7 @@ void sparse_attn_decode_bk16_2tok_8w_kernel(
                     const int u = (tile - m_t0) * 16 + lcol;
                     if (has_q1 && u < ml1) { slot = main_indices[ms1 + u]; mask = 2u; }
                 }
-                const bool sok = load_16_keys_from_slot<MAIN_BS_FIXED>(
+                const bool sok = load_16_keys_from_slot<MAIN_BS_FIXED, NT_KV>(
                     main_cache, main_cache_stride0, main_block_size, main_num_rows,
                     slot, (mask != 0u), wave, lgrp, pk);
                 pk.ok = sok ? mask : 0u;
@@ -3026,7 +3037,7 @@ void sparse_attn_decode_bk16_2tok_8w_kernel(
                     const int u = (et - e_t0) * 16 + lcol;
                     if (has_q1 && u < el1) { slot = extra_indices[es1 + u]; mask = 2u; }
                 }
-                const bool sok = load_16_keys_from_slot<EXTRA_BS_FIXED>(
+                const bool sok = load_16_keys_from_slot<EXTRA_BS_FIXED, NT_KV>(
                     extra_cache, extra_cache_stride0, extra_block_size, extra_num_rows,
                     slot, (mask != 0u), wave, lgrp, pk);
                 pk.ok = sok ? mask : 0u;
@@ -3401,7 +3412,7 @@ struct alignas(16) Qtiled8Smem {
     uint2    s_k[8][4][4][16];    // 16,384 B
     uint2    s_v[8][4][4][16];    // 16,384 B
     float    s_qk[4][2][16][17];  //  8,704 B
-    uint16_t s_p[4][16][16];      //  2,048 B
+    alignas(8) uint16_t s_p[4][16][20]; // 2,560 B (40 B/row = 10 banks -> 0 bank conflicts on ds_read_b64!)
     float    s_alpha[64];         //    256 B
     float    s_m[64];             //    256 B
     float    s_l[64];             //    256 B
@@ -3946,13 +3957,15 @@ static inline void dispatch_sparse_attn_impl(
     }
 
     // Fastpath 2: 2-Token (16-Row) Decode / MTP-Verify (100% MFMA lanes, 2x KV reuse!)
+    // Stream paged KV with slc=1 (NT_KV=true) when num_q <= 8 to preserve L2 weights!
+    const bool nt_kv    = (num_q <= 8);
     const bool use_2tok = (num_q >= 2) && !extra_sparse_hint;
     if (use_2tok) {
         const unsigned pairs = static_cast<unsigned>((num_q + 1) / 2);
         const dim3 gr = SINGLE_PASS ? dim3(pairs)
                                     : dim3(pairs, static_cast<unsigned>(num_splits));
-        #define LA_2T(HE, MB, EB) \
-            sparse_attn_decode_bk16_2tok_8w_kernel<SINGLE_PASS, HE, MB, EB, COOP_TAIL><<<gr, dim3(512u), 0, stream>>>( \
+        #define LA_2T_NT(HE, MB, EB, NT) \
+            sparse_attn_decode_bk16_2tok_8w_kernel<SINGLE_PASS, HE, MB, EB, COOP_TAIL, NT><<<gr, dim3(512u), 0, stream>>>( \
                 reinterpret_cast<const uint16_t*>(q_ptr), \
                 reinterpret_cast<const uint8_t*>(main_cache), main_indices, main_indptr, \
                 reinterpret_cast<const uint8_t*>(extra_cache), extra_indices, extra_indptr, \
@@ -3960,6 +3973,8 @@ static inline void dispatch_sparse_attn_impl(
                 q_stride0, q_stride1, main_cache_stride0, extra_cache_stride0, \
                 num_q, main_num_rows, extra_num_rows, main_block_size, extra_block_size, \
                 scale)
+        #define LA_2T(HE, MB, EB) \
+            do { if (nt_kv) LA_2T_NT(HE, MB, EB, true); else LA_2T_NT(HE, MB, EB, false); } while (0)
         if (!has_extra) {
             if (main_block_size == 32)      LA_2T(false, 32, 0);
             else if (main_block_size == 64) LA_2T(false, 64, 0);
@@ -3972,6 +3987,7 @@ static inline void dispatch_sparse_attn_impl(
             LA_2T(true, 0, 0);
         }
         #undef LA_2T
+        #undef LA_2T_NT
 
         if constexpr (COOP_TAIL == 0 && !SINGLE_PASS) {
             sparse_attn_decode_reduce_f4_kernel
@@ -3988,8 +4004,8 @@ static inline void dispatch_sparse_attn_impl(
     const dim3 gr = SINGLE_PASS ? dim3(static_cast<unsigned>(num_q))
                                 : dim3(static_cast<unsigned>(num_q), static_cast<unsigned>(num_splits));
 
-    #define LA_MLA(HE, MB, EB) \
-        sparse_attn_decode_bk32_8w_kernel<SINGLE_PASS, HE, MB, EB, COOP_TAIL><<<gr, dim3(512u), 0, stream>>>( \
+    #define LA_MLA_NT(HE, MB, EB, NT) \
+        sparse_attn_decode_bk32_8w_kernel<SINGLE_PASS, HE, MB, EB, COOP_TAIL, NT><<<gr, dim3(512u), 0, stream>>>( \
             reinterpret_cast<const uint16_t*>(q_ptr), \
             reinterpret_cast<const uint8_t*>(main_cache), main_indices, main_indptr, \
             reinterpret_cast<const uint8_t*>(extra_cache), extra_indices, extra_indptr, \
@@ -3997,6 +4013,8 @@ static inline void dispatch_sparse_attn_impl(
             q_stride0, q_stride1, main_cache_stride0, extra_cache_stride0, \
             main_num_rows, extra_num_rows, main_block_size, extra_block_size, \
             scale)
+    #define LA_MLA(HE, MB, EB) \
+        do { if (nt_kv) LA_MLA_NT(HE, MB, EB, true); else LA_MLA_NT(HE, MB, EB, false); } while (0)
 
     if (!has_extra) {
         if (main_block_size == 32)      LA_MLA(false, 32, 0);
@@ -4019,6 +4037,7 @@ static inline void dispatch_sparse_attn_impl(
                 num_splits, eff_sink, fuse_inv_rope);
     }
     #undef LA_MLA
+    #undef LA_MLA_NT
 }
 
 // ============================================================================

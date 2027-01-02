@@ -19,7 +19,9 @@
 
 namespace sybila_gdp_k {
 
-using Float4 = float __attribute__((ext_vector_type(4)));
+using Float2 = float    __attribute__((ext_vector_type(2)));
+using Float4 = float    __attribute__((ext_vector_type(4)));
+using U32x4  = uint32_t __attribute__((ext_vector_type(4)));
 
 constexpr float kLog2E      = 1.4426950408889634f;
 constexpr float kInvSqrt128 = 0.08838834764831845f; // 1.0f / sqrtf(128.0f)
@@ -44,32 +46,68 @@ __device__ __forceinline__ uint16_t f32_to_bf16_rne(float x) {
     return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 
+__device__ __forceinline__ Float2 unpack_u32_bf16x2_f2(uint32_t w) {
+    uint32_t u0 = w << 16;
+    uint32_t u1 = w & 0xFFFF0000u;
+    return {__builtin_bit_cast(float, u0), __builtin_bit_cast(float, u1)};
+}
+
+// True single-instruction 16B / 8B streaming NT loads & stores (global_{load,store}_dwordx{4,2} slc)!
 __device__ __forceinline__ uint4 nt_load_u4(const void* p) {
-    const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
-    return make_uint4(
-        __builtin_nontemporal_load(q + 0),
-        __builtin_nontemporal_load(q + 1),
-        __builtin_nontemporal_load(q + 2),
-        __builtin_nontemporal_load(q + 3));
+    U32x4 v = __builtin_nontemporal_load(reinterpret_cast<const U32x4*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+template <bool NT_LOAD>
+__device__ __forceinline__ uint4 load_u4_opt(const void* p) {
+    if constexpr (NT_LOAD) return nt_load_u4(p);
+    return *reinterpret_cast<const uint4*>(p);
+}
+
+__device__ __forceinline__ float4 nt_load_f4(const float4* p) {
+    Float4 u = __builtin_nontemporal_load(reinterpret_cast<const Float4*>(p));
+    return make_float4(u[0], u[1], u[2], u[3]);
 }
 
 __device__ __forceinline__ void nt_store_f4(float4* p, float4 v) {
-    float* q = reinterpret_cast<float*>(p);
-    __builtin_nontemporal_store(v.x, q + 0);
-    __builtin_nontemporal_store(v.y, q + 1);
-    __builtin_nontemporal_store(v.z, q + 2);
-    __builtin_nontemporal_store(v.w, q + 3);
+    Float4 u = {v.x, v.y, v.z, v.w};
+    __builtin_nontemporal_store(u, reinterpret_cast<Float4*>(p));
 }
 
-__device__ __forceinline__ float dot8_bf16_u4(uint4 a, uint4 b, float acc) {
-    acc = fmaf(bf16_lo_to_f32(a.x), bf16_lo_to_f32(b.x), acc);
-    acc = fmaf(bf16_hi_to_f32(a.x), bf16_hi_to_f32(b.x), acc);
-    acc = fmaf(bf16_lo_to_f32(a.y), bf16_lo_to_f32(b.y), acc);
-    acc = fmaf(bf16_hi_to_f32(a.y), bf16_hi_to_f32(b.y), acc);
-    acc = fmaf(bf16_lo_to_f32(a.z), bf16_lo_to_f32(b.z), acc);
-    acc = fmaf(bf16_hi_to_f32(a.z), bf16_hi_to_f32(b.z), acc);
-    acc = fmaf(bf16_lo_to_f32(a.w), bf16_lo_to_f32(b.w), acc);
-    acc = fmaf(bf16_hi_to_f32(a.w), bf16_hi_to_f32(b.w), acc);
+__device__ __forceinline__ Float2 nt_load_f2(const Float2* p) {
+    return __builtin_nontemporal_load(p);
+}
+
+__device__ __forceinline__ void nt_store_f2(Float2* p, Float2 v) {
+    __builtin_nontemporal_store(v, p);
+}
+
+// 2x-throughput packed FP32 FMA (v_pk_fma_f32 on CDNA2/3; native v_dot2_f32_bf16 on CDNA4/gfx950!)
+__device__ __forceinline__ Float2 dot8_bf16_u4_pk(uint4 a, uint4 b, Float2 acc) {
+#if defined(__gfx950__)
+    float s0 = acc[0];
+    float s1 = acc[1];
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s0) : "v"(a.x), "v"(b.x));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s1) : "v"(a.y), "v"(b.y));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s0) : "v"(a.z), "v"(b.z));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s1) : "v"(a.w), "v"(b.w));
+    return {s0, s1};
+#else
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.x), unpack_u32_bf16x2_f2(b.x), acc);
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.y), unpack_u32_bf16x2_f2(b.y), acc);
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.z), unpack_u32_bf16x2_f2(b.z), acc);
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.w), unpack_u32_bf16x2_f2(b.w), acc);
+    return acc;
+#endif
+}
+
+__device__ __forceinline__ Float2 dot8_bf16_u4_preunpacked_pk(
+    uint4 a, Float2 w0, Float2 w1, Float2 w2, Float2 w3, Float2 acc
+) {
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.x), w0, acc);
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.y), w1, acc);
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.z), w2, acc);
+    acc = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(a.w), w3, acc);
     return acc;
 }
 
@@ -107,20 +145,18 @@ __device__ __forceinline__ float fast_softplus(float x) {
     return (x > 20.0f) ? x : log1pf(exp2f(x * kLog2E));
 }
 
-__device__ __forceinline__ float eval_conv_lo_fast(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t cur, uint2 w) {
-    float a = bf16_lo_to_f32(t0) * bf16_lo_to_f32(w.x);
-    a = fmaf(bf16_lo_to_f32(t1), bf16_hi_to_f32(w.x), a);
-    a = fmaf(bf16_lo_to_f32(t2), bf16_lo_to_f32(w.y), a);
-    a = fmaf(bf16_lo_to_f32(cur), bf16_hi_to_f32(w.y), a);
-    return fast_silu_bf16(a);
-}
-
-__device__ __forceinline__ float eval_conv_hi_fast(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t cur, uint2 w) {
-    float a = bf16_hi_to_f32(t0) * bf16_lo_to_f32(w.x);
-    a = fmaf(bf16_hi_to_f32(t1), bf16_hi_to_f32(w.x), a);
-    a = fmaf(bf16_hi_to_f32(t2), bf16_lo_to_f32(w.y), a);
-    a = fmaf(bf16_hi_to_f32(cur), bf16_hi_to_f32(w.y), a);
-    return fast_silu_bf16(a);
+__device__ __forceinline__ Float2 eval_conv_pair_fast(
+    uint32_t t0, uint32_t t1, uint32_t t2, uint32_t cur, uint2 w0, uint2 w1
+) {
+    const Float2 wt0 = {bf16_lo_to_f32(w0.x), bf16_lo_to_f32(w1.x)};
+    const Float2 wt1 = {bf16_hi_to_f32(w0.x), bf16_hi_to_f32(w1.x)};
+    const Float2 wt2 = {bf16_lo_to_f32(w0.y), bf16_lo_to_f32(w1.y)};
+    const Float2 wt3 = {bf16_hi_to_f32(w0.y), bf16_hi_to_f32(w1.y)};
+    Float2 a = unpack_u32_bf16x2_f2(t0) * wt0;
+    a = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(t1), wt1, a);
+    a = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(t2), wt2, a);
+    a = __builtin_elementwise_fma(unpack_u32_bf16x2_f2(cur), wt3, a);
+    return {fast_silu_bf16(a[0]), fast_silu_bf16(a[1])};
 }
 
 __device__ __forceinline__ float eval_conv_scalar_fast(uint16_t t0, uint16_t t1, uint16_t t2, uint16_t cur, uint2 w) {
@@ -225,8 +261,10 @@ void gdp_fused_conv_householder_v4a_kernel(
 
     const float4* s_in_f4 = reinterpret_cast<const float4*>(
         ssm_state_pool + s_cta_base + int64_t(base_slot) * s_slot_stride);
-    float4 sa = __builtin_bit_cast(float4, nt_load_u4(s_in_f4 + s_lane_f4_off));
-    float4 sb = __builtin_bit_cast(float4, nt_load_u4(s_in_f4 + s_lane_f4_off + 16));
+    const float4 sa_in = nt_load_f4(s_in_f4 + s_lane_f4_off);
+    const float4 sb_in = nt_load_f4(s_in_f4 + s_lane_f4_off + 16);
+    Float2 sa0 = {sa_in.x, sa_in.y}, sa1 = {sa_in.z, sa_in.w};
+    Float2 sb0 = {sb_in.x, sb_in.y}, sb1 = {sb_in.z, sb_in.w};
 
     const uint16_t* c_in = conv_state_pool + c_req_base + int64_t(base_slot) * c_slot_stride;
     uint32_t cq0 = uint32_t(c_in[q_ch0 * 3 + 0]) | (uint32_t(c_in[q_ch1 * 3 + 0]) << 16);
@@ -267,17 +305,13 @@ void gdp_fused_conv_householder_v4a_kernel(
         const float b1_raw = bf16_to_f32(row[beta_col0 + 1]);
         const float b2_raw = bf16_to_f32(row[beta_col0 + 2]);
 
-        const float q0   = eval_conv_lo_fast(cq0, cq1, cq2, xq, wq0);
-        const float q1   = eval_conv_hi_fast(cq0, cq1, cq2, xq, wq1);
+        const Float2 qv  = eval_conv_pair_fast(cq0, cq1, cq2, xq, wq0, wq1);
         cq0 = cq1; cq1 = cq2; cq2 = xq;
-        const float k0_0 = eval_conv_lo_fast(ck0[0], ck1[0], ck2[0], xk0, wk0[0]);
-        const float k0_1 = eval_conv_hi_fast(ck0[0], ck1[0], ck2[0], xk0, wk1[0]);
+        const Float2 k0v = eval_conv_pair_fast(ck0[0], ck1[0], ck2[0], xk0, wk0[0], wk1[0]);
         ck0[0] = ck1[0]; ck1[0] = ck2[0]; ck2[0] = xk0;
-        const float k1_0 = eval_conv_lo_fast(ck0[1], ck1[1], ck2[1], xk1, wk0[1]);
-        const float k1_1 = eval_conv_hi_fast(ck0[1], ck1[1], ck2[1], xk1, wk1[1]);
+        const Float2 k1v = eval_conv_pair_fast(ck0[1], ck1[1], ck2[1], xk1, wk0[1], wk1[1]);
         ck0[1] = ck1[1]; ck1[1] = ck2[1]; ck2[1] = xk1;
-        const float k2_0 = eval_conv_lo_fast(ck0[2], ck1[2], ck2[2], xk2, wk0[2]);
-        const float k2_1 = eval_conv_hi_fast(ck0[2], ck1[2], ck2[2], xk2, wk1[2]);
+        const Float2 k2v = eval_conv_pair_fast(ck0[2], ck1[2], ck2[2], xk2, wk0[2], wk1[2]);
         ck0[2] = ck1[2]; ck1[2] = ck2[2]; ck2[2] = xk2;
         if (k_sub == 0) {
             s_v[0][v_sub] = eval_conv_scalar_fast(cv0[0], cv1[0], cv2[0], xv0, wv[0]);
@@ -288,39 +322,51 @@ void gdp_fused_conv_householder_v4a_kernel(
             cv0[2] = cv1[2]; cv1[2] = cv2[2]; cv2[2] = xv2;
         }
 
-        const float q_inv  = rsqrtf(wave64_sum_dpp(q0 * q0 + q1 * q1) + 1.0e-6f) * kInvSqrt128;
-        const float k0_inv = rsqrtf(wave64_sum_dpp(k0_0 * k0_0 + k0_1 * k0_1) + 1.0e-6f);
-        const float k1_inv = rsqrtf(wave64_sum_dpp(k1_0 * k1_0 + k1_1 * k1_1) + 1.0e-6f);
-        const float k2_inv = rsqrtf(wave64_sum_dpp(k2_0 * k2_0 + k2_1 * k2_1) + 1.0e-6f);
-        s_q[lane]           = q0 * q_inv;   s_q[lane + 64]           = q1 * q_inv;
-        s_k[0 * 128 + lane] = k0_0 * k0_inv; s_k[0 * 128 + lane + 64] = k0_1 * k0_inv;
-        s_k[1 * 128 + lane] = k1_0 * k1_inv; s_k[1 * 128 + lane + 64] = k1_1 * k1_inv;
-        s_k[2 * 128 + lane] = k2_0 * k2_inv; s_k[2 * 128 + lane + 64] = k2_1 * k2_inv;
-        asm volatile("" ::: "memory");
+        const Float2 qsq  = qv  * qv;
+        const Float2 k0sq = k0v * k0v;
+        const Float2 k1sq = k1v * k1v;
+        const Float2 k2sq = k2v * k2v;
+        const float q_inv  = rsqrtf(wave64_sum_dpp(qsq[0]  + qsq[1])  + 1.0e-6f) * kInvSqrt128;
+        const float k0_inv = rsqrtf(wave64_sum_dpp(k0sq[0] + k0sq[1]) + 1.0e-6f);
+        const float k1_inv = rsqrtf(wave64_sum_dpp(k1sq[0] + k1sq[1]) + 1.0e-6f);
+        const float k2_inv = rsqrtf(wave64_sum_dpp(k2sq[0] + k2sq[1]) + 1.0e-6f);
+        s_q[lane]           = qv[0]  * q_inv;  s_q[lane + 64]           = qv[1]  * q_inv;
+        s_k[0 * 128 + lane] = k0v[0] * k0_inv; s_k[0 * 128 + lane + 64] = k0v[1] * k0_inv;
+        s_k[1 * 128 + lane] = k1v[0] * k1_inv; s_k[1 * 128 + lane + 64] = k1v[1] * k1_inv;
+        s_k[2 * 128 + lane] = k2v[0] * k2_inv; s_k[2 * 128 + lane + 64] = k2v[1] * k2_inv;
+        __builtin_amdgcn_wave_barrier();
 
         const float decay = exp2f(fmaxf(neg_exp_a * fast_softplus(a_raw + dt_b), -104.0f) * kLog2E);
         const float betas[3] = { fast_sigmoid(b0_raw), fast_sigmoid(b1_raw), fast_sigmoid(b2_raw) };
-        sa.x *= decay; sa.y *= decay; sa.z *= decay; sa.w *= decay;
-        sb.x *= decay; sb.y *= decay; sb.z *= decay; sb.w *= decay;
+        const Float2 decay2 = {decay, decay};
+        sa0 *= decay2; sa1 *= decay2;
+        sb0 *= decay2; sb1 *= decay2;
 
         #pragma unroll
         for (int r = 0; r < 3; ++r) {
             const float4 ka = s_k_f4[r][k_sub];
             const float4 kb = s_k_f4[r][16 + k_sub];
-            const float kv = fmaf(sa.w, ka.w, fmaf(sa.z, ka.z, fmaf(sa.y, ka.y, sa.x * ka.x)))
-                           + fmaf(sb.w, kb.w, fmaf(sb.z, kb.z, fmaf(sb.y, kb.y, sb.x * kb.x)));
-            const float delta = (s_v[r][v_sub] - row16_sum_dpp(kv)) * betas[r];
-            sa.x = fmaf(ka.x, delta, sa.x); sa.y = fmaf(ka.y, delta, sa.y);
-            sa.z = fmaf(ka.z, delta, sa.z); sa.w = fmaf(ka.w, delta, sa.w);
-            sb.x = fmaf(kb.x, delta, sb.x); sb.y = fmaf(kb.y, delta, sb.y);
-            sb.z = fmaf(kb.z, delta, sb.z); sb.w = fmaf(kb.w, delta, sb.w);
+            const Float2 ka0 = {ka.x, ka.y}, ka1 = {ka.z, ka.w};
+            const Float2 kb0 = {kb.x, kb.y}, kb1 = {kb.z, kb.w};
+            const Float2 kv_a = __builtin_elementwise_fma(sa1, ka1, sa0 * ka0);
+            const Float2 kv_b = __builtin_elementwise_fma(sb1, kb1, sb0 * kb0);
+            const Float2 kv2  = kv_a + kv_b;
+            const float delta   = (s_v[r][v_sub] - row16_sum_dpp(kv2[0] + kv2[1])) * betas[r];
+            const Float2 delta2 = {delta, delta};
+            sa0 = __builtin_elementwise_fma(ka0, delta2, sa0);
+            sa1 = __builtin_elementwise_fma(ka1, delta2, sa1);
+            sb0 = __builtin_elementwise_fma(kb0, delta2, sb0);
+            sb1 = __builtin_elementwise_fma(kb1, delta2, sb1);
         }
 
         const float4 qa = s_q_f4[k_sub];
         const float4 qb = s_q_f4[16 + k_sub];
-        const float o = row16_sum_dpp(
-            fmaf(sa.w, qa.w, fmaf(sa.z, qa.z, fmaf(sa.y, qa.y, sa.x * qa.x))) +
-            fmaf(sb.w, qb.w, fmaf(sb.z, qb.z, fmaf(sb.y, qb.y, sb.x * qb.x))));
+        const Float2 qa0 = {qa.x, qa.y}, qa1 = {qa.z, qa.w};
+        const Float2 qb0 = {qb.x, qb.y}, qb1 = {qb.z, qb.w};
+        const Float2 o_a = __builtin_elementwise_fma(sa1, qa1, sa0 * qa0);
+        const Float2 o_b = __builtin_elementwise_fma(sb1, qb1, sb0 * qb0);
+        const Float2 o2  = o_a + o_b;
+        const float o = row16_sum_dpp(o2[0] + o2[1]);
         if (k_sub == 0) {
             core_out_bf16[int64_t(tok) * v_dim_l + int64_t(h) * 64 + v_col] = f32_to_bf16_rne(o);
         }
@@ -328,8 +374,8 @@ void gdp_fused_conv_householder_v4a_kernel(
         const int dst_slot = (base_slot + 1 + j) % state_pool_slots;
         float4* s_out_f4 = reinterpret_cast<float4*>(
             ssm_state_pool + s_cta_base + int64_t(dst_slot) * s_slot_stride);
-        nt_store_f4(s_out_f4 + s_lane_f4_off, sa);
-        nt_store_f4(s_out_f4 + s_lane_f4_off + 16, sb);
+        nt_store_f4(s_out_f4 + s_lane_f4_off,      make_float4(sa0[0], sa0[1], sa1[0], sa1[1]));
+        nt_store_f4(s_out_f4 + s_lane_f4_off + 16, make_float4(sb0[0], sb0[1], sb1[0], sb1[1]));
 
         uint16_t* c_out = conv_state_pool + c_req_base + int64_t(dst_slot) * c_slot_stride;
         if (owns_qk_write) {
@@ -428,9 +474,9 @@ void gdp_fused_conv_hh3_4wave_kernel(
     int base_slot = (prefill_mode == 1) ? 0 : (committed_slot[req_slot] % state_pool_slots);
     if (base_slot < 0) base_slot += state_pool_slots;
 
-    __shared__ float2 s_qk[4][64]; // 2 KiB LDS
+    __shared__ Float2 s_qk[4][64]; // 2 KiB LDS
 
-    float2 S[R_PER_WAVE];
+    Float2 S[R_PER_WAVE];
     uint32_t cqk0 = 0u, cqk1 = 0u, cqk2 = 0u;
     uint16_t cv0[3] = {0u, 0u, 0u};
     uint16_t cv1[3] = {0u, 0u, 0u};
@@ -441,16 +487,14 @@ void gdp_fused_conv_hh3_4wave_kernel(
 
     if (prefill_mode == 1) {
         #pragma unroll
-        for (int rr = 0; rr < R_PER_WAVE; ++rr) S[rr] = make_float2(0.0f, 0.0f);
+        for (int rr = 0; rr < R_PER_WAVE; ++rr) S[rr] = {0.0f, 0.0f};
     } else {
-        const float2* s_in = reinterpret_cast<const float2*>(
+        const Float2* s_in = reinterpret_cast<const Float2*>(
             ssm_state_pool + s_wave_base + int64_t(base_slot) * s_slot_stride);
         #pragma unroll
         for (int rr = 0; rr < R_PER_WAVE; ++rr) {
             if constexpr (USE_NT) {
-                const float* sp = reinterpret_cast<const float*>(s_in + rr * 64 + lane);
-                S[rr] = make_float2(__builtin_nontemporal_load(sp + 0),
-                                    __builtin_nontemporal_load(sp + 1));
+                S[rr] = nt_load_f2(s_in + rr * 64 + lane);
             } else {
                 S[rr] = s_in[rr * 64 + lane];
             }
@@ -480,10 +524,10 @@ void gdp_fused_conv_hh3_4wave_kernel(
         const uint16_t* row = qkvz_ab_bf16 + int64_t(tok) * in_proj_rows;
 
         const uint32_t x_cur = *reinterpret_cast<const uint32_t*>(row + qk_ch0);
-        const float y0_raw = eval_conv_lo_fast(cqk0, cqk1, cqk2, x_cur, wqk0);
-        const float y1_raw = eval_conv_hi_fast(cqk0, cqk1, cqk2, x_cur, wqk1);
+        const Float2 y_raw = eval_conv_pair_fast(cqk0, cqk1, cqk2, x_cur, wqk0, wqk1);
         cqk0 = cqk1; cqk1 = cqk2; cqk2 = x_cur;
-        const float y_inv = rsqrtf(wave64_sum_dpp(y0_raw * y0_raw + y1_raw * y1_raw) + 1.0e-6f) * qk_scale;
+        const Float2 y_sq  = y_raw * y_raw;
+        const float y_inv  = rsqrtf(wave64_sum_dpp(y_sq[0] + y_sq[1]) + 1.0e-6f) * qk_scale;
 
         float v_lane[3] = {0.0f, 0.0f, 0.0f};
         if (lane < R_PER_WAVE) {
@@ -496,52 +540,51 @@ void gdp_fused_conv_hh3_4wave_kernel(
             }
         }
         const float decay = exp2f(fmaxf(neg_exp_a * fast_softplus(bf16_to_f32(row[decay_col]) + dt_b), -104.0f) * kLog2E);
+        const Float2 decay2 = {decay, decay};
         #pragma unroll
         for (int rr = 0; rr < R_PER_WAVE; ++rr) {
-            S[rr].x *= decay;
-            S[rr].y *= decay;
+            S[rr] *= decay2;
         }
         const float beta0 = fast_sigmoid(bf16_to_f32(row[beta_col0 + 0]));
         const float beta1 = fast_sigmoid(bf16_to_f32(row[beta_col0 + 1]));
         const float beta2 = fast_sigmoid(bf16_to_f32(row[beta_col0 + 2]));
 
         if (j > 0) __syncthreads();
-        s_qk[wave][lane] = make_float2(y0_raw * y_inv, y1_raw * y_inv);
+        s_qk[wave][lane] = y_raw * Float2{y_inv, y_inv};
         __syncthreads();
 
         const float betas[3] = {beta0, beta1, beta2};
         #pragma unroll
         for (int r = 0; r < 3; ++r) {
-            const float2 kv_vec = s_qk[r + 1][lane];
+            const Float2 kv_vec = s_qk[r + 1][lane];
             const float beta    = betas[r];
             #pragma unroll
             for (int rr = 0; rr < R_PER_WAVE; ++rr) {
-                const float kv    = wave64_sum_dpp(fmaf(S[rr].x, kv_vec.x, S[rr].y * kv_vec.y));
+                const Float2 prod = S[rr] * kv_vec;
+                const float kv    = wave64_sum_dpp(prod[0] + prod[1]);
                 const float vr    = readlane_f32(v_lane[r], rr);
                 const float delta = (vr - kv) * beta;
-                S[rr].x = fmaf(kv_vec.x, delta, S[rr].x);
-                S[rr].y = fmaf(kv_vec.y, delta, S[rr].y);
+                S[rr] = __builtin_elementwise_fma(kv_vec, Float2{delta, delta}, S[rr]);
             }
         }
 
-        const float2 q_vec = s_qk[0][lane];
+        const Float2 q_vec = s_qk[0][lane];
         uint16_t* o_dst = core_out_bf16 + int64_t(tok) * v_dim_l + int64_t(h) * 64 + v0;
         #pragma unroll
         for (int rr = 0; rr < R_PER_WAVE; ++rr) {
-            const float o = wave64_sum_dpp(fmaf(S[rr].x, q_vec.x, S[rr].y * q_vec.y));
+            const Float2 prod = S[rr] * q_vec;
+            const float o = wave64_sum_dpp(prod[0] + prod[1]);
             if (lane == 0) o_dst[rr] = f32_to_bf16_rne(o);
         }
 
         if (prefill_mode == 0) {
             const int dst_slot = (base_slot + 1 + j) % state_pool_slots;
-            float2* s_out = reinterpret_cast<float2*>(
+            Float2* s_out = reinterpret_cast<Float2*>(
                 ssm_state_pool + s_wave_base + int64_t(dst_slot) * s_slot_stride);
             #pragma unroll
             for (int rr = 0; rr < R_PER_WAVE; ++rr) {
                 if constexpr (USE_NT) {
-                    float* sp = reinterpret_cast<float*>(s_out + rr * 64 + lane);
-                    __builtin_nontemporal_store(S[rr].x, sp + 0);
-                    __builtin_nontemporal_store(S[rr].y, sp + 1);
+                    nt_store_f2(s_out + rr * 64 + lane, S[rr]);
                 } else {
                     s_out[rr * 64 + lane] = S[rr];
                 }
@@ -571,10 +614,10 @@ void gdp_fused_conv_hh3_4wave_kernel(
 
     if (prefill_mode != 0) {
         const int dst_slot = (prefill_mode == 1 || state_pool_slots < 2) ? 0 : ((base_slot == 0) ? 1 : 0);
-        float2* s_out = reinterpret_cast<float2*>(
+        Float2* s_out = reinterpret_cast<Float2*>(
             ssm_state_pool + s_wave_base + int64_t(dst_slot) * s_slot_stride);
         #pragma unroll
-        for (int rr = 0; rr < R_PER_WAVE; ++rr) s_out[rr * 64 + lane] = S[rr];
+        for (int rr = 0; rr < R_PER_WAVE; ++rr) nt_store_f2(s_out + rr * 64 + lane, S[rr]);
 
         uint16_t* c_out = conv_state_pool + c_req_base + int64_t(dst_slot) * c_slot_stride;
         if (owns_qk_write) {
@@ -632,8 +675,9 @@ void gdp_gated_rmsnorm_silu_kernel(
 }
 
 // ============================================================================
-// 2B. Phase 2.5 Fused Gated RMSNorm + o_proj GEMV (T in {1, 2}, H_LOCAL in {3, 6, 12})
-//     Generalized hidden_size; 0 spills, 100% coalesced NT weight loads!
+// 2B. Fused Gated RMSNorm + o_proj GEMV (T in {1..4}, H_LOCAL in {3, 6, 12})
+//     Single HBM read of o_proj across T tokens via true 16B nt_load_u4,
+//     pre-unpacked Float2 v_pk_fma_f32 (v_dot2_f32_bf16 on gfx950), 0 spills!
 // ============================================================================
 template <int T_FIXED, int H_LOCAL>
 __global__ __launch_bounds__(H_LOCAL * 64, 2)
@@ -674,24 +718,35 @@ void gdp_fused_rmsnorm_oproj_gemv_kernel(
     if (row >= hidden_size) return;
 
     const uint4* w_row = o_proj_u4 + int64_t(row) * K8;
-    float acc[T_FIXED];
+    Float2 acc[T_FIXED];
     #pragma unroll
-    for (int t = 0; t < T_FIXED; ++t) acc[t] = 0.0f;
+    for (int t = 0; t < T_FIXED; ++t) acc[t] = {0.0f, 0.0f};
 
     #pragma unroll
     for (int base = 0; base < K8; base += 32) {
         const int idx = base + k_sub;
         if (idx < K8) {
             const uint4 wv = nt_load_u4(w_row + idx);
+#if defined(__gfx950__)
             #pragma unroll
             for (int t = 0; t < T_FIXED; ++t) {
-                acc[t] = dot8_bf16_u4(s_x[t][idx], wv, acc[t]);
+                acc[t] = dot8_bf16_u4_pk(s_x[t][idx], wv, acc[t]);
             }
+#else
+            const Float2 w0 = unpack_u32_bf16x2_f2(wv.x);
+            const Float2 w1 = unpack_u32_bf16x2_f2(wv.y);
+            const Float2 w2 = unpack_u32_bf16x2_f2(wv.z);
+            const Float2 w3 = unpack_u32_bf16x2_f2(wv.w);
+            #pragma unroll
+            for (int t = 0; t < T_FIXED; ++t) {
+                acc[t] = dot8_bf16_u4_preunpacked_pk(s_x[t][idx], w0, w1, w2, w3, acc[t]);
+            }
+#endif
         }
     }
     #pragma unroll
     for (int t = 0; t < T_FIXED; ++t) {
-        const float s16 = row16_sum_dpp(acc[t]);
+        const float s16 = row16_sum_dpp(acc[t][0] + acc[t][1]);
         const float sum = (r_sub == 0)
                             ? (readlane_f32(s16, 0) + readlane_f32(s16, 16))
                             : (readlane_f32(s16, 32) + readlane_f32(s16, 48));
@@ -699,7 +754,8 @@ void gdp_fused_rmsnorm_oproj_gemv_kernel(
     }
 }
 
-// Generic 0-spill fallback if sybila_gdp_gated_rmsnorm_oproj_fused is called with T > 2 or H_LOCAL not in {3, 6, 12}
+// Generic 0-spill fallback if sybila_gdp_gated_rmsnorm_oproj_fused is called with T > 4 or H_LOCAL not in {3, 6, 12}
+template <bool NT_LOAD>
 __global__ __launch_bounds__(256, 2)
 void gdp_fused_rmsnorm_oproj_generic_kernel(
     const uint16_t* __restrict__ core_out_bf16,
@@ -727,7 +783,7 @@ void gdp_fused_rmsnorm_oproj_generic_kernel(
 
     const int row = row0 + wave;
     const uint4* w_row = (row < hidden_size) ? (o_proj_u4 + int64_t(row) * K8) : nullptr;
-    float acc = 0.0f;
+    Float2 acc = {0.0f, 0.0f};
 
     for (int h0 = 0; h0 < heads_local; h0 += 24) {
         const int h_cnt = (heads_local - h0 < 24) ? (heads_local - h0) : 24;
@@ -746,14 +802,14 @@ void gdp_fused_rmsnorm_oproj_generic_kernel(
         __syncthreads();
         if (w_row != nullptr) {
             for (int i = lane; i < k8_c; i += 64) {
-                acc = dot8_bf16_u4(s_x[i], nt_load_u4(w_row + k8_0 + i), acc);
+                acc = dot8_bf16_u4_pk(s_x[i], load_u4_opt<NT_LOAD>(w_row + k8_0 + i), acc);
             }
         }
         __syncthreads();
     }
 
     if (row >= hidden_size) return;
-    const float sum = wave64_sum_dpp(acc);
+    const float sum = wave64_sum_dpp(acc[0] + acc[1]);
     if (lane == 0) out_bf16[int64_t(tok) * hidden_size + row] = f32_to_bf16_rne(sum);
 }
 
@@ -1745,37 +1801,33 @@ void sybila_gdp_fused_conv_householder(
         return;
     }
 
-    // 4-Wave parallel conv1d + DPP 3-Householder adaptive dispatch
+    // 4-Wave parallel conv1d + DPP 3-Householder adaptive dispatch:
+    // Use streaming nt_load_f2 / nt_store_f2 (USE_NT=true) on ALL decode/verify steps (prefill_mode==0)
+    // so 64KB/head ssm_state_pool sweeps never evict model weights from 8 MiB L2!
+    const bool use_nt_ssm = (prefill_mode == 0);
+    auto launch_4wave = [&]<int RPW, int GRID_X>() {
+        if (use_nt_ssm) {
+            sybila_gdp_k::gdp_fused_conv_hh3_4wave_kernel<RPW, true>
+                <<<dim3(GRID_X, heads_local, num_reqs), dim3(256), 0, stream>>>(
+                    qkvz_u16, in_proj_rows, cw_u2, neg_exp_A_f32, dt_bias_f32,
+                    req_slots, q_start_loc, qlen_uniform, heads_local, state_pool_slots,
+                    conv_u16, ssm_state_pool, committed_slot, prefill_mode, out_u16);
+        } else {
+            sybila_gdp_k::gdp_fused_conv_hh3_4wave_kernel<RPW, false>
+                <<<dim3(GRID_X, heads_local, num_reqs), dim3(256), 0, stream>>>(
+                    qkvz_u16, in_proj_rows, cw_u2, neg_exp_A_f32, dt_bias_f32,
+                    req_slots, q_start_loc, qlen_uniform, heads_local, state_pool_slots,
+                    conv_u16, ssm_state_pool, committed_slot, prefill_mode, out_u16);
+        }
+    };
     if (total_heads <= h_r1) {
-        sybila_gdp_k::gdp_fused_conv_hh3_4wave_kernel<1, false>
-            <<<dim3(16, heads_local, num_reqs), dim3(256), 0, stream>>>(
-                qkvz_u16, in_proj_rows, cw_u2, neg_exp_A_f32, dt_bias_f32,
-                req_slots, q_start_loc, qlen_uniform, heads_local, state_pool_slots,
-                conv_u16, ssm_state_pool, committed_slot, prefill_mode, out_u16);
+        launch_4wave.template operator()<1, 16>();
     } else if (total_heads <= h_r2) {
-        sybila_gdp_k::gdp_fused_conv_hh3_4wave_kernel<2, false>
-            <<<dim3(8, heads_local, num_reqs), dim3(256), 0, stream>>>(
-                qkvz_u16, in_proj_rows, cw_u2, neg_exp_A_f32, dt_bias_f32,
-                req_slots, q_start_loc, qlen_uniform, heads_local, state_pool_slots,
-                conv_u16, ssm_state_pool, committed_slot, prefill_mode, out_u16);
+        launch_4wave.template operator()<2, 8>();
     } else if (total_heads <= h_r4) {
-        sybila_gdp_k::gdp_fused_conv_hh3_4wave_kernel<4, false>
-            <<<dim3(4, heads_local, num_reqs), dim3(256), 0, stream>>>(
-                qkvz_u16, in_proj_rows, cw_u2, neg_exp_A_f32, dt_bias_f32,
-                req_slots, q_start_loc, qlen_uniform, heads_local, state_pool_slots,
-                conv_u16, ssm_state_pool, committed_slot, prefill_mode, out_u16);
-    } else if (is_uniform_dec) {
-        sybila_gdp_k::gdp_fused_conv_hh3_4wave_kernel<8, true>
-            <<<dim3(2, heads_local, num_reqs), dim3(256), 0, stream>>>(
-                qkvz_u16, in_proj_rows, cw_u2, neg_exp_A_f32, dt_bias_f32,
-                req_slots, q_start_loc, qlen_uniform, heads_local, state_pool_slots,
-                conv_u16, ssm_state_pool, committed_slot, prefill_mode, out_u16);
+        launch_4wave.template operator()<4, 4>();
     } else {
-        sybila_gdp_k::gdp_fused_conv_hh3_4wave_kernel<8, false>
-            <<<dim3(2, heads_local, num_reqs), dim3(256), 0, stream>>>(
-                qkvz_u16, in_proj_rows, cw_u2, neg_exp_A_f32, dt_bias_f32,
-                req_slots, q_start_loc, qlen_uniform, heads_local, state_pool_slots,
-                conv_u16, ssm_state_pool, committed_slot, prefill_mode, out_u16);
+        launch_4wave.template operator()<8, 2>();
     }
 }
 
@@ -1915,13 +1967,28 @@ void sybila_gdp_gated_rmsnorm_oproj_fused(
         if      (heads_local == 3)  { launch_fast.template operator()<2, 3>();  return; }
         else if (heads_local == 6)  { launch_fast.template operator()<2, 6>();  return; }
         else if (heads_local == 12) { launch_fast.template operator()<2, 12>(); return; }
+    } else if (num_tokens == 3) {
+        if      (heads_local == 3)  { launch_fast.template operator()<3, 3>();  return; }
+        else if (heads_local == 6)  { launch_fast.template operator()<3, 6>();  return; }
+        else if (heads_local == 12) { launch_fast.template operator()<3, 12>(); return; }
+    } else if (num_tokens == 4) {
+        if      (heads_local == 3)  { launch_fast.template operator()<4, 3>();  return; }
+        else if (heads_local == 6)  { launch_fast.template operator()<4, 6>();  return; }
+        else if (heads_local == 12) { launch_fast.template operator()<4, 12>(); return; }
     }
 
-    // Safe 0-spill fallback for arbitrary T > 2 or arbitrary heads_local
-    sybila_gdp_k::gdp_fused_rmsnorm_oproj_generic_kernel
-        <<<dim3(num_tokens, (hidden_size + 3) / 4), dim3(256), 0, stream>>>(
-            core_u16, qkvz_u16, in_proj_rows, z_col_offset,
-            norm_u16, proj_u4, out_u16, heads_local, hidden_size, eps);
+    // Safe 0-spill fallback for arbitrary T > 4 or arbitrary heads_local
+    if (num_tokens == 1) {
+        sybila_gdp_k::gdp_fused_rmsnorm_oproj_generic_kernel<true>
+            <<<dim3(1, (hidden_size + 3) / 4), dim3(256), 0, stream>>>(
+                core_u16, qkvz_u16, in_proj_rows, z_col_offset,
+                norm_u16, proj_u4, out_u16, heads_local, hidden_size, eps);
+    } else {
+        sybila_gdp_k::gdp_fused_rmsnorm_oproj_generic_kernel<false>
+            <<<dim3(num_tokens, (hidden_size + 3) / 4), dim3(256), 0, stream>>>(
+                core_u16, qkvz_u16, in_proj_rows, z_col_offset,
+                norm_u16, proj_u4, out_u16, heads_local, hidden_size, eps);
+    }
 }
 
 } // namespace sybila::kernels::cdna

@@ -3362,8 +3362,31 @@ def collect_all_mono_kernels() -> list[tuple]:
             80, 128, 0, 80, False,
         ))
 
-    assert len(specs) == 124, (
-        f"Expected 124 gfx90a AMDGCN kernels (44 v20 + 50 v21 + 24 v22 + 6 prefill MoE), got {len(specs)}"
+    # 11. Wave C2 Universal Runtime-(M,N,K,stride) BF16 Decode MFMA (12) + Qwen4 FP8 / NemoChonk MXFP4 MoE (4)
+    from emit_bf16_dyn_c2 import collect_bf16_dyn_c2_specs
+    from emit_qwen4_moe_fp8_c2 import emit_all_qwen4_moe_fp8_c2
+    from emit_nc_moe_mxfp4_c2 import emit_all_nc_moe_mxfp4_c2
+
+    specs.extend(collect_bf16_dyn_c2_specs())
+
+    q4_limits = {
+        "q4_moe_fp8_g1_swiglu_h2048_kp": (56, 56, 0, 64),
+        "q4_moe_fp8_g2_reduce_h2048_kp": (64, 56, 0, 72),
+    }
+    for stem, asm_src in emit_all_qwen4_moe_fp8_c2():
+        ksz, mv, ma, ms = q4_limits[stem]
+        specs.append((stem, asm_src, ksz, mv, ma, ms))
+
+    nc_limits = {
+        "nc_moe_mxfp4_w1_relu2_k768_kp":  (64, 56, 0, 64),
+        "nc_moe_mxfp4_w2_reduce_n768_kp": (64, 56, 0, 72),
+    }
+    for stem, asm_src in emit_all_nc_moe_mxfp4_c2():
+        ksz, mv, ma, ms = nc_limits[stem]
+        specs.append((stem, asm_src, ksz, mv, ma, ms))
+
+    assert len(specs) == 140, (
+        f"Expected 140 gfx90a AMDGCN kernels (44 v20 + 50 v21 + 24 v22 + 6 prefill MoE + 16 Wave C2), got {len(specs)}"
     )
     return specs
 

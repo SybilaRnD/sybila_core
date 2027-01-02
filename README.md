@@ -18,9 +18,9 @@ Originally brought up and silicon-verified on **4× AMD Instinct MI250 (`8× gfx
 - **3-Tier Multi-Rack Kernel Dispatch (`SYBILA_KERNEL_BACKEND=auto|gfx90a|cdna|generic`, 154 ops across 13 domains):**
   - `src/kernels/generic/` — portable Wave32/Wave64 pure-HIP baseline (boots on any AMD GPU).
   - `src/kernels/arch/cdna/` — proto-CDNA Wave64 + MFMA accelerated tier (`gfx90a` / `gfx942` / `gfx950`).
-  - `src/kernels/arch/gfx90a/` — 124 hand-tuned AMDGCN `.s` → `.hsaco` microkernels + 4-wave split-K MXFP8/MXFP4 & deduplicated `EP=8` MoE kernels (**0 VGPR/SGPR spills, 0 B scratch**).
+  - `src/kernels/arch/gfx90a/` — 140 hand-tuned AMDGCN `.s` → `.hsaco` microkernels (100% `asm_gen/` byte-exact verified) + runtime-shape BF16/FP8/MXFP4 decode & deduplicated `EP=8` MoE kernels (**0 VGPR/SGPR spills, 0 B scratch**).
 - **Strict Numerical Hygiene:** Built without `-ffast-math`, `-fgpu-flush-denormals-to-zero`, or `:xnack-`; exact IEEE-754 RNE and FP32 xGMI AllReduce accumulation across 8 GCDs.
-- **Topology-Agnostic Parallelism (`DP × PP × TP × EP`):** Single-process UVA P2P xGMI collectives (`TP=1/2/4/8 × PP=1/2/4/8`), zero-All-to-All `TP+EP`, plus **wait-free `Attn-DP + MoE-EP` UVA P2P All-to-All** (zero RCCL, 100% `hipGraph`-capturable, portable `dsv41-dp8-ep8` / `dsv41-dp4-tp2-ep8` / `nemochonk-dp4-ep4` profiles), native `EP=8` deduplicated MXFP4 MoE (**1.68×–4.26× faster** on `inter_local=2304`), and VRAM-aware preset auto-adaptation (64 GiB MI250 → 192+ GiB MI300X/MI350X).
+- **Topology-Agnostic Parallelism (`DP × PP × TP × EP`):** Single-process UVA P2P xGMI collectives (`TP=1/2/4/8 × PP=1/2/4/8`, overlapped multi-buffered pipelined RS+AG reaching **132 GB/s uni / 264 GB/s bi** — **1.97×–38.6× faster than RCCL**, plus automatic zero-copy Host-Staged PCIe fallback on non-P2P racks), zero-All-to-All `TP+EP`, plus **wait-free `Attn-DP + MoE-EP` UVA P2P All-to-All** (zero RCCL, 100% `hipGraph`-capturable, portable `dsv41-dp8-ep8` / `dsv41-dp4-tp2-ep8` / `nemochonk-dp4-ep4` profiles), native `EP=8` deduplicated MXFP4 MoE (**1.68×–4.26× faster** on `inter_local=2304`), and VRAM-aware preset auto-adaptation (64 GiB MI250 → 192+ GiB MI300X/MI350X).
 - **Unified Multi-Model Engine (`IModelArch`):**
   - **DeepSeek-V4.1-Flash (763B MoE):** MLA-Sparse attention (4 shared KV sources, 1M context), 384 MXFP4 routed experts, 4-stream mHC Sinkhorn residual highway, 3-layer DSpark speculative decoding + Rank-256 Markov head, zero-copy `mmap` Engram host tables.
   - **NemoChonk-Nano-95B-A7B:** Hybrid 3-Householder GDP + DSA NoPE Sparse MQA + 512 MXFP4 MoE, FP8 KV/Indexer, MTP-3, Pixtral vision.
@@ -79,7 +79,7 @@ sybila_core/
 │       ├── core/            # early_rocm_env (.init_array[0]), arch_traits, IEEE-safe math
 │       ├── generic/         # Portable Wave32/Wave64 pure-HIP baseline
 │       ├── arch/cdna/       # Proto-CDNA Wave64 + MFMA kernels
-│       ├── arch/gfx90a/     # MI250 HIP accelerators + 124 .s kernels + offline asm_gen/
+│       ├── arch/gfx90a/     # MI250 HIP accelerators + 140 .s kernels + offline asm_gen/
 │       └── runtime/         # Self-contained .hsaco loader
 ├── profiles/                # Portable JSON inference, TP+EP, DP+EP & gateway profiles
 ├── tests/                   # 4,398 CPU checks (10 suites) + 1,562 3-tier GPU checks (6 suites)
@@ -107,7 +107,7 @@ cmake -S . -B build \
 cmake --build build -j"$(nproc)"
 ```
 
-All 124 `gfx90a` `.s` assembly kernels are assembled into `build/hsaco/gfx90a/` automatically by CMake without Python.
+All 140 `gfx90a` `.s` assembly kernels are assembled into `build/hsaco/gfx90a/` automatically by CMake without Python.
 
 ### Verification Suite
 

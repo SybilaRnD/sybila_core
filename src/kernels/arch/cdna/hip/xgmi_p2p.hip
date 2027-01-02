@@ -25,6 +25,7 @@
 #include "sybila/ops.h"
 #include "sybila/types.hpp"
 #include "kernels/core/arch_traits.cuh"
+#include "kernels/core/cdna_intrinsics.cuh"
 #include "kernels/core/math_safe.cuh"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -140,22 +141,34 @@ __device__ __forceinline__ void wave_drain_vmcnt() {
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 }
 
-__device__ __forceinline__ void xgmi_signal_uc64(uint64_t* peer_flag, uint64_t seq) {
+constexpr uint32_t kLtHostStaged = 8u;
+
+__device__ __forceinline__ void xgmi_signal_uc64(uint64_t* peer_flag, uint64_t seq, bool host_staged = false) {
 #if defined(__gfx942__) || defined(__gfx950__)
+    (void)host_staged;
     __hip_atomic_store(peer_flag, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
-    asm volatile("" ::: "memory");
-    __hip_atomic_store(peer_flag, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    if (host_staged) {
+        __hip_atomic_store(peer_flag, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else {
+        asm volatile("" ::: "memory");
+        __hip_atomic_store(peer_flag, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
 #endif
 }
 
-// Quiet s_sleep 1 spin-wait with 0-cycle fast path + multi-XCD ACQUIRE fence on gfx942/950
-__device__ __forceinline__ void xgmi_wait_ge_uc64(const uint64_t* flag, uint64_t target) {
+// Quiet s_sleep 1 spin-wait with 0-cycle fast path + system ACQUIRE fence on gfx942/950 or host-staged PCIe
+__device__ __forceinline__ void xgmi_wait_ge_uc64(const uint64_t* flag, uint64_t target, bool host_staged = false) {
     if (__hip_atomic_load(flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) >= target) {
 #if defined(__gfx942__) || defined(__gfx950__)
+        (void)host_staged;
         __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
-        asm volatile("" ::: "memory");
+        if (host_staged) {
+            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        } else {
+            asm volatile("" ::: "memory");
+        }
 #endif
         return;
     }
@@ -167,12 +180,16 @@ __device__ __forceinline__ void xgmi_wait_ge_uc64(const uint64_t* flag, uint64_t
 #if defined(__gfx942__) || defined(__gfx950__)
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
-    asm volatile("" ::: "memory");
+    if (host_staged) {
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else {
+        asm volatile("" ::: "memory");
+    }
 #endif
 }
 
-__device__ __forceinline__ void xgmi_wait_ge_sleep64(const uint64_t* flag, uint64_t target) {
-    xgmi_wait_ge_uc64(flag, target);
+__device__ __forceinline__ void xgmi_wait_ge_sleep64(const uint64_t* flag, uint64_t target, bool host_staged = false) {
+    xgmi_wait_ge_uc64(flag, target, host_staged);
 }
 
 // ONLY for Hop 0 of standalone sybila_xgmi_barrier (1x buffer_wbl2 on release)
@@ -258,21 +275,12 @@ __device__ __forceinline__ void load_bf16_12_glc(const uint16_t* __restrict__ sr
 }
 
 // ============================================================================
-// Wave64 & Block Reductions (100% deterministic!)
+// Wave64 & Block Reductions (100% deterministic, 1-cycle symmetric DPP!)
 // ============================================================================
 __device__ __forceinline__ float warp_sum_f32(float v) {
-    uint32_t vi = __builtin_bit_cast(uint32_t, v);
-    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(vi, 0xB1, 0xF, 0xF, true));
-    vi = __builtin_bit_cast(uint32_t, v);
-    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(vi, 0x4E, 0xF, 0xF, true));
-    vi = __builtin_bit_cast(uint32_t, v);
-    v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(vi, (4 << 10) | 0x1F));
-    vi = __builtin_bit_cast(uint32_t, v);
-    v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(vi, (8 << 10) | 0x1F));
-    vi = __builtin_bit_cast(uint32_t, v);
-    v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(vi, (16 << 10) | 0x1F));
-    v += __shfl_xor(v, 32);
-    return v;
+    // 1-cycle symmetric DPP (0x0B1/0x04E/0x141/0x140) + v_readlane_b32:
+    // 0 LDS ds_swizzle/ds_bpermute round-trips, 0-ULP bit-exact binary tree!
+    return sybila::kernels::cdna_core::wave64_sum_dpp(v);
 }
 
 __device__ __forceinline__ float sum6_deterministic(const float s[6]) {
@@ -359,6 +367,7 @@ static inline uint32_t host_lt_mask(const SybilaXgmiPeers* peers) {
     if (peers->rank < peers->peer1) m |= 1u;
     if (peers->rank < peers->peer2) m |= 2u;
     if (peers->rank < peers->peer3) m |= 4u;
+    if (sybila::xgmi_topo_is_host_staged(peers->topo_mode)) m |= kLtHostStaged;
     return m;
 }
 
@@ -382,6 +391,7 @@ struct ResolvedXgmiTopo {
     bool    use_tree4         = false;
     bool    is_tree4_hub      = false;
     bool    is_full_mesh      = false;
+    bool    is_host_staged    = false;
     bool    cube_coord_ok     = false;
     int32_t cube_coord        = 0;
     int32_t max_ranks_per_gpu = 1;
@@ -520,10 +530,38 @@ static inline ResolvedXgmiTopo host_resolve_topo(const SybilaXgmiPeers* peers) {
     const int32_t p2 = (tp >= 4) ? peers->peer2 : r;
     const int32_t p3 = (tp >= 8) ? peers->peer3 : r;
 
-    const int32_t base_mode = peers->topo_mode & sybila::kXgmiTopoMask;
+    const int32_t base_mode      = sybila::xgmi_topo_base_mode(peers->topo_mode);
+    const bool    is_host_staged = sybila::xgmi_topo_is_host_staged(peers->topo_mode);
+    out.is_host_staged = is_host_staged;
+
+    // Fastpath #1 (O(1), 0 mutex, 0 HIP/KFD calls!):
+    // When GpuContext pre-resolved topo_mode with kXgmiTopoHasCubeCoord, all devices are distinct
+    // (max_ranks_per_gpu == 1) and the exact topology + cube coord are encoded in peers->topo_mode!
     if ((peers->topo_mode & sybila::kXgmiTopoHasCubeCoord) != 0) {
         out.cube_coord_ok = true;
         out.cube_coord    = (peers->topo_mode >> sybila::kXgmiTopoCoordShift) & sybila::kXgmiTopoCoordMask;
+        const int env_tree = host_env_direct_tree();
+        if (base_mode != sybila::kXgmiTopoAuto &&
+            base_mode != sybila::kXgmiTopoForceTree4 &&
+            !(env_tree == 1 && tp == 4 &&
+              base_mode != sybila::kXgmiTopoTree4Hub &&
+              base_mode != sybila::kXgmiTopoTree4Leaf)) {
+            out.max_ranks_per_gpu = 1;
+            if (is_host_staged || base_mode == sybila::kXgmiTopoButterfly || env_tree == 0) {
+                out.use_tree4    = false;
+                out.is_full_mesh = false;
+            } else if (tp == 4 && base_mode == sybila::kXgmiTopoTree4Hub) {
+                out.use_tree4    = true;
+                out.is_tree4_hub = true;
+            } else if (tp == 4 && base_mode == sybila::kXgmiTopoTree4Leaf) {
+                out.use_tree4    = true;
+                out.is_tree4_hub = false;
+            } else if (base_mode == sybila::kXgmiTopoFullMesh) {
+                out.use_tree4    = false;
+                out.is_full_mesh = (tp >= 4);
+            }
+            return out;
+        }
     } else if (tp == 2) {
         out.cube_coord_ok = true;
         out.cube_coord    = (r < p1) ? 0 : 1;
@@ -542,7 +580,8 @@ static inline ResolvedXgmiTopo host_resolve_topo(const SybilaXgmiPeers* peers) {
         }
     }
 
-    // Multi-entry cache (16 slots, PP-safe!) for device uniqueness + auto Tree4/FullMesh detection
+    // Fastpath #2: lock-free thread_local 4-entry cache in front of global 16-slot cache
+    // (eliminates cross-rank std::mutex contention even when callers omit kXgmiTopoHasCubeCoord!)
     struct TopoCacheSlot {
         const void* b0_0;
         const void* b0_last;
@@ -555,14 +594,19 @@ static inline ResolvedXgmiTopo host_resolve_topo(const SybilaXgmiPeers* peers) {
         uint8_t     auto_is_hub;
         uint8_t     forced_is_hub;
         uint8_t     auto_full_mesh;
+        uint8_t     host_staged;
     };
-    static constexpr int kSlots = 16;
-    static std::mutex    g_mu;
-    static TopoCacheSlot g_slots[kSlots] = {};
-    static int           g_next = 0;
+    static constexpr int kTlsSlots = 4;
+    static constexpr int kSlots    = 16;
+    thread_local TopoCacheSlot t_slots[kTlsSlots] = {};
+    thread_local int           t_next             = 0;
+    static std::mutex          g_mu;
+    static TopoCacheSlot       g_slots[kSlots]    = {};
+    static int                 g_next             = 0;
 
-    const void* k_b0 = peers->b0[0];
-    const void* k_bl = (tp > 0 && tp <= 8) ? peers->b0[tp - 1] : nullptr;
+    const void*   k_b0 = peers->b0[0];
+    const void*   k_bl = (tp > 0 && tp <= 8) ? peers->b0[tp - 1] : nullptr;
+    const uint8_t k_hs = is_host_staged ? 1u : 0u;
 
     int32_t cached_max_per_gpu = 1;
     bool cached_auto_tree4 = false, cached_auto_hub = false;
@@ -570,17 +614,35 @@ static inline ResolvedXgmiTopo host_resolve_topo(const SybilaXgmiPeers* peers) {
     bool cached_full_mesh  = false;
     bool hit = false;
 
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        for (int i = 0; i < kSlots; ++i) {
-            const auto& s = g_slots[i];
+    if (k_b0 != nullptr) {
+        for (int i = 0; i < kTlsSlots; ++i) {
+            const auto& s = t_slots[i];
             if (s.tp == tp && s.rank == r && s.p1 == p1 && s.p2 == p2 &&
-                s.b0_0 == k_b0 && s.b0_last == k_bl && k_b0 != nullptr) {
+                s.b0_0 == k_b0 && s.b0_last == k_bl && s.host_staged == k_hs) {
                 cached_max_per_gpu = s.max_ranks_per_gpu;
                 cached_auto_tree4  = (s.auto_tree4 != 0);
                 cached_auto_hub    = (s.auto_is_hub != 0);
                 cached_forced_hub  = (s.forced_is_hub != 0);
                 cached_full_mesh   = (s.auto_full_mesh != 0);
+                hit = true;
+                break;
+            }
+        }
+    }
+
+    if (!hit && k_b0 != nullptr) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (int i = 0; i < kSlots; ++i) {
+            const auto& s = g_slots[i];
+            if (s.tp == tp && s.rank == r && s.p1 == p1 && s.p2 == p2 &&
+                s.b0_0 == k_b0 && s.b0_last == k_bl && s.host_staged == k_hs) {
+                cached_max_per_gpu = s.max_ranks_per_gpu;
+                cached_auto_tree4  = (s.auto_tree4 != 0);
+                cached_auto_hub    = (s.auto_is_hub != 0);
+                cached_forced_hub  = (s.forced_is_hub != 0);
+                cached_full_mesh   = (s.auto_full_mesh != 0);
+                t_slots[t_next]    = s;
+                t_next             = (t_next + 1) % kTlsSlots;
                 hit = true;
                 break;
             }
@@ -605,7 +667,7 @@ static inline ResolvedXgmiTopo host_resolve_topo(const SybilaXgmiPeers* peers) {
                 for (int j = 0; j < tp; ++j) if (devs[j] == devs[i]) ++cnt;
                 if (cnt > cached_max_per_gpu) cached_max_per_gpu = cnt;
             }
-            if (cached_max_per_gpu == 1 && tp == 4) {
+            if (!is_host_staged && cached_max_per_gpu == 1 && tp == 4) {
                 const int other = 6 - r - p1 - p2;
                 if (other >= 0 && other < 4 && other != r && other != p1 && other != p2) {
                     bool d_mine = false, d_sib = false;
@@ -624,7 +686,6 @@ static inline ResolvedXgmiTopo host_resolve_topo(const SybilaXgmiPeers* peers) {
                         cached_auto_hub   = false;
                         cached_forced_hub = (r == 0 || p2 == 0);
                     }
-                    // Check 4-GPU full mesh
                     bool fm = true;
                     for (int i = 0; i < 4 && fm; ++i) {
                         for (int j = i + 1; j < 4; ++j) {
@@ -635,7 +696,7 @@ static inline ResolvedXgmiTopo host_resolve_topo(const SybilaXgmiPeers* peers) {
                     }
                     cached_full_mesh = fm;
                 }
-            } else if (cached_max_per_gpu == 1 && tp == 8 && base_mode == sybila::kXgmiTopoAuto) {
+            } else if (!is_host_staged && cached_max_per_gpu == 1 && tp == 8 && base_mode == sybila::kXgmiTopoAuto) {
                 bool fm = true;
                 for (int i = 0; i < 8 && fm; ++i) {
                     for (int j = i + 1; j < 8; ++j) {
@@ -647,21 +708,25 @@ static inline ResolvedXgmiTopo host_resolve_topo(const SybilaXgmiPeers* peers) {
                 cached_full_mesh = fm;
             }
         }
-        std::lock_guard<std::mutex> lk(g_mu);
-        g_slots[g_next] = TopoCacheSlot{
+        const TopoCacheSlot entry{
             k_b0, k_bl, tp, r, p1, p2, cached_max_per_gpu,
             uint8_t(cached_auto_tree4 ? 1 : 0),
             uint8_t(cached_auto_hub ? 1 : 0),
             uint8_t(cached_forced_hub ? 1 : 0),
-            uint8_t(cached_full_mesh ? 1 : 0)
+            uint8_t(cached_full_mesh ? 1 : 0),
+            k_hs
         };
+        t_slots[t_next] = entry;
+        t_next          = (t_next + 1) % kTlsSlots;
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_slots[g_next] = entry;
         g_next = (g_next + 1) % kSlots;
     }
 
     out.max_ranks_per_gpu = cached_max_per_gpu;
     const int env_tree = host_env_direct_tree();
 
-    if (base_mode == sybila::kXgmiTopoButterfly || env_tree == 0) {
+    if (is_host_staged || base_mode == sybila::kXgmiTopoButterfly || env_tree == 0) {
         out.use_tree4    = false;
         out.is_full_mesh = false;
     } else if (tp == 4 && base_mode == sybila::kXgmiTopoTree4Hub) {
@@ -802,24 +867,27 @@ __device__ __forceinline__ void load_write_ret_factors(
 // ============================================================================
 template <int TP_SIZE>
 __device__ __forceinline__ void xgmi_pf_signal_all_free(
-    uint64_t* p1_flags, uint64_t* p2_flags, uint64_t* p3_flags, uint64_t target
+    uint64_t* p1_flags, uint64_t* p2_flags, uint64_t* p3_flags, uint64_t target,
+    bool host_staged = false
 ) {
-    xgmi_signal_uc64(&p1_flags[kU64PfFree0], target);
-    if constexpr (TP_SIZE >= 4) xgmi_signal_uc64(&p2_flags[kU64PfFree1], target);
-    if constexpr (TP_SIZE >= 8) xgmi_signal_uc64(&p3_flags[kU64PfFree2], target);
+    xgmi_signal_uc64(&p1_flags[kU64PfFree0], target, host_staged);
+    if constexpr (TP_SIZE >= 4) xgmi_signal_uc64(&p2_flags[kU64PfFree1], target, host_staged);
+    if constexpr (TP_SIZE >= 8) xgmi_signal_uc64(&p3_flags[kU64PfFree2], target, host_staged);
 }
 
 template <int TP_SIZE>
-__device__ __forceinline__ void xgmi_pf_wait_all_free(const uint64_t* local_flags, uint64_t target) {
-    xgmi_wait_ge_sleep64(&local_flags[kU64PfFree0], target);
-    if constexpr (TP_SIZE >= 4) xgmi_wait_ge_sleep64(&local_flags[kU64PfFree1], target);
-    if constexpr (TP_SIZE >= 8) xgmi_wait_ge_sleep64(&local_flags[kU64PfFree2], target);
+__device__ __forceinline__ void xgmi_pf_wait_all_free(
+    const uint64_t* local_flags, uint64_t target, bool host_staged = false
+) {
+    xgmi_wait_ge_sleep64(&local_flags[kU64PfFree0], target, host_staged);
+    if constexpr (TP_SIZE >= 4) xgmi_wait_ge_sleep64(&local_flags[kU64PfFree1], target, host_staged);
+    if constexpr (TP_SIZE >= 8) xgmi_wait_ge_sleep64(&local_flags[kU64PfFree2], target, host_staged);
 }
 
 template <int TP_SIZE>
 __device__ __forceinline__ void xgmi_pf_entry_barrier(
     uint64_t* local_flags, uint64_t* p1_flags, uint64_t* p2_flags, uint64_t* p3_flags,
-    uint64_t seq, uint32_t num_ctas
+    uint64_t seq, uint32_t num_ctas, bool host_staged = false
 ) {
     const uint64_t wake_target = seq * 8ULL + 0ULL;
     if (threadIdx.x == 0) {
@@ -828,8 +896,8 @@ __device__ __forceinline__ void xgmi_pf_entry_barrier(
         if (arr == num_ctas) {
             __hip_atomic_store(u32_ptr(local_flags, kU64PfArr), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             const uint64_t enter_val = seq * 2ULL - 1ULL;
-            xgmi_pf_signal_all_free<TP_SIZE>(p1_flags, p2_flags, p3_flags, enter_val);
-            xgmi_pf_wait_all_free<TP_SIZE>(local_flags, enter_val);
+            xgmi_pf_signal_all_free<TP_SIZE>(p1_flags, p2_flags, p3_flags, enter_val, host_staged);
+            xgmi_pf_wait_all_free<TP_SIZE>(local_flags, enter_val, host_staged);
             __hip_atomic_store(&local_flags[kU64PfWake], wake_target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         } else {
             while (__hip_atomic_load(&local_flags[kU64PfWake], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < wake_target) {
@@ -843,7 +911,7 @@ __device__ __forceinline__ void xgmi_pf_entry_barrier(
 
 __device__ __forceinline__ void xgmi_pf_hop_barrier(
     uint64_t* local_flags, uint64_t* peer_flags, int u64_data_off,
-    uint64_t seq, uint64_t phase_idx, uint32_t num_ctas
+    uint64_t seq, uint64_t phase_idx, uint32_t num_ctas, bool host_staged = false
 ) {
     wave_drain_vmcnt();
     __syncthreads();
@@ -853,8 +921,8 @@ __device__ __forceinline__ void xgmi_pf_hop_barrier(
                                               __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
         if (arr == num_ctas) {
             __hip_atomic_store(u32_ptr(local_flags, kU64PfArr), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            xgmi_signal_uc64(&peer_flags[u64_data_off], seq);
-            xgmi_wait_ge_uc64(&local_flags[u64_data_off], seq);
+            xgmi_signal_uc64(&peer_flags[u64_data_off], seq, host_staged);
+            xgmi_wait_ge_uc64(&local_flags[u64_data_off], seq, host_staged);
             __hip_atomic_store(&local_flags[kU64PfWake], wake_target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         } else {
             while (__hip_atomic_load(&local_flags[kU64PfWake], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < wake_target) {
@@ -1004,7 +1072,7 @@ __device__ __forceinline__ void xgmi_pf_signal_then_wait_diff(
 template <int TP_SIZE>
 __device__ __forceinline__ void xgmi_pf_exit_barrier(
     uint64_t* local_flags, uint64_t* p1_flags, uint64_t* p2_flags, uint64_t* p3_flags,
-    uint64_t* seq_counter_dev, uint64_t seq, uint32_t num_ctas
+    uint64_t* seq_counter_dev, uint64_t seq, uint32_t num_ctas, bool host_staged = false
 ) {
     wave_drain_vmcnt();
     __syncthreads();
@@ -1014,8 +1082,8 @@ __device__ __forceinline__ void xgmi_pf_exit_barrier(
         if (arr == num_ctas) {
             __hip_atomic_store(u32_ptr(local_flags, kU64PfArr), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             const uint64_t exit_val = seq * 2ULL;
-            xgmi_pf_signal_all_free<TP_SIZE>(p1_flags, p2_flags, p3_flags, exit_val);
-            xgmi_pf_wait_all_free<TP_SIZE>(local_flags, exit_val);
+            xgmi_pf_signal_all_free<TP_SIZE>(p1_flags, p2_flags, p3_flags, exit_val, host_staged);
+            xgmi_pf_wait_all_free<TP_SIZE>(local_flags, exit_val, host_staged);
             __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             if (seq_counter_dev != nullptr) {
                 __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -1035,28 +1103,34 @@ void xgmi_barrier_kernel(
     uint64_t* __restrict__ local_flags,
     uint64_t* __restrict__ p1_flags,
     uint64_t* __restrict__ p2_flags,
-    uint64_t* __restrict__ p3_flags
+    uint64_t* __restrict__ p3_flags,
+    int32_t                host_staged_i
 ) {
     if (threadIdx.x != 0) return;
 
+    const bool hs = (host_staged_i != 0);
     const uint64_t seq =
         __hip_atomic_load(&local_flags[kU64BarSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
 
     wave_drain_vmcnt();
     xgmi_signal_sys_rel64(&p1_flags[kU64Bar0], seq);
-    xgmi_wait_ge_uc64(&local_flags[kU64Bar0], seq);
+    xgmi_wait_ge_uc64(&local_flags[kU64Bar0], seq, hs);
 
     if constexpr (TP_SIZE >= 4) {
-        xgmi_signal_uc64(&p2_flags[kU64Bar1], seq);
-        xgmi_wait_ge_uc64(&local_flags[kU64Bar1], seq);
+        xgmi_signal_uc64(&p2_flags[kU64Bar1], seq, hs);
+        xgmi_wait_ge_uc64(&local_flags[kU64Bar1], seq, hs);
     }
     if constexpr (TP_SIZE >= 8) {
-        xgmi_signal_uc64(&p3_flags[kU64Bar2], seq);
-        xgmi_wait_ge_uc64(&local_flags[kU64Bar2], seq);
+        xgmi_signal_uc64(&p3_flags[kU64Bar2], seq, hs);
+        xgmi_wait_ge_uc64(&local_flags[kU64Bar2], seq, hs);
     }
 
 #if defined(__gfx90a__)
-    asm volatile("buffer_wbinvl1_vol\n\ts_waitcnt vmcnt(0)" ::: "memory");
+    if (hs) {
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else {
+        asm volatile("buffer_wbinvl1_vol\n\ts_waitcnt vmcnt(0)" ::: "memory");
+    }
 #else
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 #endif
@@ -1082,6 +1156,259 @@ void allreduce_tp1_generic_kernel(
     out_bf16[idx] = f32_to_bf16_rne(v);
 }
 
+__device__ __forceinline__ uint4 add_extra_after_u4(uint4 ar_u4, uint4 ex_u4) {
+    float a[8], e[8];
+    unpack_u4_bf16_to_f32(ar_u4, a);
+    unpack_u4_bf16_to_f32(ex_u4, e);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) a[i] += e[i];
+    return pack_f32_to_u4_bf16(a);
+}
+
+// ============================================================================
+// 2a. Ultra-Low-Latency Flat 1-RTT TP=2 Ring AllReduce (4 KB .. < 1 MiB)
+//     - Uniform scalar seq load -> ONLY 2 __syncthreads() total (0 LDS broadcast!)
+//     - Register-resident (0 reloads of partial_in!), <= 48 VGPRs, 0 spills!
+//     - SINGLE_CTA=true for <= 16 KB (4 KB / 10 KB / 16 KB): 0 kU64LocalDone atomic
+//       + overlapped kU64GlobalSeq store hidden behind reduce & out_bf16 write!
+//     - 128B-isolated per-CTA flags (bid*16 for <=12 CTAs) inside [0..191]!
+//     - Works on ANY (T, dim) shape (both T=8x5120 and T=1x40960 hit 1-RTT!)
+// ============================================================================
+template <bool SINGLE_CTA, int PASSES, bool BF16_HOP0>
+__global__ __launch_bounds__(256)
+void xgmi_ar_tp2_flat_ring_reg_kernel(
+    float* __restrict__ local_b0, float* __restrict__ p1_b0,
+    uint64_t* __restrict__ local_flags, uint64_t* __restrict__ p1_flags,
+    uint64_t* __restrict__ seq_counter_dev, uint32_t lt_mask,
+    int64_t ring_slot_floats, int64_t total_u4,
+    const void* __restrict__ partial_in, int32_t in_is_f32,
+    const uint16_t* __restrict__ extra_bf16, int32_t extra_before_ar,
+    uint4* __restrict__ out_bf16
+) {
+    const int bid = SINGLE_CTA ? 0 : int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const bool hs  = (lt_mask & kLtHostStaged) != 0u;
+    const bool lt1 = (lt_mask & 1u) != 0u;
+
+    // Uniform scalar load across all waves -> eliminates barrier #1 completely!
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const int64_t ring_base_f = int64_t(seq & 7ULL) * ring_slot_floats;
+    const int64_t cta_u4_base = SINGLE_CTA ? 0LL : (int64_t(bid) * int64_t(PASSES * 256));
+
+    uint4 raw_bf16[PASSES];
+    float v[BF16_HOP0 ? 1 : PASSES][8];
+    (void)raw_bf16;
+    (void)v;
+
+    if constexpr (BF16_HOP0) {
+        const uint4* src_u4 = reinterpret_cast<const uint4*>(partial_in);
+        uint4*       dst_u4 = reinterpret_cast<uint4*>(p1_b0 + ring_base_f);
+        #pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            const int64_t idx8 = cta_u4_base + int64_t(p * 256 + tid);
+            if (idx8 < total_u4) {
+                raw_bf16[p] = src_u4[idx8];
+                glc_slc_store_u4(&dst_u4[idx8], raw_bf16[p]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            const int64_t idx8 = cta_u4_base + int64_t(p * 256 + tid);
+            if (idx8 < total_u4) {
+                load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, 0LL, idx8, v[p]);
+                store_f32_8_uc(p1_b0, ring_base_f, idx8, v[p]);
+            }
+        }
+    }
+
+    wave_drain_vmcnt();
+    __syncthreads();
+    const int fslot = SINGLE_CTA ? 0 : ((gridDim.x <= 12u) ? (bid << 4) : (bid << 3));
+    if (tid == 0) {
+        xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs);
+        xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs);
+    }
+    __syncthreads();
+
+    if constexpr (SINGLE_CTA) {
+        if (tid == 0) {
+            __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+
+    const bool extra_after = (!extra_before_ar && extra_bf16 != nullptr);
+    const uint4* ex_u4     = reinterpret_cast<const uint4*>(extra_bf16);
+
+    if constexpr (BF16_HOP0) {
+        const uint4* peer_u4 = reinterpret_cast<const uint4*>(local_b0 + ring_base_f);
+        uint4 p_reg[PASSES];
+        #pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            const int64_t idx8 = cta_u4_base + int64_t(p * 256 + tid);
+            if (idx8 < total_u4) p_reg[p] = glc_load_u4(&peer_u4[idx8]);
+        }
+        #pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            const int64_t idx8 = cta_u4_base + int64_t(p * 256 + tid);
+            if (idx8 < total_u4) {
+                float mv[8], pv[8];
+                unpack_u4_bf16_to_f32(raw_bf16[p], mv);
+                unpack_u4_bf16_to_f32(p_reg[p], pv);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) mv[i] = det_add(mv[i], pv[i], lt1);
+                uint4 ar_u4 = pack_f32_to_u4_bf16(mv);
+                if (extra_after) ar_u4 = add_extra_after_u4(ar_u4, ex_u4[idx8]);
+                out_bf16[idx8] = ar_u4;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            const int64_t idx8 = cta_u4_base + int64_t(p * 256 + tid);
+            if (idx8 < total_u4) {
+                float pv[8];
+                load_f32_8_glc(local_b0, ring_base_f, idx8, pv);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) v[p][i] = det_add(v[p][i], pv[i], lt1);
+                uint4 ar_u4 = pack_f32_to_u4_bf16(v[p]);
+                if (extra_after) ar_u4 = add_extra_after_u4(ar_u4, ex_u4[idx8]);
+                out_bf16[idx8] = ar_u4;
+            }
+        }
+    }
+
+    if constexpr (!SINGLE_CTA) {
+        if (tid == 0) {
+            uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
+                                                   __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+            if (done == static_cast<uint32_t>(gridDim.x)) {
+                __hip_atomic_store(u32_ptr(local_flags, kU64LocalDone), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+    }
+}
+
+template <bool BF16_HOP0>
+__global__ __launch_bounds__(256)
+void xgmi_ar_tp2_flat_ring_stream_kernel(
+    float* __restrict__ local_b0, float* __restrict__ p1_b0,
+    uint64_t* __restrict__ local_flags, uint64_t* __restrict__ p1_flags,
+    uint64_t* __restrict__ seq_counter_dev, uint32_t lt_mask,
+    int64_t ring_slot_floats, int64_t total_u4,
+    const void* __restrict__ partial_in, int32_t in_is_f32,
+    const uint16_t* __restrict__ extra_bf16, int32_t extra_before_ar,
+    uint4* __restrict__ out_bf16
+) {
+    const int bid   = int(blockIdx.x);
+    const int nctas = int(gridDim.x);
+    const int tid   = int(threadIdx.x);
+    const bool hs   = (lt_mask & kLtHostStaged) != 0u;
+    const bool lt1  = (lt_mask & 1u) != 0u;
+
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const int64_t ring_base_f = int64_t(seq & 7ULL) * ring_slot_floats;
+    const int64_t lo8 = (int64_t(bid) * total_u4) / nctas;
+    const int64_t hi8 = (int64_t(bid + 1) * total_u4) / nctas;
+
+    if constexpr (BF16_HOP0) {
+        const uint4* src_u4 = reinterpret_cast<const uint4*>(partial_in);
+        uint4*       dst_u4 = reinterpret_cast<uint4*>(p1_b0 + ring_base_f);
+        int64_t i = lo8 + tid;
+        for (; i + 3 * 256 < hi8; i += 4 * 256) {
+            const uint4 a0 = src_u4[i + 0 * 256];
+            const uint4 a1 = src_u4[i + 1 * 256];
+            const uint4 a2 = src_u4[i + 2 * 256];
+            const uint4 a3 = src_u4[i + 3 * 256];
+            glc_slc_store_u4(&dst_u4[i + 0 * 256], a0);
+            glc_slc_store_u4(&dst_u4[i + 1 * 256], a1);
+            glc_slc_store_u4(&dst_u4[i + 2 * 256], a2);
+            glc_slc_store_u4(&dst_u4[i + 3 * 256], a3);
+        }
+        for (; i < hi8; i += 256) {
+            glc_slc_store_u4(&dst_u4[i], src_u4[i]);
+        }
+    } else {
+        for (int64_t i = lo8 + tid; i < hi8; i += 256) {
+            float v[8];
+            load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, 0LL, i, v);
+            store_f32_8_uc(p1_b0, ring_base_f, i, v);
+        }
+    }
+
+    wave_drain_vmcnt();
+    __syncthreads();
+    const int fslot = (gridDim.x <= 12u) ? (bid << 4) : (bid << 3);
+    if (tid == 0) {
+        xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs);
+        xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs);
+    }
+    __syncthreads();
+
+    const bool extra_after = (!extra_before_ar && extra_bf16 != nullptr);
+    const uint4* ex_u4     = reinterpret_cast<const uint4*>(extra_bf16);
+
+    if constexpr (BF16_HOP0) {
+        const uint4* src_u4  = reinterpret_cast<const uint4*>(partial_in);
+        const uint4* peer_u4 = reinterpret_cast<const uint4*>(local_b0 + ring_base_f);
+        int64_t i = lo8 + tid;
+        for (; i + 256 < hi8; i += 2 * 256) {
+            const uint4 m0 = src_u4[i], m1 = src_u4[i + 256];
+            const uint4 p0 = glc_load_u4(&peer_u4[i]), p1 = glc_load_u4(&peer_u4[i + 256]);
+            float mv0[8], pv0[8], mv1[8], pv1[8];
+            unpack_u4_bf16_to_f32(m0, mv0); unpack_u4_bf16_to_f32(p0, pv0);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) mv0[k] = det_add(mv0[k], pv0[k], lt1);
+            uint4 o0 = pack_f32_to_u4_bf16(mv0);
+            if (extra_after) o0 = add_extra_after_u4(o0, ex_u4[i]);
+            out_bf16[i] = o0;
+
+            unpack_u4_bf16_to_f32(m1, mv1); unpack_u4_bf16_to_f32(p1, pv1);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) mv1[k] = det_add(mv1[k], pv1[k], lt1);
+            uint4 o1 = pack_f32_to_u4_bf16(mv1);
+            if (extra_after) o1 = add_extra_after_u4(o1, ex_u4[i + 256]);
+            out_bf16[i + 256] = o1;
+        }
+        for (; i < hi8; i += 256) {
+            float mv[8], pv[8];
+            unpack_u4_bf16_to_f32(src_u4[i], mv);
+            unpack_u4_bf16_to_f32(glc_load_u4(&peer_u4[i]), pv);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) mv[k] = det_add(mv[k], pv[k], lt1);
+            uint4 o = pack_f32_to_u4_bf16(mv);
+            if (extra_after) o = add_extra_after_u4(o, ex_u4[i]);
+            out_bf16[i] = o;
+        }
+    } else {
+        for (int64_t i = lo8 + tid; i < hi8; i += 256) {
+            float mv[8], pv[8];
+            load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, 0LL, i, mv);
+            load_f32_8_glc(local_b0, ring_base_f, i, pv);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) mv[k] = det_add(mv[k], pv[k], lt1);
+            uint4 o = pack_f32_to_u4_bf16(mv);
+            if (extra_after) o = add_extra_after_u4(o, ex_u4[i]);
+            out_bf16[i] = o;
+        }
+    }
+
+    if (tid == 0) {
+        uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
+                                               __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (done == static_cast<uint32_t>(gridDim.x)) {
+            __hip_atomic_store(u32_ptr(local_flags, kU64LocalDone), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
 // 1-CTA/token Ring AllReduce for dim=768 (64 thr * 12 = 768, lossless BF16_HOP0!)
 template <int TP_SIZE, bool SINGLE_TOK, bool BF16_HOP0>
 __global__ __launch_bounds__(64)
@@ -1096,11 +1423,12 @@ void xgmi_ar_decode_768_kernel(
     const uint16_t* __restrict__ extra_bf16, int32_t extra_before_ar,
     uint16_t* __restrict__ out_bf16
 ) {
-    __shared__ uint64_t s_seq;
-    const int bid  = SINGLE_TOK ? 0 : int(blockIdx.x);
+    const int bid   = SINGLE_TOK ? 0 : int(blockIdx.x);
     const int fslot = SINGLE_TOK ? 0 : cta_flag_slot(bid);
-    const int lane = int(threadIdx.x);
-    if (lane == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const int lane  = int(threadIdx.x);
+    const bool hs   = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
 
     float v[12];
     const int64_t tok_base = int64_t(bid) * 768LL;
@@ -1116,8 +1444,6 @@ void xgmi_ar_decode_768_kernel(
         for (int i = 0; i < 12; ++i) v[i] += ex[i];
     }
 
-    __syncthreads();
-    const uint64_t seq = s_seq;
     const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
 
     if constexpr (BF16_HOP0) {
@@ -1127,9 +1453,8 @@ void xgmi_ar_decode_768_kernel(
         store_f32_12_uc(p1_b0, ring_base, lane, v);
     }
     wave_drain_vmcnt();
-    __syncthreads();
-    if (lane == 0) { xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq); }
-    __syncthreads();
+    if (lane == 0) { xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs); }
+    __builtin_amdgcn_wave_barrier();
     {
         float pv[12];
         if constexpr (BF16_HOP0) {
@@ -1144,9 +1469,8 @@ void xgmi_ar_decode_768_kernel(
     if constexpr (TP_SIZE >= 4) {
         store_f32_12_uc(p2_b1, ring_base, lane, v);
         wave_drain_vmcnt();
-        __syncthreads();
-        if (lane == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq); }
-        __syncthreads();
+        if (lane == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq, hs); }
+        __builtin_amdgcn_wave_barrier();
         float pv[12];
         load_f32_12_glc(local_b1, ring_base, lane, pv);
         const bool lt2 = (lt_mask & 2u) != 0u;
@@ -1156,14 +1480,20 @@ void xgmi_ar_decode_768_kernel(
     if constexpr (TP_SIZE >= 8) {
         store_f32_12_uc(p3_b2, ring_base, lane, v);
         wave_drain_vmcnt();
-        __syncthreads();
-        if (lane == 0) { xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq); }
-        __syncthreads();
+        if (lane == 0) { xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq, hs); }
+        __builtin_amdgcn_wave_barrier();
         float pv[12];
         load_f32_12_glc(local_b2, ring_base, lane, pv);
         const bool lt3 = (lt_mask & 4u) != 0u;
         #pragma unroll
         for (int i = 0; i < 12; ++i) v[i] = det_add(v[i], pv[i], lt3);
+    }
+
+    if constexpr (SINGLE_TOK) {
+        if (lane == 0) {
+            __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
     }
 
     if (!extra_before_ar && extra_bf16 != nullptr) {
@@ -1174,13 +1504,7 @@ void xgmi_ar_decode_768_kernel(
     }
     store_bf16_12(out_bf16 + tok_base, lane, v);
 
-    if constexpr (SINGLE_TOK) {
-        if (lane == 0) {
-            __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-            if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        }
-    } else {
-        __syncthreads();
+    if constexpr (!SINGLE_TOK) {
         if (lane == 0) {
             uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
                                                    __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
@@ -1207,14 +1531,16 @@ void xgmi_ar_decode_vec_kernel(
     const uint16_t* __restrict__ extra_bf16, int32_t extra_before_ar,
     uint4* __restrict__ out_bf16
 ) {
-    __shared__ uint64_t s_seq;
     const int bid   = SINGLE_TOK ? 0 : int(blockIdx.x);
     const int fslot = SINGLE_TOK ? 0 : cta_flag_slot(bid);
     const int tid   = int(threadIdx.x);
     const int dim8  = dim >> 3;
-    if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const bool hs   = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const int64_t tok_base  = int64_t(bid) * dim;
+    const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
 
-    const int64_t tok_base = int64_t(bid) * dim;
     float v[VEC_PASSES][8];
     uint4 raw_bf16[VEC_PASSES];
     #pragma unroll
@@ -1223,31 +1549,24 @@ void xgmi_ar_decode_vec_kernel(
         if (idx8 < dim8) {
             if constexpr (BF16_HOP0) {
                 raw_bf16[p] = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + tok_base)[idx8];
+                glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + ring_base) + idx8, raw_bf16[p]);
             } else {
                 load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, tok_base, idx8, v[p]);
-            }
-        }
-    }
-
-    __syncthreads();
-    const uint64_t seq = s_seq;
-    const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
-
-    #pragma unroll
-    for (int p = 0; p < VEC_PASSES; ++p) {
-        const int idx8 = p * BLOCK_THR + tid;
-        if (idx8 < dim8) {
-            if constexpr (BF16_HOP0) {
-                glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + ring_base) + idx8, raw_bf16[p]);
-                unpack_u4_bf16_to_f32(raw_bf16[p], v[p]);
-            } else {
                 store_f32_8_uc(p1_b0, ring_base, idx8, v[p]);
             }
         }
     }
     wave_drain_vmcnt();
     __syncthreads();
-    if (tid == 0) { xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq); }
+    if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs);
+    if constexpr (BF16_HOP0) {
+        #pragma unroll
+        for (int p = 0; p < VEC_PASSES; ++p) {
+            const int idx8 = p * BLOCK_THR + tid;
+            if (idx8 < dim8) unpack_u4_bf16_to_f32(raw_bf16[p], v[p]);
+        }
+    }
+    if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs);
     __syncthreads();
     {
         const bool lt1 = (lt_mask & 1u) != 0u;
@@ -1274,7 +1593,7 @@ void xgmi_ar_decode_vec_kernel(
         }
         wave_drain_vmcnt();
         __syncthreads();
-        if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq); }
+        if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq, hs); }
         __syncthreads();
         const bool lt2 = (lt_mask & 2u) != 0u;
         #pragma unroll
@@ -1296,7 +1615,7 @@ void xgmi_ar_decode_vec_kernel(
         }
         wave_drain_vmcnt();
         __syncthreads();
-        if (tid == 0) { xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq); }
+        if (tid == 0) { xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq, hs); }
         __syncthreads();
         const bool lt3 = (lt_mask & 4u) != 0u;
         #pragma unroll
@@ -1308,6 +1627,13 @@ void xgmi_ar_decode_vec_kernel(
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) v[p][i] = det_add(v[p][i], pv[i], lt3);
             }
+        }
+    }
+
+    if constexpr (SINGLE_TOK) {
+        if (tid == 0) {
+            __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 
@@ -1326,13 +1652,7 @@ void xgmi_ar_decode_vec_kernel(
         }
     }
 
-    if constexpr (SINGLE_TOK) {
-        if (tid == 0) {
-            __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-            if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        }
-    } else {
-        __syncthreads();
+    if constexpr (!SINGLE_TOK) {
         if (tid == 0) {
             uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
                                                    __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
@@ -1505,7 +1825,7 @@ void xgmi_ar_decode_tree4_vec_kernel(
 
     const int64_t tok_base = int64_t(bid) * dim;
     float v[8];
-    uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
+    [[maybe_unused]] uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
     if (tid < dim8) {
         if constexpr (BF16_HOP0 && !IS_HUB) {
             raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + tok_base)[tid];
@@ -1627,14 +1947,7 @@ __device__ __forceinline__ void xgmi_pf_signal_then_wait_diff2(
     __syncthreads();
 }
 
-__device__ __forceinline__ uint4 add_extra_after_u4(uint4 ar_u4, uint4 ex_u4) {
-    float a[8], e[8];
-    unpack_u4_bf16_to_f32(ar_u4, a);
-    unpack_u4_bf16_to_f32(ex_u4, e);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) a[i] += e[i];
-    return pack_f32_to_u4_bf16(a);
-}
+// remove duplicate add_extra_after_u4 (defined above section 2a)
 
 // Persistent Multi-Chunk 2-Shot RS+AG for TP=2 (with overlapped Phase-C unpack!)
 template <bool BF16_HOP0>
@@ -1657,8 +1970,9 @@ void xgmi_ar_rsag_tp2_kernel(
     if (tid == 0) s_seq0 = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     __syncthreads();
     const uint64_t seq0 = s_seq0;
+    const bool hs       = (lt_mask & kLtHostStaged) != 0u;
 
-    xgmi_pf_entry_barrier<2>(local_flags, p1_flags, local_flags, local_flags, seq0, static_cast<uint32_t>(nctas));
+    xgmi_pf_entry_barrier<2>(local_flags, p1_flags, local_flags, local_flags, seq0, static_cast<uint32_t>(nctas), hs);
 
     const bool lt1         = (lt_mask & 1u) != 0u;
     const bool extra_after = (!extra_before_ar && extra_bf16 != nullptr);
@@ -1728,7 +2042,7 @@ void xgmi_ar_rsag_tp2_kernel(
                 store_f32_8_uc(dst_f, 0, int(i), v);
             }
         }
-        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_rs, 1ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_rs, 1ULL, static_cast<uint32_t>(nctas), hs);
 
         // Phase B (Reduce + AG0): FP32 reduce owned half -> pack BF16 -> write out_bf16 AND p1_b1[slot]!
         if constexpr (BF16_HOP0) {
@@ -1757,7 +2071,7 @@ void xgmi_ar_rsag_tp2_kernel(
                 out_bf16_u4[my_off8 + i] = extra_after ? add_extra_after_u4(ar_u4, ex_u4_all[my_off8 + i]) : ar_u4;
             }
         }
-        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData1, s_ag, 2ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData1, s_ag, 2ULL, static_cast<uint32_t>(nctas), hs);
 
         prev_peer_off8 = peer_off8;
         prev_half8     = half8;
@@ -1778,7 +2092,7 @@ void xgmi_ar_rsag_tp2_kernel(
     }
 
     const uint64_t seq_final = (chunk_idx > 0) ? (seq0 + chunk_idx * 2ULL - 1ULL) : seq0;
-    xgmi_pf_exit_barrier<2>(local_flags, p1_flags, local_flags, local_flags, seq_counter_dev, seq_final, static_cast<uint32_t>(nctas));
+    xgmi_pf_exit_barrier<2>(local_flags, p1_flags, local_flags, local_flags, seq_counter_dev, seq_final, static_cast<uint32_t>(nctas), hs);
 }
 
 // Persistent Multi-Chunk Hypercube RS+AG for TP=4 (2.67x less inter-OAM traffic, 0 local_b0 double-writes!)
@@ -1803,8 +2117,9 @@ void xgmi_ar_rsag_tp4_kernel(
     if (tid == 0) s_seq0 = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     __syncthreads();
     const uint64_t seq0 = s_seq0;
+    const bool hs       = (lt_mask & kLtHostStaged) != 0u;
 
-    xgmi_pf_entry_barrier<4>(local_flags, p1_flags, p2_flags, local_flags, seq0, static_cast<uint32_t>(nctas));
+    xgmi_pf_entry_barrier<4>(local_flags, p1_flags, p2_flags, local_flags, seq0, static_cast<uint32_t>(nctas), hs);
 
     const bool lt1         = (lt_mask & 1u) != 0u;
     const bool lt2         = (lt_mask & 2u) != 0u;
@@ -1852,7 +2167,7 @@ void xgmi_ar_rsag_tp4_kernel(
                 store_f32_8_uc(dst_f, 0, int(i), v);
             }
         }
-        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_rs, 1ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_rs, 1ULL, static_cast<uint32_t>(nctas), hs);
 
         // RS1 (P2): reduce Quad(c0, 1 - c1) [Q elems] -> send FP32 to p2_b1[slot]
         const int64_t p2_q_off = off + int64_t(c0 * 2 + (1 - c1)) * Q;
@@ -1869,7 +2184,7 @@ void xgmi_ar_rsag_tp4_kernel(
             for (int k = 0; k < 8; ++k) mv[k] = det_add(mv[k], pv[k], lt1);
             store_f32_8_uc(pb1_s, 0, int(i), mv);
         }
-        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_rs, 2ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_rs, 2ULL, static_cast<uint32_t>(nctas), hs);
 
         // Reduce + AG1 (P2): complete owned Quad(c0, c1) -> write out_bf16 AND p2_b2_ag1!
         const int64_t my_q_off  = off + int64_t(c0 * 2 + c1) * Q;
@@ -1890,7 +2205,7 @@ void xgmi_ar_rsag_tp4_kernel(
             out_bf16_u4[my_q_off8 + i] = ar_u4;
             glc_slc_store_u4(&pb2_ag1[i], ar_u4);
         }
-        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_ag, 1ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_ag, 1ULL, static_cast<uint32_t>(nctas), hs);
         sybila::kernels::core::cdna_inv_l1();
 
         // AG0 (P1): write P2's reduced Quad(c0, 1 - c1) to out_bf16 AND push contiguous Half(c0) -> p1_b2_ag0!
@@ -1906,7 +2221,7 @@ void xgmi_ar_rsag_tp4_kernel(
             out_bf16_u4[p2_q_off8 + i] = extra_after ? add_extra_after_u4(u_peer, ex_u4_all[p2_q_off8 + i]) : u_peer;
             if (extra_after) out_bf16_u4[my_q_off8 + i] = add_extra_after_u4(u_mine, ex_u4_all[my_q_off8 + i]);
         }
-        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_ag, 2ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_ag, 2ULL, static_cast<uint32_t>(nctas), hs);
 
         // Unpack P1's Half(1 - c0) -> out_bf16
         const int64_t other_h_off8 = other_h_off >> 3;
@@ -1918,7 +2233,7 @@ void xgmi_ar_rsag_tp4_kernel(
     }
 
     const uint64_t seq_final = (chunk_idx > 0) ? (seq0 + chunk_idx * 2ULL - 1ULL) : seq0;
-    xgmi_pf_exit_barrier<4>(local_flags, p1_flags, p2_flags, local_flags, seq_counter_dev, seq_final, static_cast<uint32_t>(nctas));
+    xgmi_pf_exit_barrier<4>(local_flags, p1_flags, p2_flags, local_flags, seq_counter_dev, seq_final, static_cast<uint32_t>(nctas), hs);
 }
 
 // Persistent Multi-Chunk Hypercube / Twisted-Cube RS+AG for TP=8 (3.56x less inter-OAM traffic!)
@@ -1944,8 +2259,9 @@ void xgmi_ar_rsag_tp8_kernel(
     if (tid == 0) s_seq0 = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     __syncthreads();
     const uint64_t seq0 = s_seq0;
+    const bool hs       = (lt_mask & kLtHostStaged) != 0u;
 
-    xgmi_pf_entry_barrier<8>(local_flags, p1_flags, p2_flags, p3_flags, seq0, static_cast<uint32_t>(nctas));
+    xgmi_pf_entry_barrier<8>(local_flags, p1_flags, p2_flags, p3_flags, seq0, static_cast<uint32_t>(nctas), hs);
 
     const bool lt1         = (lt_mask & 1u) != 0u;
     const bool lt2         = (lt_mask & 2u) != 0u;
@@ -2006,7 +2322,7 @@ void xgmi_ar_rsag_tp8_kernel(
                 store_f32_8_uc(dst_f, 0, int(i), v);
             }
         }
-        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_rs, 1ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_rs, 1ULL, static_cast<uint32_t>(nctas), hs);
 
         // RS1 (P2): reduce Quad(c0, 1 - c1) [2E elems] -> send FP32 to p2_b1[slot]
         const int64_t p2_q_off = off + int64_t(c0 * 4 + (1 - c1) * 2) * E;
@@ -2023,7 +2339,7 @@ void xgmi_ar_rsag_tp8_kernel(
             for (int k = 0; k < 8; ++k) mv[k] = det_add(mv[k], p0[k], lt1);
             store_f32_8_uc(pb1_rs1, 0, int(i), mv);
         }
-        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_rs, 2ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_rs, 2ULL, static_cast<uint32_t>(nctas), hs);
 
         // RS2 (P3): reduce Eighth(c0, c1, 1 - c2) [E elems] -> send FP32 to p3_b2[slot]
         const int64_t p3_e_off = off + int64_t(c0 * 4 + c1 * 2 + (1 - c2)) * E;
@@ -2041,7 +2357,7 @@ void xgmi_ar_rsag_tp8_kernel(
             for (int k = 0; k < 8; ++k) mv[k] = det_add(det_add(mv[k], p0[k], lt1), p1[k], lt2);
             store_f32_8_uc(pb2_rs2, 0, int(i), mv);
         }
-        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, s_rs, 3ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, s_rs, 3ULL, static_cast<uint32_t>(nctas), hs);
 
         // Reduce + AG2 (P3): complete owned Eighth(c0, c1, c2) -> write out_bf16 AND p3_b2_ag2!
         const int64_t my_e_off  = off + int64_t(c0 * 4 + c1 * 2 + c2) * E;
@@ -2063,7 +2379,7 @@ void xgmi_ar_rsag_tp8_kernel(
             out_bf16_u4[my_e_off8 + i] = ar_u4;
             glc_slc_store_u4(&pb2_ag2[i], ar_u4);
         }
-        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, s_ag, 1ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, s_ag, 1ULL, static_cast<uint32_t>(nctas), hs);
         sybila::kernels::core::cdna_inv_l1();
 
         // AG1 (P2): unpack P3's Eighth -> out_bf16, push contiguous Quad(c0, c1) -> p2_b1_ag1!
@@ -2077,7 +2393,7 @@ void xgmi_ar_rsag_tp8_kernel(
             glc_slc_store_u4(&pb1_ag1[c2_e8  + i], u_mine);
             glc_slc_store_u4(&pb1_ag1[oc2_e8 + i], u_peer);
         }
-        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_ag, 2ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_ag, 2ULL, static_cast<uint32_t>(nctas), hs);
         sybila::kernels::core::cdna_inv_l1();
 
         // AG0 (P1): unpack P2's Quad -> out_bf16, push contiguous Half(c0) -> p1_b2_ag0!
@@ -2094,7 +2410,7 @@ void xgmi_ar_rsag_tp8_kernel(
             out_bf16_u4[p2_q_off8 + i] = extra_after ? add_extra_after_u4(u_peer, ex_u4_all[p2_q_off8 + i]) : u_peer;
             if (extra_after) out_bf16_u4[my_q_off8 + i] = add_extra_after_u4(u_mine, ex_u4_all[my_q_off8 + i]);
         }
-        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_ag, 3ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_ag, 3ULL, static_cast<uint32_t>(nctas), hs);
 
         // Unpack P1's Half(1 - c0) -> out_bf16
         const int64_t other_h_off8 = other_h_off >> 3;
@@ -2106,7 +2422,7 @@ void xgmi_ar_rsag_tp8_kernel(
     }
 
     const uint64_t seq_final = (chunk_idx > 0) ? (seq0 + chunk_idx * 2ULL - 1ULL) : seq0;
-    xgmi_pf_exit_barrier<8>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq_final, static_cast<uint32_t>(nctas));
+    xgmi_pf_exit_barrier<8>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq_final, static_cast<uint32_t>(nctas), hs);
 }
 
 // Persistent Multi-Chunk Tree4 RS+AG for Asymmetric TP=4 (100% 1-hop weight-15 links! Zero 3-hop traffic!)
@@ -2261,8 +2577,9 @@ void xgmi_ar_prefill_chunked_kernel(
     if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     __syncthreads();
     const uint64_t seq = s_seq;
+    const bool hs      = (lt_mask & kLtHostStaged) != 0u;
 
-    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas), hs);
 
     const float*    pf = static_cast<const float*>(partial_in) + elem_offset;
     const uint16_t* pb = static_cast<const uint16_t*>(partial_in) + elem_offset;
@@ -2293,7 +2610,7 @@ void xgmi_ar_prefill_chunked_kernel(
                 store_f32_8_uc(p1_b0, 0, int(i), v);
             }
         }
-        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas), hs);
 
         if constexpr (TP_SIZE == 2) {
             for (int64_t i = lo8 + tid; i < hi8; i += 256) {
@@ -2318,7 +2635,7 @@ void xgmi_ar_prefill_chunked_kernel(
                 store_f32_8_uc(p2_b1, 0, int(i), v);
                 store_f32_8_uc(local_b0, 0, int(i), v);
             }
-            xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas));
+            xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas), hs);
 
             if constexpr (TP_SIZE == 4) {
                 for (int64_t i = lo8 + tid; i < hi8; i += 256) {
@@ -2341,7 +2658,7 @@ void xgmi_ar_prefill_chunked_kernel(
                     store_f32_8_uc(p3_b2, 0, int(i), a);
                     store_f32_8_uc(local_b1, 0, int(i), a);
                 }
-                xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas));
+                xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas), hs);
 
                 for (int64_t i = lo8 + tid; i < hi8; i += 256) {
                     float a[8], b[8];
@@ -2364,7 +2681,7 @@ void xgmi_ar_prefill_chunked_kernel(
             if (extra_before_ar && eb != nullptr) v += bf16_to_f32(eb[i]);
             __builtin_nontemporal_store(v, &p1_b0[i]);
         }
-        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas), hs);
 
         if constexpr (TP_SIZE == 2) {
             for (int64_t i = lo + tid; i < hi; i += 256) {
@@ -2382,7 +2699,7 @@ void xgmi_ar_prefill_chunked_kernel(
                 __builtin_nontemporal_store(v, &p2_b1[i]);
                 __builtin_nontemporal_store(v, &local_b0[i]);
             }
-            xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas));
+            xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas), hs);
 
             if constexpr (TP_SIZE == 4) {
                 for (int64_t i = lo + tid; i < hi; i += 256) {
@@ -2396,7 +2713,7 @@ void xgmi_ar_prefill_chunked_kernel(
                     __builtin_nontemporal_store(v, &p3_b2[i]);
                     __builtin_nontemporal_store(v, &local_b1[i]);
                 }
-                xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas));
+                xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas), hs);
 
                 for (int64_t i = lo + tid; i < hi; i += 256) {
                     float v = det_add(__builtin_nontemporal_load(&local_b1[i]), __builtin_nontemporal_load(&local_b2[i]), lt3);
@@ -2407,7 +2724,7 @@ void xgmi_ar_prefill_chunked_kernel(
         }
     }
 
-    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas), hs);
 }
 
 // ============================================================================
@@ -2464,7 +2781,7 @@ void xgmi_allgather_vec_u4_kernel(
     const uint4* __restrict__ src_u4,
     uint4*       __restrict__ dst_u4,
     int32_t num_tokens, int32_t C8, int32_t gather_dim,
-    int32_t tok_off, int32_t chunk_toks
+    int32_t tok_off, int32_t chunk_toks, int32_t host_staged_i
 ) {
     // 16-byte header (8x uint16_t = 1 uint4) keeps ALL slice payloads 16B-aligned!
     constexpr int64_t kHdrU4 = 1;
@@ -2473,12 +2790,13 @@ void xgmi_allgather_vec_u4_kernel(
     const int tid   = int(threadIdx.x);
     const int bid   = int(blockIdx.x);
     const int nctas = int(gridDim.x);
+    const bool hs   = (host_staged_i != 0);
 
     if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     __syncthreads();
     const uint64_t seq = s_seq;
 
-    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas), hs);
 
     const int64_t chunk8 = int64_t(chunk_toks) * C8;
     const int64_t lo8    = (int64_t(bid) * chunk8) / nctas;
@@ -2522,7 +2840,7 @@ void xgmi_allgather_vec_u4_kernel(
         for (; i < hi8; i += 256) glc_slc_store_u4(&pb0_u4[i], my_src[i]);
         ag_write_row_u4(dst_u4, my_src, my_rank, TP_SIZE, num_tokens, C8, 1, tok_off, chunk_toks, false, bid, nctas, tid);
     }
-    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas));
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas), hs);
 
     if (tid == 0) {
         s_ids[0] = uint16_t(my_rank);
@@ -2538,7 +2856,7 @@ void xgmi_allgather_vec_u4_kernel(
             glc_slc_store_u4(&pb1_u4[i], my_src[i]);
             glc_slc_store_u4(&pb1_u4[chunk8 + i], glc_load_u4(&lb0_u4[i]));
         }
-        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas), hs);
 
         if (tid < 2) s_ids[2 + tid] = __builtin_nontemporal_load(&local_b1[tid]);
         __syncthreads();
@@ -2557,7 +2875,7 @@ void xgmi_allgather_vec_u4_kernel(
             glc_slc_store_u4(&pb2_u4[2 * chunk8 + i], glc_load_u4(&lb1_u4[i]));
             glc_slc_store_u4(&pb2_u4[3 * chunk8 + i], glc_load_u4(&lb1_u4[chunk8 + i]));
         }
-        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas), hs);
 
         if (tid < 4) s_ids[4 + tid] = __builtin_nontemporal_load(&local_b2[tid]);
         __syncthreads();
@@ -2568,7 +2886,7 @@ void xgmi_allgather_vec_u4_kernel(
         }
     }
 
-    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas), hs);
 }
 
 // Scalar fallback AllGather for unaligned pointers or odd C not divisible by 8
@@ -2602,7 +2920,7 @@ void xgmi_allgather_chunked_kernel(
     const uint16_t* __restrict__ src_bf16,
     uint16_t*       __restrict__ dst_bf16,
     int32_t num_tokens, int32_t C, int32_t gather_dim,
-    int64_t elem_off, int64_t chunk_elems
+    int64_t elem_off, int64_t chunk_elems, int32_t host_staged_i
 ) {
     constexpr int64_t kHdr = 8;
     __shared__ uint64_t s_seq;
@@ -2612,12 +2930,13 @@ void xgmi_allgather_chunked_kernel(
     const int nctas = int(gridDim.x);
     const int gtid  = bid * 256 + tid;
     const int gstr  = nctas * 256;
+    const bool hs   = (host_staged_i != 0);
 
     if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     __syncthreads();
     const uint64_t seq = s_seq;
 
-    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas), hs);
 
     const uint16_t* my_src = src_bf16 + elem_off;
     ag_write_slice_bf16(dst_bf16, my_rank, TP_SIZE, num_tokens, C, gather_dim, elem_off, chunk_elems, my_src, gtid, gstr);
@@ -2626,7 +2945,7 @@ void xgmi_allgather_chunked_kernel(
     for (int64_t i = gtid; i < chunk_elems; i += gstr) {
         __builtin_nontemporal_store(my_src[i], &p1_b0[kHdr + i]);
     }
-    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas));
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas), hs);
 
     if (tid == 0) {
         s_ids[0] = uint16_t(my_rank);
@@ -2656,7 +2975,7 @@ void xgmi_allgather_chunked_kernel(
             __builtin_nontemporal_store(my_src[i], &p2_b1[kHdr + i]);
             __builtin_nontemporal_store(__builtin_nontemporal_load(&local_b0[kHdr + i]), &p2_b1[kHdr + chunk_elems + i]);
         }
-        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas), hs);
 
         if (tid == 0) {
             s_ids[2] = __builtin_nontemporal_load(&local_b1[0]);
@@ -2686,7 +3005,7 @@ void xgmi_allgather_chunked_kernel(
             __builtin_nontemporal_store(__builtin_nontemporal_load(&local_b1[kHdr + i]), &p3_b2[kHdr + 2 * chunk_elems + i]);
             __builtin_nontemporal_store(__builtin_nontemporal_load(&local_b1[kHdr + chunk_elems + i]), &p3_b2[kHdr + 3 * chunk_elems + i]);
         }
-        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas), hs);
 
         if (tid < 4) s_ids[4 + tid] = __builtin_nontemporal_load(&local_b2[tid]);
         __syncthreads();
@@ -2705,7 +3024,7 @@ void xgmi_allgather_chunked_kernel(
         }
     }
 
-    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas), hs);
 }
 
 // ============================================================================
@@ -2731,25 +3050,23 @@ void xgmi_argmax_reduce_small_kernel(
     int64_t ring_slot_u64,
     uint64_t* __restrict__ local_best_u64,
     int32_t*  __restrict__ out_token_ids,
-    int32_t num_tokens
+    int32_t num_tokens, int32_t host_staged_i
 ) {
-    __shared__ uint64_t s_seq;
     const int tid = int(threadIdx.x);
-    if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const bool hs = (host_staged_i != 0);
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const int64_t roff = int64_t(seq & 7ULL) * ring_slot_u64;
 
     uint64_t reg = 0ULL;
     if (tid < num_tokens) {
         reg = local_best_u64[tid];
         local_best_u64[tid] = 0ULL;
+        glc_slc_store_u64(&p1_b0[roff + tid], reg);
     }
-    __syncthreads();
-    const uint64_t seq = s_seq;
-    const int64_t roff = int64_t(seq & 7ULL) * ring_slot_u64;
-
-    if (tid < num_tokens) glc_slc_store_u64(&p1_b0[roff + tid], reg);
     wave_drain_vmcnt();
     __syncthreads();
-    if (tid == 0) { xgmi_signal_uc64(&p1_flags[kU64Data0], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data0], seq); }
+    if (tid == 0) { xgmi_signal_uc64(&p1_flags[kU64Data0], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data0], seq, hs); }
     __syncthreads();
     if (tid < num_tokens) {
         const uint64_t b = glc_load_u64(&local_b0[roff + tid]);
@@ -2760,7 +3077,7 @@ void xgmi_argmax_reduce_small_kernel(
         if (tid < num_tokens) glc_slc_store_u64(&p2_b1[roff + tid], reg);
         wave_drain_vmcnt();
         __syncthreads();
-        if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data1], seq); }
+        if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data1], seq, hs); }
         __syncthreads();
         if (tid < num_tokens) {
             const uint64_t b = glc_load_u64(&local_b1[roff + tid]);
@@ -2771,7 +3088,7 @@ void xgmi_argmax_reduce_small_kernel(
         if (tid < num_tokens) glc_slc_store_u64(&p3_b2[roff + tid], reg);
         wave_drain_vmcnt();
         __syncthreads();
-        if (tid == 0) { xgmi_signal_uc64(&p3_flags[kU64Data2], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data2], seq); }
+        if (tid == 0) { xgmi_signal_uc64(&p3_flags[kU64Data2], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data2], seq, hs); }
         __syncthreads();
         if (tid < num_tokens) {
             const uint64_t b = glc_load_u64(&local_b2[roff + tid]);
@@ -2779,12 +3096,12 @@ void xgmi_argmax_reduce_small_kernel(
         }
     }
 
-    if (tid < num_tokens) {
-        out_token_ids[tid] = (reg == 0ULL) ? 0 : static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(reg & 0xFFFFFFFFULL));
-    }
     if (tid == 0) {
         __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    if (tid < num_tokens) {
+        out_token_ids[tid] = (reg == 0ULL) ? 0 : static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(reg & 0xFFFFFFFFULL));
     }
 }
 
@@ -2858,18 +3175,19 @@ void xgmi_argmax_reduce_large_kernel(
     uint64_t* __restrict__ seq_counter_dev,
     uint64_t* __restrict__ local_best_u64,
     int32_t*  __restrict__ out_token_ids,
-    int32_t num_tokens
+    int32_t num_tokens, int32_t host_staged_i
 ) {
     __shared__ uint64_t s_seq;
     const int tid = int(threadIdx.x);
+    const bool hs = (host_staged_i != 0);
     if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     __syncthreads();
     const uint64_t seq = s_seq;
 
-    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, 1u);
+    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, 1u, hs);
 
     for (int t = tid; t < num_tokens; t += 256) glc_slc_store_u64(&p1_b0[t], local_best_u64[t]);
-    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, 1u);
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, 1u, hs);
 
     if constexpr (TP_SIZE == 2) {
         for (int t = tid; t < num_tokens; t += 256) {
@@ -2886,7 +3204,7 @@ void xgmi_argmax_reduce_large_kernel(
             glc_slc_store_u64(&p2_b1[t], s1);
             glc_slc_store_u64(&local_b0[t], s1);
         }
-        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, 1u);
+        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, 1u, hs);
 
         if constexpr (TP_SIZE == 4) {
             for (int t = tid; t < num_tokens; t += 256) {
@@ -2901,7 +3219,7 @@ void xgmi_argmax_reduce_large_kernel(
                 glc_slc_store_u64(&p3_b2[t], s2);
                 glc_slc_store_u64(&local_b1[t], s2);
             }
-            xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, 1u);
+            xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, 1u, hs);
             for (int t = tid; t < num_tokens; t += 256) {
                 uint64_t a = glc_load_u64(&local_b1[t]), b = glc_load_u64(&local_b2[t]);
                 uint64_t best = (a >= b) ? a : b;
@@ -2910,7 +3228,7 @@ void xgmi_argmax_reduce_large_kernel(
         }
     }
 
-    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, 1u);
+    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, 1u, hs);
 }
 
 // ============================================================================
@@ -3097,34 +3415,20 @@ void xgmi_ar_res_rmsnorm_decode_vec_kernel(
     const uint4* res_in, const uint4* __restrict__ norm_w,
     uint4* res_out, uint4* __restrict__ normed_out, float eps
 ) {
-    __shared__ uint64_t s_seq;
     __shared__ float s_wave[BLOCK_THR / 64];
     const int bid   = SINGLE_TOK ? 0 : int(blockIdx.x);
     const int fslot = SINGLE_TOK ? 0 : cta_flag_slot(bid);
     const int tid   = int(threadIdx.x);
     const int dim8  = dim >> 3;
-    if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const bool hs   = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
 
-    const int64_t tok_base = int64_t(bid) * dim;
+    const int64_t tok_base  = int64_t(bid) * dim;
+    const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
     const bool do_norm = (norm_w != nullptr && normed_out != nullptr);
     float v[VEC_PASSES][8];
     uint4 raw_bf16[VEC_PASSES], res_reg[VEC_PASSES], nw_reg[VEC_PASSES];
-
-    #pragma unroll
-    for (int p = 0; p < VEC_PASSES; ++p) {
-        const int idx8 = p * BLOCK_THR + tid;
-        if (idx8 < dim8) {
-            if constexpr (BF16_HOP0) {
-                raw_bf16[p] = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + tok_base)[idx8];
-            } else {
-                load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, tok_base, idx8, v[p]);
-            }
-        }
-    }
-
-    __syncthreads();
-    const uint64_t seq = s_seq;
-    const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
 
     // Hop 0
     #pragma unroll
@@ -3132,9 +3436,10 @@ void xgmi_ar_res_rmsnorm_decode_vec_kernel(
         const int idx8 = p * BLOCK_THR + tid;
         if (idx8 < dim8) {
             if constexpr (BF16_HOP0) {
+                raw_bf16[p] = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + tok_base)[idx8];
                 glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + ring_base) + idx8, raw_bf16[p]);
-                unpack_u4_bf16_to_f32(raw_bf16[p], v[p]);
             } else {
+                load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, tok_base, idx8, v[p]);
                 store_f32_8_uc(p1_b0, ring_base, idx8, v[p]);
             }
         }
@@ -3142,11 +3447,26 @@ void xgmi_ar_res_rmsnorm_decode_vec_kernel(
     wave_drain_vmcnt();
     __syncthreads();
     if constexpr (TP_SIZE == 2) {
-        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq);
+        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs);
+        if constexpr (BF16_HOP0) {
+            #pragma unroll
+            for (int p = 0; p < VEC_PASSES; ++p) {
+                const int idx8 = p * BLOCK_THR + tid;
+                if (idx8 < dim8) unpack_u4_bf16_to_f32(raw_bf16[p], v[p]);
+            }
+        }
         prefetch_res_rmsnorm_vec<BLOCK_THR, VEC_PASSES>(bid, tid, dim8, do_norm, res_in, norm_w, res_reg, nw_reg);
-        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq);
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs);
     } else {
-        if (tid == 0) { xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq); }
+        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs);
+        if constexpr (BF16_HOP0) {
+            #pragma unroll
+            for (int p = 0; p < VEC_PASSES; ++p) {
+                const int idx8 = p * BLOCK_THR + tid;
+                if (idx8 < dim8) unpack_u4_bf16_to_f32(raw_bf16[p], v[p]);
+            }
+        }
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs);
     }
     __syncthreads();
     {
@@ -3173,11 +3493,11 @@ void xgmi_ar_res_rmsnorm_decode_vec_kernel(
         wave_drain_vmcnt();
         __syncthreads();
         if constexpr (TP_SIZE == 4) {
-            if (tid == 0) xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq);
+            if (tid == 0) xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq, hs);
             prefetch_res_rmsnorm_vec<BLOCK_THR, VEC_PASSES>(bid, tid, dim8, do_norm, res_in, norm_w, res_reg, nw_reg);
-            if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq);
+            if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq, hs);
         } else {
-            if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq); }
+            if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq, hs); }
         }
         __syncthreads();
         const bool lt2 = (lt_mask & 2u) != 0u;
@@ -3201,9 +3521,9 @@ void xgmi_ar_res_rmsnorm_decode_vec_kernel(
         }
         wave_drain_vmcnt();
         __syncthreads();
-        if (tid == 0) xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq);
+        if (tid == 0) xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq, hs);
         prefetch_res_rmsnorm_vec<BLOCK_THR, VEC_PASSES>(bid, tid, dim8, do_norm, res_in, norm_w, res_reg, nw_reg);
-        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq);
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq, hs);
         __syncthreads();
         const bool lt3 = (lt_mask & 4u) != 0u;
         #pragma unroll
@@ -3218,17 +3538,18 @@ void xgmi_ar_res_rmsnorm_decode_vec_kernel(
         }
     }
 
-    fused_res_rmsnorm_epilogue_vec<BLOCK_THR, VEC_PASSES>(
-        v, bid, tid, dim, do_norm, (!extra_before_ar && extra_bf16 != nullptr), extra_bf16,
-        res_reg, nw_reg, res_out, normed_out, eps, s_wave);
-
     if constexpr (SINGLE_TOK) {
         if (tid == 0) {
             __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
-    } else {
-        __syncthreads();
+    }
+
+    fused_res_rmsnorm_epilogue_vec<BLOCK_THR, VEC_PASSES>(
+        v, bid, tid, dim, do_norm, (!extra_before_ar && extra_bf16 != nullptr), extra_bf16,
+        res_reg, nw_reg, res_out, normed_out, eps, s_wave);
+
+    if constexpr (!SINGLE_TOK) {
         if (tid == 0) {
             uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
                                                    __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
@@ -3516,8 +3837,9 @@ void xgmi_ar_res_rmsnorm_prefill_kernel(
     if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     __syncthreads();
     const uint64_t seq = s_seq;
+    const bool hs      = (lt_mask & kLtHostStaged) != 0u;
 
-    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas), hs);
 
     const int64_t elem_off    = int64_t(tok_off) * H;
     const int64_t chunk_elems = int64_t(chunk_toks) * H;
@@ -3547,7 +3869,7 @@ void xgmi_ar_res_rmsnorm_prefill_kernel(
                 store_f32_8_uc(p1_b0, 0, int(i), v);
             }
         }
-        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas), hs);
 
         if constexpr (TP_SIZE >= 4) {
             for (int64_t i = lo8 + tid; i < hi8; i += 256) {
@@ -3560,7 +3882,7 @@ void xgmi_ar_res_rmsnorm_prefill_kernel(
                 store_f32_8_uc(p2_b1, 0, int(i), v);
                 store_f32_8_uc(local_b0, 0, int(i), v);
             }
-            xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas));
+            xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas), hs);
         }
         if constexpr (TP_SIZE >= 8) {
             for (int64_t i = lo8 + tid; i < hi8; i += 256) {
@@ -3572,7 +3894,7 @@ void xgmi_ar_res_rmsnorm_prefill_kernel(
                 store_f32_8_uc(p3_b2, 0, int(i), a);
                 store_f32_8_uc(local_b1, 0, int(i), a);
             }
-            xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas));
+            xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas), hs);
         }
 
         // Fused vectorized per-token Residual + RMSNorm epilogue
@@ -3649,7 +3971,7 @@ void xgmi_ar_res_rmsnorm_prefill_kernel(
             if (extra_before_ar && eb != nullptr) v += bf16_to_f32(eb[i]);
             __builtin_nontemporal_store(v, &p1_b0[i]);
         }
-        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas), hs);
 
         if constexpr (TP_SIZE >= 4) {
             for (int64_t i = lo + tid; i < hi; i += 256) {
@@ -3659,7 +3981,7 @@ void xgmi_ar_res_rmsnorm_prefill_kernel(
                 __builtin_nontemporal_store(v, &p2_b1[i]);
                 __builtin_nontemporal_store(v, &local_b0[i]);
             }
-            xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas));
+            xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas), hs);
         }
         if constexpr (TP_SIZE >= 8) {
             for (int64_t i = lo + tid; i < hi; i += 256) {
@@ -3667,7 +3989,7 @@ void xgmi_ar_res_rmsnorm_prefill_kernel(
                 __builtin_nontemporal_store(v, &p3_b2[i]);
                 __builtin_nontemporal_store(v, &local_b1[i]);
             }
-            xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas));
+            xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas), hs);
         }
 
         for (int32_t lt = bid; lt < chunk_toks; lt += nctas) {
@@ -3706,7 +4028,7 @@ void xgmi_ar_res_rmsnorm_prefill_kernel(
         }
     }
 
-    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas), hs);
 }
 
 // ============================================================================
@@ -3753,7 +4075,9 @@ __device__ __forceinline__ void fused_wide_epilogue_3072(
     bool do_lat_norm, uint16_t* __restrict__ latent_out_bf16,
     float max_forget, float eps, float s_wave1[6], float s_wave2[6]
 ) {
-    float x1[8], x2[8], nw1[8], nw2[8];
+    // Keep x1/x2 packed as BF16 uint4 across __syncthreads() & unpack nw1/nw2 after sync -> -24 VGPRs, 0 spills, 0-ULP bit-exact!
+    uint4 x1_u4 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 x2_u4 = make_uint4(0u, 0u, 0u, 0u);
 
     if (!HAS_LATENT || tid < 384) {
         float u[8];
@@ -3780,14 +4104,16 @@ __device__ __forceinline__ void fused_wide_epilogue_3072(
             streams_out[int64_t(t) * 384LL + tid] = packed;
 
             if (do_read1 || do_read2) {
+                x1_u4 = packed;
+                x2_u4 = packed;
                 float rb[8];
                 unpack_u4_bf16_to_f32(packed, rb);
                 float sq = 0.0f;
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) { x1[i] = rb[i]; x2[i] = rb[i]; sq += rb[i] * rb[i]; }
+                for (int i = 0; i < 8; ++i) sq += rb[i] * rb[i];
                 const float ws = warp_sum_f32(sq);
-                if (do_read1) { unpack_u4_bf16_to_f32(nw1_reg, nw1); if (lane == 0) s_wave1[wave] = ws; }
-                if (do_read2) { unpack_u4_bf16_to_f32(nw2_reg, nw2); if (lane == 0) s_wave2[wave] = ws; }
+                if (do_read1 && lane == 0) s_wave1[wave] = ws;
+                if (do_read2 && lane == 0) s_wave2[wave] = ws;
             }
         } else {
             float wf[3], retf[3];
@@ -3807,28 +4133,32 @@ __device__ __forceinline__ void fused_wide_epilogue_3072(
             }
 
             if (do_read1) {
-                float rf1[3];
+                float rf1[3], tmp[8];
                 load_read_factors(read_logit1, rf1);
-                float sq1 = 0.0f;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const float xb = bf16_to_f32(f32_to_bf16_rne(fmaf(rf1[2], ns[2][i], fmaf(rf1[1], ns[1][i], rf1[0] * ns[0][i]))));
-                    x1[i] = xb; sq1 += xb * xb;
+                    tmp[i] = fmaf(rf1[2], ns[2][i], fmaf(rf1[1], ns[1][i], rf1[0] * ns[0][i]));
                 }
-                unpack_u4_bf16_to_f32(nw1_reg, nw1);
+                x1_u4 = pack_f32_to_u4_bf16(tmp);
+                unpack_u4_bf16_to_f32(x1_u4, tmp);
+                float sq1 = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) sq1 += tmp[i] * tmp[i];
                 const float ws1 = warp_sum_f32(sq1);
                 if (lane == 0) s_wave1[wave] = ws1;
             }
             if (do_read2) {
-                float rf2[3];
+                float rf2[3], tmp[8];
                 load_read_factors(read_logit2, rf2);
-                float sq2 = 0.0f;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const float xb = bf16_to_f32(f32_to_bf16_rne(fmaf(rf2[2], ns[2][i], fmaf(rf2[1], ns[1][i], rf2[0] * ns[0][i]))));
-                    x2[i] = xb; sq2 += xb * xb;
+                    tmp[i] = fmaf(rf2[2], ns[2][i], fmaf(rf2[1], ns[1][i], rf2[0] * ns[0][i]));
                 }
-                unpack_u4_bf16_to_f32(nw2_reg, nw2);
+                x2_u4 = pack_f32_to_u4_bf16(tmp);
+                unpack_u4_bf16_to_f32(x2_u4, tmp);
+                float sq2 = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) sq2 += tmp[i] * tmp[i];
                 const float ws2 = warp_sum_f32(sq2);
                 if (lane == 0) s_wave2[wave] = ws2;
             }
@@ -3858,14 +4188,18 @@ __device__ __forceinline__ void fused_wide_epilogue_3072(
             const int64_t row_off = int64_t(t) * 384LL + tid;
             if (do_read1) {
                 const float inv1 = rsqrtf(sum6_deterministic(s_wave1) * (1.0f / 3072.0f) + eps);
-                float y1[8];
+                float x1[8], nw1[8], y1[8];
+                unpack_u4_bf16_to_f32(x1_u4, x1);
+                unpack_u4_bf16_to_f32(nw1_reg, nw1);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) y1[i] = (x1[i] * inv1) * nw1[i];
                 out1_bf16[row_off] = pack_f32_to_u4_bf16(y1);
             }
             if (do_read2) {
                 const float inv2 = rsqrtf(sum6_deterministic(s_wave2) * (1.0f / 3072.0f) + eps);
-                float y2[8];
+                float x2[8], nw2[8], y2[8];
+                unpack_u4_bf16_to_f32(x2_u4, x2);
+                unpack_u4_bf16_to_f32(nw2_reg, nw2);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) y2[i] = (x2[i] * inv2) * nw2[i];
                 out2_bf16[row_off] = pack_f32_to_u4_bf16(y2);
@@ -3914,7 +4248,7 @@ void wide_tp1_fused_3072_kernel(
         do_lat_norm, latent_out_bf16, max_forget, eps, s_wave1, s_wave2);
 }
 
-// 1-CTA/token Ring Wide AR (T <= 64, Butterfly TP=2/4/8, lossless BF16_HOP0!)
+// 1-CTA/token Ring Wide AR (T <= 64, Butterfly TP=2/4/8, lossless BF16_HOP0 + overlapped unpack/prefetch!)
 template <int TP_SIZE, bool SINGLE_TOK, bool HAS_LATENT, bool BF16_HOP0>
 __global__ __launch_bounds__(HAS_LATENT ? 448 : 384)
 void xgmi_ar_wide_decode_3072_kernel(
@@ -3934,27 +4268,13 @@ void xgmi_ar_wide_decode_3072_kernel(
     const uint16_t* __restrict__ read_logit2, const uint4* __restrict__ norm_w2, uint4* __restrict__ out2_bf16,
     float max_forget, float eps
 ) {
-    __shared__ uint64_t s_seq;
     __shared__ float s_wave1[6], s_wave2[6];
     const int bid   = SINGLE_TOK ? 0 : int(blockIdx.x);
     const int fslot = SINGLE_TOK ? 0 : cta_flag_slot(bid);
     const int tid   = int(threadIdx.x);
-    if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
-
-    float v_main[8], v_lat[12], lnw_reg[12];
-    uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
-    if (!HAS_LATENT || tid < 384) {
-        if constexpr (BF16_HOP0) {
-            raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(bid) * 3072LL)[tid];
-        } else {
-            load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(bid) * 3072LL, tid, v_main);
-        }
-    } else if constexpr (HAS_LATENT) {
-        load_latent_12_f32(latent_partial_f32, int64_t(bid) * 768LL, tid - 384, v_lat);
-    }
-
-    __syncthreads();
-    const uint64_t seq = s_seq;
+    const bool hs   = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
 
     const bool single_stream = (write_logit == nullptr && retention_logit == nullptr);
@@ -3963,25 +4283,36 @@ void xgmi_ar_wide_decode_3072_kernel(
     const bool do_lat_norm   = HAS_LATENT && (latent_norm_w != nullptr && latent_out_bf16 != nullptr);
     uint4 si_reg[3], nw1_reg = make_uint4(0, 0, 0, 0), nw2_reg = make_uint4(0, 0, 0, 0);
 
-    // Hop 0
+    float v_main[8], v_lat[12], lnw_reg[12];
+    [[maybe_unused]] uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
     if (!HAS_LATENT || tid < 384) {
         if constexpr (BF16_HOP0) {
+            raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(bid) * 3072LL)[tid];
             glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + ring_base) + tid, raw_bf16);
-            unpack_u4_bf16_to_f32(raw_bf16, v_main);
         } else {
+            load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(bid) * 3072LL, tid, v_main);
             store_f32_8_uc(p1_b0, ring_base, tid, v_main);
         }
     } else if constexpr (HAS_LATENT) {
+        load_latent_12_f32(latent_partial_f32, int64_t(bid) * 768LL, tid - 384, v_lat);
         store_f32_12_uc(p1_b0, ring_base + 3072LL, tid - 384, v_lat);
     }
+
     wave_drain_vmcnt();
     __syncthreads();
     if constexpr (TP_SIZE == 2) {
-        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq);
+        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs);
+        if constexpr (BF16_HOP0) {
+            if (!HAS_LATENT || tid < 384) unpack_u4_bf16_to_f32(raw_bf16, v_main);
+        }
         prefetch_wide_epilogue_3072<HAS_LATENT>(bid, tid, single_stream, streams_in, do_read1, norm_w1, do_read2, norm_w2, do_lat_norm, latent_norm_w, si_reg, nw1_reg, nw2_reg, lnw_reg);
-        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq);
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs);
     } else {
-        if (tid == 0) { xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq); }
+        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs);
+        if constexpr (BF16_HOP0) {
+            if (!HAS_LATENT || tid < 384) unpack_u4_bf16_to_f32(raw_bf16, v_main);
+        }
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs);
     }
     __syncthreads();
     {
@@ -4005,11 +4336,11 @@ void xgmi_ar_wide_decode_3072_kernel(
         wave_drain_vmcnt();
         __syncthreads();
         if constexpr (TP_SIZE == 4) {
-            if (tid == 0) xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq);
+            if (tid == 0) xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq, hs);
             prefetch_wide_epilogue_3072<HAS_LATENT>(bid, tid, single_stream, streams_in, do_read1, norm_w1, do_read2, norm_w2, do_lat_norm, latent_norm_w, si_reg, nw1_reg, nw2_reg, lnw_reg);
-            if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq);
+            if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq, hs);
         } else {
-            if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq); }
+            if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq, hs); }
         }
         __syncthreads();
         const bool lt2 = (lt_mask & 2u) != 0u;
@@ -4029,9 +4360,9 @@ void xgmi_ar_wide_decode_3072_kernel(
         else if constexpr (HAS_LATENT) store_f32_12_uc(p3_b2, ring_base + 3072LL, tid - 384, v_lat);
         wave_drain_vmcnt();
         __syncthreads();
-        if (tid == 0) xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq);
+        if (tid == 0) xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq, hs);
         prefetch_wide_epilogue_3072<HAS_LATENT>(bid, tid, single_stream, streams_in, do_read1, norm_w1, do_read2, norm_w2, do_lat_norm, latent_norm_w, si_reg, nw1_reg, nw2_reg, lnw_reg);
-        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq);
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq, hs);
         __syncthreads();
         const bool lt3 = (lt_mask & 4u) != 0u;
         if (!HAS_LATENT || tid < 384) {
@@ -4045,18 +4376,185 @@ void xgmi_ar_wide_decode_3072_kernel(
         }
     }
 
+    if constexpr (SINGLE_TOK) {
+        if (tid == 0) {
+            __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+
     fused_wide_epilogue_3072<HAS_LATENT>(
         v_main, v_lat, bid, tid, single_stream, (extra_before_ar == 0 && extra_bf16 != nullptr), extra_bf16,
         si_reg, nw1_reg, nw2_reg, lnw_reg, write_logit, retention_logit, streams_out,
         do_read1, read_logit1, out1_bf16, do_read2, read_logit2, out2_bf16,
         do_lat_norm, latent_out_bf16, max_forget, eps, s_wave1, s_wave2);
 
+    if constexpr (!SINGLE_TOK) {
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
+                                                   __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+            if (done == static_cast<uint32_t>(gridDim.x)) {
+                __hip_atomic_store(u32_ptr(local_flags, kU64LocalDone), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+    }
+}
+
+// 1-Shot Direct All-to-All FullMesh Wide AR (1 RTT for MI300X/MI325X/MI355X FULL_MESH4/8, 0-ULP bit-exact!)
+template <int TP_SIZE, bool SINGLE_TOK, bool HAS_LATENT, bool BF16_HOP0>
+__global__ __launch_bounds__(HAS_LATENT ? 448 : 384)
+void xgmi_ar_wide_decode_fullmesh_3072_kernel(
+    PeerPtrTable8 tbl, int32_t my_rank,
+    uint64_t* __restrict__ seq_counter_dev, int64_t ring_dim,
+    const void* __restrict__ partial_in, int32_t in_is_f32,
+    const uint16_t* __restrict__ extra_bf16, int32_t extra_before_ar,
+    const float* __restrict__ latent_partial_f32, const uint16_t* __restrict__ latent_norm_w,
+    uint16_t* __restrict__ latent_out_bf16,
+    const uint4* __restrict__ streams_in,
+    const uint16_t* __restrict__ write_logit, const uint16_t* __restrict__ retention_logit,
+    uint4* __restrict__ streams_out,
+    const uint16_t* __restrict__ read_logit1, const uint4* __restrict__ norm_w1, uint4* __restrict__ out1_bf16,
+    const uint16_t* __restrict__ read_logit2, const uint4* __restrict__ norm_w2, uint4* __restrict__ out2_bf16,
+    float max_forget, float eps
+) {
+    __shared__ float s_wave1[6], s_wave2[6];
+    const int bid = SINGLE_TOK ? 0 : int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    uint64_t* local_flags = select_peer8(tbl.flags, my_rank);
+    float*    local_b0    = static_cast<float*>(select_peer8(tbl.b0, my_rank));
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const int64_t slot_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid * TP_SIZE) * ring_dim;
+    const int64_t dst_off   = slot_base + int64_t(my_rank) * ring_dim;
+
+    const bool single_stream = (write_logit == nullptr && retention_logit == nullptr);
+    const bool do_read1      = (norm_w1 != nullptr && out1_bf16 != nullptr && (single_stream || read_logit1 != nullptr));
+    const bool do_read2      = (norm_w2 != nullptr && out2_bf16 != nullptr && (single_stream || read_logit2 != nullptr));
+    const bool do_lat_norm   = HAS_LATENT && (latent_norm_w != nullptr && latent_out_bf16 != nullptr);
+    uint4 si_reg[3], nw1_reg = make_uint4(0u, 0u, 0u, 0u), nw2_reg = make_uint4(0u, 0u, 0u, 0u);
+
+    float v_main[8], v_lat[12], lnw_reg[12];
+    [[maybe_unused]] uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
+    if (!HAS_LATENT || tid < 384) {
+        if constexpr (BF16_HOP0) {
+            raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(bid) * 3072LL)[tid];
+        } else {
+            load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(bid) * 3072LL, tid, v_main);
+        }
+        #pragma unroll
+        for (int d = 0; d < TP_SIZE; ++d) {
+            if (d != my_rank) {
+                float* dst_b0 = static_cast<float*>(select_peer8(tbl.b0, d));
+                if constexpr (BF16_HOP0) glc_slc_store_u4(reinterpret_cast<uint4*>(dst_b0 + dst_off) + tid, raw_bf16);
+                else                     store_f32_8_uc(dst_b0, dst_off, tid, v_main);
+            }
+        }
+    } else if constexpr (HAS_LATENT) {
+        load_latent_12_f32(latent_partial_f32, int64_t(bid) * 768LL, tid - 384, v_lat);
+        #pragma unroll
+        for (int d = 0; d < TP_SIZE; ++d) {
+            if (d != my_rank) {
+                float* dst_b0 = static_cast<float*>(select_peer8(tbl.b0, d));
+                store_f32_12_uc(dst_b0, dst_off + 3072LL, tid - 384, v_lat);
+            }
+        }
+    }
+
+    wave_drain_vmcnt();
+    __syncthreads();
+    if (tid < TP_SIZE && tid != my_rank) {
+        uint64_t* dst_fl = select_peer8(tbl.flags, tid);
+        xgmi_signal_uc64(&dst_fl[kU64Data0 + fullmesh_flag_slot<TP_SIZE, SINGLE_TOK>(bid, my_rank)], seq);
+    }
+    if constexpr (BF16_HOP0) {
+        if (!HAS_LATENT || tid < 384) unpack_u4_bf16_to_f32(raw_bf16, v_main);
+    }
+    prefetch_wide_epilogue_3072<HAS_LATENT>(
+        bid, tid, single_stream, streams_in, do_read1, norm_w1, do_read2, norm_w2,
+        do_lat_norm, latent_norm_w, si_reg, nw1_reg, nw2_reg, lnw_reg);
+    if (tid < TP_SIZE && tid != my_rank) {
+        xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fullmesh_flag_slot<TP_SIZE, SINGLE_TOK>(bid, tid)], seq);
+    }
+    __syncthreads();
+
+    // Low-VGPR exact binary-tree reduction in canonical rank order (0+1)+(2+3) [+ ((4+5)+(6+7))] -> 0 spills!
+    if (!HAS_LATENT || tid < 384) {
+        auto load_rk = [&](int rk, float out[8]) {
+            if (rk == my_rank) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) out[i] = v_main[i];
+            } else {
+                const int64_t roff = slot_base + int64_t(rk) * ring_dim;
+                if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + roff) + tid), out);
+                else                     load_f32_8_glc(local_b0, roff, tid, out);
+            }
+        };
+        float a[8], b[8], acc0[8];
+        load_rk(0, a); load_rk(1, b);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc0[i] = a[i] + b[i];
+        load_rk(2, a); load_rk(3, b);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc0[i] = acc0[i] + (a[i] + b[i]);
+        if constexpr (TP_SIZE == 8) {
+            float acc1[8];
+            load_rk(4, a); load_rk(5, b);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc1[i] = a[i] + b[i];
+            load_rk(6, a); load_rk(7, b);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc0[i] = acc0[i] + (acc1[i] + (a[i] + b[i]));
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) v_main[i] = acc0[i];
+    } else if constexpr (HAS_LATENT) {
+        const int lane = tid - 384;
+        auto load_lrk = [&](int rk, float out[12]) {
+            if (rk == my_rank) {
+                #pragma unroll
+                for (int i = 0; i < 12; ++i) out[i] = v_lat[i];
+            } else {
+                const int64_t roff = slot_base + int64_t(rk) * ring_dim + 3072LL;
+                load_f32_12_glc(local_b0, roff, lane, out);
+            }
+        };
+        float a[12], b[12], acc0[12];
+        load_lrk(0, a); load_lrk(1, b);
+        #pragma unroll
+        for (int i = 0; i < 12; ++i) acc0[i] = a[i] + b[i];
+        load_lrk(2, a); load_lrk(3, b);
+        #pragma unroll
+        for (int i = 0; i < 12; ++i) acc0[i] = acc0[i] + (a[i] + b[i]);
+        if constexpr (TP_SIZE == 8) {
+            float acc1[12];
+            load_lrk(4, a); load_lrk(5, b);
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) acc1[i] = a[i] + b[i];
+            load_lrk(6, a); load_lrk(7, b);
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) acc0[i] = acc0[i] + (acc1[i] + (a[i] + b[i]));
+        }
+        #pragma unroll
+        for (int i = 0; i < 12; ++i) v_lat[i] = acc0[i];
+    }
+
     if constexpr (SINGLE_TOK) {
         if (tid == 0) {
             __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
-    } else {
+    }
+
+    fused_wide_epilogue_3072<HAS_LATENT>(
+        v_main, v_lat, bid, tid, single_stream, (extra_before_ar == 0 && extra_bf16 != nullptr), extra_bf16,
+        si_reg, nw1_reg, nw2_reg, lnw_reg, write_logit, retention_logit, streams_out,
+        do_read1, read_logit1, out1_bf16, do_read2, read_logit2, out2_bf16,
+        do_lat_norm, latent_out_bf16, max_forget, eps, s_wave1, s_wave2);
+
+    if constexpr (!SINGLE_TOK) {
         __syncthreads();
         if (tid == 0) {
             uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
@@ -4089,15 +4587,22 @@ void xgmi_ar_wide_decode_tree4_3072_kernel(
     const uint16_t* __restrict__ read_logit2, const uint4* __restrict__ norm_w2, uint4* __restrict__ out2_bf16,
     float max_forget, float eps
 ) {
-    __shared__ uint64_t s_seq;
     __shared__ float s_wave1[6], s_wave2[6];
     const int bid   = SINGLE_TOK ? 0 : int(blockIdx.x);
     const int fslot = SINGLE_TOK ? 0 : cta_flag_slot(bid);
     const int tid   = int(threadIdx.x);
-    if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
+
+    const bool single_stream = (write_logit == nullptr && retention_logit == nullptr);
+    const bool do_read1      = (norm_w1 != nullptr && out1_bf16 != nullptr && (single_stream || read_logit1 != nullptr));
+    const bool do_read2      = (norm_w2 != nullptr && out2_bf16 != nullptr && (single_stream || read_logit2 != nullptr));
+    const bool do_lat_norm   = HAS_LATENT && (latent_norm_w != nullptr && latent_out_bf16 != nullptr);
+    uint4 si_reg[3], nw1_reg = make_uint4(0, 0, 0, 0), nw2_reg = make_uint4(0, 0, 0, 0);
 
     float v_main[8], v_lat[12], lnw_reg[12];
-    uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
+    [[maybe_unused]] uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
     if (!HAS_LATENT || tid < 384) {
         if constexpr (BF16_HOP0 && !IS_HUB) {
             raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(bid) * 3072LL)[tid];
@@ -4107,16 +4612,6 @@ void xgmi_ar_wide_decode_tree4_3072_kernel(
     } else if constexpr (HAS_LATENT) {
         load_latent_12_f32(latent_partial_f32, int64_t(bid) * 768LL, tid - 384, v_lat);
     }
-
-    __syncthreads();
-    const uint64_t seq = s_seq;
-    const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
-
-    const bool single_stream = (write_logit == nullptr && retention_logit == nullptr);
-    const bool do_read1      = (norm_w1 != nullptr && out1_bf16 != nullptr && (single_stream || read_logit1 != nullptr));
-    const bool do_read2      = (norm_w2 != nullptr && out2_bf16 != nullptr && (single_stream || read_logit2 != nullptr));
-    const bool do_lat_norm   = HAS_LATENT && (latent_norm_w != nullptr && latent_out_bf16 != nullptr);
-    uint4 si_reg[3], nw1_reg = make_uint4(0, 0, 0, 0), nw2_reg = make_uint4(0, 0, 0, 0);
 
     if constexpr (!IS_HUB) {
         if (!HAS_LATENT || tid < 384) {
@@ -4177,18 +4672,20 @@ void xgmi_ar_wide_decode_tree4_3072_kernel(
         if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data2 + fslot], seq);
     }
 
+    if constexpr (SINGLE_TOK) {
+        if (tid == 0) {
+            __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+
     fused_wide_epilogue_3072<HAS_LATENT>(
         v_main, v_lat, bid, tid, single_stream, (extra_before_ar == 0 && extra_bf16 != nullptr), extra_bf16,
         si_reg, nw1_reg, nw2_reg, lnw_reg, write_logit, retention_logit, streams_out,
         do_read1, read_logit1, out1_bf16, do_read2, read_logit2, out2_bf16,
         do_lat_norm, latent_out_bf16, max_forget, eps, s_wave1, s_wave2);
 
-    if constexpr (SINGLE_TOK) {
-        if (tid == 0) {
-            __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-            if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        }
-    } else {
+    if constexpr (!SINGLE_TOK) {
         __syncthreads();
         if (tid == 0) {
             uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
@@ -4202,8 +4699,8 @@ void xgmi_ar_wide_decode_tree4_3072_kernel(
     }
 }
 
-// Prefill Wide AR (T > 64, chunked by tokens to stay inside b0/b1/b2!)
-template <int TP_SIZE, bool HAS_LATENT>
+// Prefill Wide AR (chunked 16B uint4/float4 pipeline, BF16_HOP0 + hoisted norm weights + host_staged safe!)
+template <int TP_SIZE, bool HAS_LATENT, bool BF16_HOP0>
 __global__ __launch_bounds__(HAS_LATENT ? 448 : 384)
 void xgmi_ar_wide_prefill_3072_kernel(
     float* __restrict__ local_b0, float* __restrict__ local_b1, float* __restrict__ local_b2,
@@ -4222,14 +4719,11 @@ void xgmi_ar_wide_prefill_3072_kernel(
     const uint16_t* __restrict__ read_logit2, const uint4* __restrict__ norm_w2, uint4* __restrict__ out2_bf16,
     int32_t tok_off, int32_t chunk_toks, float max_forget, float eps
 ) {
-    __shared__ uint64_t s_seq;
     __shared__ float s_wave1[6], s_wave2[6];
     const int bid = int(blockIdx.x), tid = int(threadIdx.x), nctas = int(gridDim.x);
-    if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
-    __syncthreads();
-    const uint64_t seq = s_seq;
-
-    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas));
+    const bool hs = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
 
     const int64_t stride_f = HAS_LATENT ? 3840LL : 3072LL;
     const int t_lo = int((int64_t(bid) * chunk_toks) / nctas);
@@ -4243,117 +4737,615 @@ void xgmi_ar_wide_prefill_3072_kernel(
     const bool do_read2      = (norm_w2 != nullptr && out2_bf16 != nullptr && (single_stream || read_logit2 != nullptr));
     const bool do_lat_norm   = HAS_LATENT && (latent_norm_w != nullptr && latent_out_bf16 != nullptr);
 
-    // Hop 0 -> p1_b0
+    // Hoist norm weights once per CTA instead of reloading on every token!
+    uint4 nw1_reg = make_uint4(0u, 0u, 0u, 0u), nw2_reg = make_uint4(0u, 0u, 0u, 0u);
+    float lnw_reg[12];
+    if (!HAS_LATENT || tid < 384) {
+        if (do_read1) nw1_reg = norm_w1[tid];
+        if (do_read2) nw2_reg = norm_w2[tid];
+    } else if constexpr (HAS_LATENT) {
+        if (do_lat_norm) load_bf16_12(latent_norm_w, tid - 384, lnw_reg);
+    }
+
+    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas), hs);
+
+    // Hop 0 -> p1_b0 (16B uint4 BF16_HOP0 cuts Hop-0 bytes 2x!)
     for (int lt = t_lo; lt < t_hi; ++lt) {
         const int t = tok_off + lt;
+        const int64_t buf_base = int64_t(lt) * stride_f;
         if (!HAS_LATENT || tid < 384) {
-            float v[8]; load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(t) * 3072LL, tid, v);
-            store_f32_8_uc(p1_b0, int64_t(lt) * stride_f, tid, v);
+            if constexpr (BF16_HOP0) {
+                const uint4 raw = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(t) * 3072LL)[tid];
+                glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + buf_base) + tid, raw);
+            } else {
+                float v[8]; load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(t) * 3072LL, tid, v);
+                store_f32_8_uc(p1_b0, buf_base, tid, v);
+            }
         } else if constexpr (HAS_LATENT) {
             float l[12]; load_latent_12_f32(latent_partial_f32, int64_t(t) * 768LL, tid - 384, l);
-            store_f32_12_uc(p1_b0, int64_t(lt) * stride_f + 3072LL, tid - 384, l);
+            store_f32_12_uc(p1_b0, buf_base + 3072LL, tid - 384, l);
         }
     }
-    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas));
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas), hs);
 
     if constexpr (TP_SIZE >= 4) {
         for (int lt = t_lo; lt < t_hi; ++lt) {
             const int t = tok_off + lt;
+            const int64_t buf_base = int64_t(lt) * stride_f;
             if (!HAS_LATENT || tid < 384) {
                 float v[8], p[8];
                 load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(t) * 3072LL, tid, v);
-                load_f32_8_glc(local_b0, int64_t(lt) * stride_f, tid, p);
+                if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + buf_base) + tid), p);
+                else                     load_f32_8_glc(local_b0, buf_base, tid, p);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], p[i], lt1);
-                store_f32_8_uc(p2_b1, int64_t(lt) * stride_f, tid, v);
-                store_f32_8_uc(local_b0, int64_t(lt) * stride_f, tid, v);
+                store_f32_8_uc(p2_b1, buf_base, tid, v);
+                store_f32_8_uc(local_b0, buf_base, tid, v);
             } else if constexpr (HAS_LATENT) {
                 float l[12], p[12];
                 load_latent_12_f32(latent_partial_f32, int64_t(t) * 768LL, tid - 384, l);
-                load_f32_12_glc(local_b0, int64_t(lt) * stride_f + 3072LL, tid - 384, p);
+                load_f32_12_glc(local_b0, buf_base + 3072LL, tid - 384, p);
                 #pragma unroll
                 for (int i = 0; i < 12; ++i) l[i] = det_add(l[i], p[i], lt1);
-                store_f32_12_uc(p2_b1, int64_t(lt) * stride_f + 3072LL, tid - 384, l);
-                store_f32_12_uc(local_b0, int64_t(lt) * stride_f + 3072LL, tid - 384, l);
+                store_f32_12_uc(p2_b1, buf_base + 3072LL, tid - 384, l);
+                store_f32_12_uc(local_b0, buf_base + 3072LL, tid - 384, l);
             }
         }
-        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas), hs);
     }
 
     if constexpr (TP_SIZE >= 8) {
         for (int lt = t_lo; lt < t_hi; ++lt) {
+            const int64_t buf_base = int64_t(lt) * stride_f;
             if (!HAS_LATENT || tid < 384) {
                 float v[8], p[8];
-                load_f32_8_glc(local_b0, int64_t(lt) * stride_f, tid, v);
-                load_f32_8_glc(local_b1, int64_t(lt) * stride_f, tid, p);
+                load_f32_8_glc(local_b0, buf_base, tid, v);
+                load_f32_8_glc(local_b1, buf_base, tid, p);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], p[i], lt2);
-                store_f32_8_uc(p3_b2, int64_t(lt) * stride_f, tid, v);
-                store_f32_8_uc(local_b1, int64_t(lt) * stride_f, tid, v);
+                store_f32_8_uc(p3_b2, buf_base, tid, v);
+                store_f32_8_uc(local_b1, buf_base, tid, v);
             } else if constexpr (HAS_LATENT) {
                 float l[12], p[12];
-                load_f32_12_glc(local_b0, int64_t(lt) * stride_f + 3072LL, tid - 384, l);
-                load_f32_12_glc(local_b1, int64_t(lt) * stride_f + 3072LL, tid - 384, p);
+                load_f32_12_glc(local_b0, buf_base + 3072LL, tid - 384, l);
+                load_f32_12_glc(local_b1, buf_base + 3072LL, tid - 384, p);
                 #pragma unroll
                 for (int i = 0; i < 12; ++i) l[i] = det_add(l[i], p[i], lt2);
-                store_f32_12_uc(p3_b2, int64_t(lt) * stride_f + 3072LL, tid - 384, l);
-                store_f32_12_uc(local_b1, int64_t(lt) * stride_f + 3072LL, tid - 384, l);
+                store_f32_12_uc(p3_b2, buf_base + 3072LL, tid - 384, l);
+                store_f32_12_uc(local_b1, buf_base + 3072LL, tid - 384, l);
             }
         }
-        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas), hs);
     }
 
     for (int lt = t_lo; lt < t_hi; ++lt) {
         const int t = tok_off + lt;
-        float v_main[8], v_lat[12], lnw_reg[12];
-        uint4 si_reg[3], nw1_reg = make_uint4(0, 0, 0, 0), nw2_reg = make_uint4(0, 0, 0, 0);
+        const int64_t buf_base = int64_t(lt) * stride_f;
+        float v_main[8], v_lat[12];
+        uint4 si_reg[3];
         if (!HAS_LATENT || tid < 384) {
             float p[8];
             if constexpr (TP_SIZE == 2) {
                 load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(t) * 3072LL, tid, v_main);
-                load_f32_8_glc(local_b0, int64_t(lt) * stride_f, tid, p);
+                if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + buf_base) + tid), p);
+                else                     load_f32_8_glc(local_b0, buf_base, tid, p);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) v_main[i] = det_add(v_main[i], p[i], lt1);
             } else if constexpr (TP_SIZE == 4) {
-                load_f32_8_glc(local_b0, int64_t(lt) * stride_f, tid, v_main);
-                load_f32_8_glc(local_b1, int64_t(lt) * stride_f, tid, p);
+                load_f32_8_glc(local_b0, buf_base, tid, v_main);
+                load_f32_8_glc(local_b1, buf_base, tid, p);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) v_main[i] = det_add(v_main[i], p[i], lt2);
             } else {
-                load_f32_8_glc(local_b1, int64_t(lt) * stride_f, tid, v_main);
-                load_f32_8_glc(local_b2, int64_t(lt) * stride_f, tid, p);
+                load_f32_8_glc(local_b1, buf_base, tid, v_main);
+                load_f32_8_glc(local_b2, buf_base, tid, p);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) v_main[i] = det_add(v_main[i], p[i], lt3);
+            }
+            if (single_stream) {
+                si_reg[0] = streams_in[int64_t(t) * 384LL + tid];
+            } else {
+                const uint4* sb = streams_in + int64_t(t) * (3LL * 384LL);
+                si_reg[0] = sb[0 * 384 + tid];
+                si_reg[1] = sb[1 * 384 + tid];
+                si_reg[2] = sb[2 * 384 + tid];
             }
         } else if constexpr (HAS_LATENT) {
             float p[12];
             if constexpr (TP_SIZE == 2) {
                 load_latent_12_f32(latent_partial_f32, int64_t(t) * 768LL, tid - 384, v_lat);
-                load_f32_12_glc(local_b0, int64_t(lt) * stride_f + 3072LL, tid - 384, p);
+                load_f32_12_glc(local_b0, buf_base + 3072LL, tid - 384, p);
                 #pragma unroll
                 for (int i = 0; i < 12; ++i) v_lat[i] = det_add(v_lat[i], p[i], lt1);
             } else if constexpr (TP_SIZE == 4) {
-                load_f32_12_glc(local_b0, int64_t(lt) * stride_f + 3072LL, tid - 384, v_lat);
-                load_f32_12_glc(local_b1, int64_t(lt) * stride_f + 3072LL, tid - 384, p);
+                load_f32_12_glc(local_b0, buf_base + 3072LL, tid - 384, v_lat);
+                load_f32_12_glc(local_b1, buf_base + 3072LL, tid - 384, p);
                 #pragma unroll
                 for (int i = 0; i < 12; ++i) v_lat[i] = det_add(v_lat[i], p[i], lt2);
             } else {
-                load_f32_12_glc(local_b1, int64_t(lt) * stride_f + 3072LL, tid - 384, v_lat);
-                load_f32_12_glc(local_b2, int64_t(lt) * stride_f + 3072LL, tid - 384, p);
+                load_f32_12_glc(local_b1, buf_base + 3072LL, tid - 384, v_lat);
+                load_f32_12_glc(local_b2, buf_base + 3072LL, tid - 384, p);
                 #pragma unroll
                 for (int i = 0; i < 12; ++i) v_lat[i] = det_add(v_lat[i], p[i], lt3);
             }
         }
-        prefetch_wide_epilogue_3072<HAS_LATENT>(t, tid, single_stream, streams_in, do_read1, norm_w1, do_read2, norm_w2, do_lat_norm, latent_norm_w, si_reg, nw1_reg, nw2_reg, lnw_reg);
         fused_wide_epilogue_3072<HAS_LATENT>(
             v_main, v_lat, t, tid, single_stream, (extra_before_ar == 0 && extra_bf16 != nullptr), extra_bf16,
             si_reg, nw1_reg, nw2_reg, lnw_reg, write_logit, retention_logit, streams_out,
             do_read1, read_logit1, out1_bf16, do_read2, read_logit2, out2_bf16,
             do_lat_norm, latent_out_bf16, max_forget, eps, s_wave1, s_wave2);
-        __syncthreads();
+        if (do_read1 || do_read2) __syncthreads();
     }
 
-    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas), hs);
+}
+
+// Token-Partitioned FP32-Exact Hypercube RS+AG Prefill Wide AR for TP=4 (2.0x less inter-OAM bytes, 0-ULP FP32 exact!)
+// Disjoint b2 regions (4*Q <= max_toks_buf): [0..Q-1] AG1 from P2, [Q..3Q-1] AG0 from P1, [3Q..4Q-1] own quad!
+template <bool HAS_LATENT, bool BF16_HOP0>
+__global__ __launch_bounds__(HAS_LATENT ? 448 : 384)
+void xgmi_ar_wide_prefill_rsag_tp4_3072_kernel(
+    float* __restrict__ local_b0, float* __restrict__ local_b1, float* __restrict__ local_b2,
+    float* __restrict__ p1_b0,    float* __restrict__ p2_b1,
+    float* __restrict__ p2_b2,    float* __restrict__ p1_b2,
+    uint64_t* __restrict__ local_flags, uint64_t* __restrict__ p1_flags, uint64_t* __restrict__ p2_flags,
+    uint64_t* __restrict__ seq_counter_dev, uint32_t lt_mask, int32_t cube_coord,
+    const void* __restrict__ partial_in, int32_t in_is_f32,
+    const uint16_t* __restrict__ extra_bf16, int32_t extra_before_ar,
+    const float* __restrict__ latent_partial_f32, const uint16_t* __restrict__ latent_norm_w,
+    uint16_t* __restrict__ latent_out_bf16,
+    const uint4* __restrict__ streams_in,
+    const uint16_t* __restrict__ write_logit, const uint16_t* __restrict__ retention_logit,
+    uint4* __restrict__ streams_out,
+    const uint16_t* __restrict__ read_logit1, const uint4* __restrict__ norm_w1, uint4* __restrict__ out1_bf16,
+    const uint16_t* __restrict__ read_logit2, const uint4* __restrict__ norm_w2, uint4* __restrict__ out2_bf16,
+    int32_t tok_off, int32_t chunk_toks, float max_forget, float eps
+) {
+    __shared__ float s_wave1[6], s_wave2[6];
+    const int bid = int(blockIdx.x), tid = int(threadIdx.x), nctas = int(gridDim.x);
+    const bool hs = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t s_rs =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const uint64_t s_ag = s_rs + 1ULL;
+
+    const int64_t stride_f = HAS_LATENT ? 3840LL : 3072LL;
+    const int Q  = chunk_toks >> 2;
+    const int c0 = cube_coord & 1;
+    const int c1 = (cube_coord >> 1) & 1;
+    const bool lt1 = (lt_mask & 1u) != 0u;
+    const bool lt2 = (lt_mask & 2u) != 0u;
+
+    const bool single_stream = (write_logit == nullptr && retention_logit == nullptr);
+    const bool do_read1      = (norm_w1 != nullptr && out1_bf16 != nullptr && (single_stream || read_logit1 != nullptr));
+    const bool do_read2      = (norm_w2 != nullptr && out2_bf16 != nullptr && (single_stream || read_logit2 != nullptr));
+    const bool do_lat_norm   = HAS_LATENT && (latent_norm_w != nullptr && latent_out_bf16 != nullptr);
+
+    uint4 nw1_reg = make_uint4(0u, 0u, 0u, 0u), nw2_reg = make_uint4(0u, 0u, 0u, 0u);
+    float lnw_reg[12];
+    if (!HAS_LATENT || tid < 384) {
+        if (do_read1) nw1_reg = norm_w1[tid];
+        if (do_read2) nw2_reg = norm_w2[tid];
+    } else if constexpr (HAS_LATENT) {
+        if (do_lat_norm) load_bf16_12(latent_norm_w, tid - 384, lnw_reg);
+    }
+
+    xgmi_pf_entry_barrier<4>(local_flags, p1_flags, p2_flags, local_flags, s_rs, static_cast<uint32_t>(nctas), hs);
+
+    const int h_lo = int((int64_t(bid) * (2 * Q)) / nctas);
+    const int h_hi = int((int64_t(bid + 1) * (2 * Q)) / nctas);
+    const int q_lo = int((int64_t(bid) * Q) / nctas);
+    const int q_hi = int((int64_t(bid + 1) * Q) / nctas);
+    const int t_lo = int((int64_t(bid) * chunk_toks) / nctas);
+    const int t_hi = int((int64_t(bid + 1) * chunk_toks) / nctas);
+
+    // RS0 (P1): send Half(1 - c0) [2Q tokens] -> p1_b0[0..2Q-1]
+    const int other_h_tok = tok_off + (1 - c0) * (2 * Q);
+    for (int i = h_lo; i < h_hi; ++i) {
+        const int t = other_h_tok + i;
+        const int64_t bo = int64_t(i) * stride_f;
+        if (!HAS_LATENT || tid < 384) {
+            if constexpr (BF16_HOP0) {
+                const uint4 raw = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(t) * 3072LL)[tid];
+                glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + bo) + tid, raw);
+            } else {
+                float v[8]; load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(t) * 3072LL, tid, v);
+                store_f32_8_uc(p1_b0, bo, tid, v);
+            }
+        } else if constexpr (HAS_LATENT) {
+            float l[12]; load_latent_12_f32(latent_partial_f32, int64_t(t) * 768LL, tid - 384, l);
+            store_f32_12_uc(p1_b0, bo + 3072LL, tid - 384, l);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_rs, 1ULL, static_cast<uint32_t>(nctas), hs);
+
+    // RS1 (P2): reduce Quad(c0, 1 - c1) [Q tokens] -> send FP32 to p2_b1[0..Q-1]
+    const int p2_q_tok = tok_off + (c0 * 2 + (1 - c1)) * Q;
+    for (int q = q_lo; q < q_hi; ++q) {
+        const int t = p2_q_tok + q;
+        const int64_t b0_off = int64_t((1 - c1) * Q + q) * stride_f;
+        const int64_t b1_off = int64_t(q) * stride_f;
+        if (!HAS_LATENT || tid < 384) {
+            float mv[8], pv[8];
+            load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(t) * 3072LL, tid, mv);
+            if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + b0_off) + tid), pv);
+            else                     load_f32_8_glc(local_b0, b0_off, tid, pv);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) mv[i] = det_add(mv[i], pv[i], lt1);
+            store_f32_8_uc(p2_b1, b1_off, tid, mv);
+        } else if constexpr (HAS_LATENT) {
+            float ml[12], pl[12];
+            load_latent_12_f32(latent_partial_f32, int64_t(t) * 768LL, tid - 384, ml);
+            load_f32_12_glc(local_b0, b0_off + 3072LL, tid - 384, pl);
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) ml[i] = det_add(ml[i], pl[i], lt1);
+            store_f32_12_uc(p2_b1, b1_off + 3072LL, tid - 384, ml);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_rs, 2ULL, static_cast<uint32_t>(nctas), hs);
+
+    // Reduce + AG1 (P2): complete owned Quad(c0, c1) -> write p2_b2[0..Q-1] AND local_b2[3Q..4Q-1]
+    const int my_q_tok = tok_off + (c0 * 2 + c1) * Q;
+    for (int q = q_lo; q < q_hi; ++q) {
+        const int t = my_q_tok + q;
+        const int64_t b0_off  = int64_t(c1 * Q + q) * stride_f;
+        const int64_t b1_off  = int64_t(q) * stride_f;
+        const int64_t own_off = int64_t(3 * Q + q) * stride_f;
+        if (!HAS_LATENT || tid < 384) {
+            float mv[8], p0[8], p1[8];
+            load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(t) * 3072LL, tid, mv);
+            if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + b0_off) + tid), p0);
+            else                     load_f32_8_glc(local_b0, b0_off, tid, p0);
+            load_f32_8_glc(local_b1, b1_off, tid, p1);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) mv[i] = det_add(det_add(mv[i], p0[i], lt1), p1[i], lt2);
+            store_f32_8_uc(p2_b2, b1_off, tid, mv);
+            store_f32_8_uc(local_b2, own_off, tid, mv);
+        } else if constexpr (HAS_LATENT) {
+            float ml[12], p0[12], p1[12];
+            load_latent_12_f32(latent_partial_f32, int64_t(t) * 768LL, tid - 384, ml);
+            load_f32_12_glc(local_b0, b0_off + 3072LL, tid - 384, p0);
+            load_f32_12_glc(local_b1, b1_off + 3072LL, tid - 384, p1);
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) ml[i] = det_add(det_add(ml[i], p0[i], lt1), p1[i], lt2);
+            store_f32_12_uc(p2_b2, b1_off + 3072LL, tid - 384, ml);
+            store_f32_12_uc(local_b2, own_off + 3072LL, tid - 384, ml);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_ag, 1ULL, static_cast<uint32_t>(nctas), hs);
+
+    // AG0 (P1): push Half(c0) in canonical order [c1_idx = 0, 1] -> p1_b2[Q..3Q-1]
+    for (int q = q_lo; q < q_hi; ++q) {
+        const int64_t own_off  = int64_t(3 * Q + q) * stride_f;
+        const int64_t peer_off = int64_t(q) * stride_f;
+        const int64_t dst_own  = int64_t(Q + c1 * Q + q) * stride_f;
+        const int64_t dst_peer = int64_t(Q + (1 - c1) * Q + q) * stride_f;
+        if (!HAS_LATENT || tid < 384) {
+            float u0[8], u1[8];
+            load_f32_8_glc(local_b2, own_off, tid, u0);
+            load_f32_8_glc(local_b2, peer_off, tid, u1);
+            store_f32_8_uc(p1_b2, dst_own, tid, u0);
+            store_f32_8_uc(p1_b2, dst_peer, tid, u1);
+        } else if constexpr (HAS_LATENT) {
+            float l0[12], l1[12];
+            load_f32_12_glc(local_b2, own_off + 3072LL, tid - 384, l0);
+            load_f32_12_glc(local_b2, peer_off + 3072LL, tid - 384, l1);
+            store_f32_12_uc(p1_b2, dst_own + 3072LL, tid - 384, l0);
+            store_f32_12_uc(p1_b2, dst_peer + 3072LL, tid - 384, l1);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_ag, 2ULL, static_cast<uint32_t>(nctas), hs);
+
+    // Balanced Fused WideRes Epilogue over all 4*Q tokens (perfect 64-CTA balance!)
+    const int my_quad = c0 * 2 + c1;
+    const int p2_quad = c0 * 2 + (1 - c1);
+    for (int lt = t_lo; lt < t_hi; ++lt) {
+        const int quad = lt / Q;
+        const int q    = lt - quad * Q;
+        int src_tok_slot;
+        if (quad == my_quad)      src_tok_slot = 3 * Q + q;
+        else if (quad == p2_quad) src_tok_slot = q;
+        else                      src_tok_slot = Q + (quad & 1) * Q + q;
+
+        const int t = tok_off + lt;
+        const int64_t src_off = int64_t(src_tok_slot) * stride_f;
+        float v_main[8], v_lat[12];
+        uint4 si_reg[3];
+        if (!HAS_LATENT || tid < 384) {
+            load_f32_8_glc(local_b2, src_off, tid, v_main);
+            if (single_stream) {
+                si_reg[0] = streams_in[int64_t(t) * 384LL + tid];
+            } else {
+                const uint4* sb = streams_in + int64_t(t) * (3LL * 384LL);
+                si_reg[0] = sb[0 * 384 + tid];
+                si_reg[1] = sb[1 * 384 + tid];
+                si_reg[2] = sb[2 * 384 + tid];
+            }
+        } else if constexpr (HAS_LATENT) {
+            load_f32_12_glc(local_b2, src_off + 3072LL, tid - 384, v_lat);
+        }
+        fused_wide_epilogue_3072<HAS_LATENT>(
+            v_main, v_lat, t, tid, single_stream, (extra_before_ar == 0 && extra_bf16 != nullptr), extra_bf16,
+            si_reg, nw1_reg, nw2_reg, lnw_reg, write_logit, retention_logit, streams_out,
+            do_read1, read_logit1, out1_bf16, do_read2, read_logit2, out2_bf16,
+            do_lat_norm, latent_out_bf16, max_forget, eps, s_wave1, s_wave2);
+        if (do_read1 || do_read2) __syncthreads();
+    }
+
+    xgmi_pf_exit_barrier<4>(local_flags, p1_flags, p2_flags, local_flags, seq_counter_dev, s_ag, static_cast<uint32_t>(nctas), hs);
+}
+
+// Token-Partitioned FP32-Exact Hypercube / Twisted-Cube RS+AG Prefill Wide AR for TP=8 (2.67x less inter-OAM bytes!)
+// Disjoint regions (6*E <= max_toks_buf):
+//   b0[0..4E-1]: RS0 from P1; b1[0..2E-1]: RS1 from P2, b1[2E..4E-1]: AG1 from P2, b1[4E..5E-1]: own;
+//   b2[0..E-1]: RS2 from P3, b2[E..2E-1]: AG2 from P3, b2[2E..6E-1]: AG0 from P1.
+template <bool HAS_LATENT, bool BF16_HOP0>
+__global__ __launch_bounds__(HAS_LATENT ? 448 : 384)
+void xgmi_ar_wide_prefill_rsag_tp8_3072_kernel(
+    float* __restrict__ local_b0, float* __restrict__ local_b1, float* __restrict__ local_b2,
+    float* __restrict__ p1_b0,    float* __restrict__ p2_b1,    float* __restrict__ p3_b2,
+    float* __restrict__ p1_b2,
+    uint64_t* __restrict__ local_flags, uint64_t* __restrict__ p1_flags,
+    uint64_t* __restrict__ p2_flags,    uint64_t* __restrict__ p3_flags,
+    uint64_t* __restrict__ seq_counter_dev, uint32_t lt_mask, int32_t cube_coord,
+    const void* __restrict__ partial_in, int32_t in_is_f32,
+    const uint16_t* __restrict__ extra_bf16, int32_t extra_before_ar,
+    const float* __restrict__ latent_partial_f32, const uint16_t* __restrict__ latent_norm_w,
+    uint16_t* __restrict__ latent_out_bf16,
+    const uint4* __restrict__ streams_in,
+    const uint16_t* __restrict__ write_logit, const uint16_t* __restrict__ retention_logit,
+    uint4* __restrict__ streams_out,
+    const uint16_t* __restrict__ read_logit1, const uint4* __restrict__ norm_w1, uint4* __restrict__ out1_bf16,
+    const uint16_t* __restrict__ read_logit2, const uint4* __restrict__ norm_w2, uint4* __restrict__ out2_bf16,
+    int32_t tok_off, int32_t chunk_toks, float max_forget, float eps
+) {
+    __shared__ float s_wave1[6], s_wave2[6];
+    const int bid = int(blockIdx.x), tid = int(threadIdx.x), nctas = int(gridDim.x);
+    const bool hs = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t s_rs =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const uint64_t s_ag = s_rs + 1ULL;
+
+    const int64_t stride_f = HAS_LATENT ? 3840LL : 3072LL;
+    const int E  = chunk_toks >> 3;
+    const int c0 = cube_coord & 1;
+    const int c1 = (cube_coord >> 1) & 1;
+    const int c2 = (cube_coord >> 2) & 1;
+    const bool lt1 = (lt_mask & 1u) != 0u;
+    const bool lt2 = (lt_mask & 2u) != 0u;
+    const bool lt3 = (lt_mask & 4u) != 0u;
+
+    const bool single_stream = (write_logit == nullptr && retention_logit == nullptr);
+    const bool do_read1      = (norm_w1 != nullptr && out1_bf16 != nullptr && (single_stream || read_logit1 != nullptr));
+    const bool do_read2      = (norm_w2 != nullptr && out2_bf16 != nullptr && (single_stream || read_logit2 != nullptr));
+    const bool do_lat_norm   = HAS_LATENT && (latent_norm_w != nullptr && latent_out_bf16 != nullptr);
+
+    uint4 nw1_reg = make_uint4(0u, 0u, 0u, 0u), nw2_reg = make_uint4(0u, 0u, 0u, 0u);
+    float lnw_reg[12];
+    if (!HAS_LATENT || tid < 384) {
+        if (do_read1) nw1_reg = norm_w1[tid];
+        if (do_read2) nw2_reg = norm_w2[tid];
+    } else if constexpr (HAS_LATENT) {
+        if (do_lat_norm) load_bf16_12(latent_norm_w, tid - 384, lnw_reg);
+    }
+
+    xgmi_pf_entry_barrier<8>(local_flags, p1_flags, p2_flags, p3_flags, s_rs, static_cast<uint32_t>(nctas), hs);
+
+    const int h_lo = int((int64_t(bid) * (4 * E)) / nctas);
+    const int h_hi = int((int64_t(bid + 1) * (4 * E)) / nctas);
+    const int q_lo = int((int64_t(bid) * (2 * E)) / nctas);
+    const int q_hi = int((int64_t(bid + 1) * (2 * E)) / nctas);
+    const int e_lo = int((int64_t(bid) * E) / nctas);
+    const int e_hi = int((int64_t(bid + 1) * E) / nctas);
+    const int t_lo = int((int64_t(bid) * chunk_toks) / nctas);
+    const int t_hi = int((int64_t(bid + 1) * chunk_toks) / nctas);
+
+    // RS0 (P1): send Half(1 - c0) [4E tokens] -> p1_b0[0..4E-1]
+    const int other_h_tok = tok_off + (1 - c0) * (4 * E);
+    for (int i = h_lo; i < h_hi; ++i) {
+        const int t = other_h_tok + i;
+        const int64_t bo = int64_t(i) * stride_f;
+        if (!HAS_LATENT || tid < 384) {
+            if constexpr (BF16_HOP0) {
+                const uint4 raw = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(t) * 3072LL)[tid];
+                glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + bo) + tid, raw);
+            } else {
+                float v[8]; load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(t) * 3072LL, tid, v);
+                store_f32_8_uc(p1_b0, bo, tid, v);
+            }
+        } else if constexpr (HAS_LATENT) {
+            float l[12]; load_latent_12_f32(latent_partial_f32, int64_t(t) * 768LL, tid - 384, l);
+            store_f32_12_uc(p1_b0, bo + 3072LL, tid - 384, l);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_rs, 1ULL, static_cast<uint32_t>(nctas), hs);
+
+    // RS1 (P2): reduce Quad(c0, 1 - c1) [2E tokens] -> p2_b1[0..2E-1]
+    const int p2_q_tok = tok_off + (c0 * 4 + (1 - c1) * 2) * E;
+    for (int q = q_lo; q < q_hi; ++q) {
+        const int t = p2_q_tok + q;
+        const int64_t b0_off = int64_t((1 - c1) * (2 * E) + q) * stride_f;
+        const int64_t b1_off = int64_t(q) * stride_f;
+        if (!HAS_LATENT || tid < 384) {
+            float mv[8], p0[8];
+            load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(t) * 3072LL, tid, mv);
+            if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + b0_off) + tid), p0);
+            else                     load_f32_8_glc(local_b0, b0_off, tid, p0);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) mv[i] = det_add(mv[i], p0[i], lt1);
+            store_f32_8_uc(p2_b1, b1_off, tid, mv);
+        } else if constexpr (HAS_LATENT) {
+            float ml[12], p0[12];
+            load_latent_12_f32(latent_partial_f32, int64_t(t) * 768LL, tid - 384, ml);
+            load_f32_12_glc(local_b0, b0_off + 3072LL, tid - 384, p0);
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) ml[i] = det_add(ml[i], p0[i], lt1);
+            store_f32_12_uc(p2_b1, b1_off + 3072LL, tid - 384, ml);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_rs, 2ULL, static_cast<uint32_t>(nctas), hs);
+
+    // RS2 (P3): reduce Eighth(c0, c1, 1 - c2) [E tokens] -> p3_b2[0..E-1]
+    const int p3_e_tok = tok_off + (c0 * 4 + c1 * 2 + (1 - c2)) * E;
+    for (int e = e_lo; e < e_hi; ++e) {
+        const int t = p3_e_tok + e;
+        const int64_t b0_off = int64_t((c1 * 2 + (1 - c2)) * E + e) * stride_f;
+        const int64_t b1_off = int64_t((1 - c2) * E + e) * stride_f;
+        const int64_t b2_off = int64_t(e) * stride_f;
+        if (!HAS_LATENT || tid < 384) {
+            float mv[8], p0[8], p1[8];
+            load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(t) * 3072LL, tid, mv);
+            if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + b0_off) + tid), p0);
+            else                     load_f32_8_glc(local_b0, b0_off, tid, p0);
+            load_f32_8_glc(local_b1, b1_off, tid, p1);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) mv[i] = det_add(det_add(mv[i], p0[i], lt1), p1[i], lt2);
+            store_f32_8_uc(p3_b2, b2_off, tid, mv);
+        } else if constexpr (HAS_LATENT) {
+            float ml[12], p0[12], p1[12];
+            load_latent_12_f32(latent_partial_f32, int64_t(t) * 768LL, tid - 384, ml);
+            load_f32_12_glc(local_b0, b0_off + 3072LL, tid - 384, p0);
+            load_f32_12_glc(local_b1, b1_off + 3072LL, tid - 384, p1);
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) ml[i] = det_add(det_add(ml[i], p0[i], lt1), p1[i], lt2);
+            store_f32_12_uc(p3_b2, b2_off + 3072LL, tid - 384, ml);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, s_rs, 3ULL, static_cast<uint32_t>(nctas), hs);
+
+    // Reduce + AG2 (P3): complete owned Eighth(c0, c1, c2) -> p3_b2[E..2E-1] AND local_b1[4E..5E-1]
+    const int my_e_tok = tok_off + (c0 * 4 + c1 * 2 + c2) * E;
+    for (int e = e_lo; e < e_hi; ++e) {
+        const int t = my_e_tok + e;
+        const int64_t b0_off  = int64_t((c1 * 2 + c2) * E + e) * stride_f;
+        const int64_t b1_off  = int64_t(c2 * E + e) * stride_f;
+        const int64_t b2_off  = int64_t(e) * stride_f;
+        const int64_t ag2_off = int64_t(E + e) * stride_f;
+        const int64_t own_off = int64_t(4 * E + e) * stride_f;
+        if (!HAS_LATENT || tid < 384) {
+            float mv[8], p0[8], p1[8], p2[8];
+            load_local_8(partial_in, in_is_f32, extra_bf16, extra_before_ar, int64_t(t) * 3072LL, tid, mv);
+            if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + b0_off) + tid), p0);
+            else                     load_f32_8_glc(local_b0, b0_off, tid, p0);
+            load_f32_8_glc(local_b1, b1_off, tid, p1);
+            load_f32_8_glc(local_b2, b2_off, tid, p2);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) mv[i] = det_add(det_add(det_add(mv[i], p0[i], lt1), p1[i], lt2), p2[i], lt3);
+            store_f32_8_uc(p3_b2, ag2_off, tid, mv);
+            store_f32_8_uc(local_b1, own_off, tid, mv);
+        } else if constexpr (HAS_LATENT) {
+            float ml[12], p0[12], p1[12], p2[12];
+            load_latent_12_f32(latent_partial_f32, int64_t(t) * 768LL, tid - 384, ml);
+            load_f32_12_glc(local_b0, b0_off + 3072LL, tid - 384, p0);
+            load_f32_12_glc(local_b1, b1_off + 3072LL, tid - 384, p1);
+            load_f32_12_glc(local_b2, b2_off + 3072LL, tid - 384, p2);
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) ml[i] = det_add(det_add(det_add(ml[i], p0[i], lt1), p1[i], lt2), p2[i], lt3);
+            store_f32_12_uc(p3_b2, ag2_off + 3072LL, tid - 384, ml);
+            store_f32_12_uc(local_b1, own_off + 3072LL, tid - 384, ml);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, s_ag, 1ULL, static_cast<uint32_t>(nctas), hs);
+
+    // AG1 (P2): push Quad(c0, c1) in canonical c2 order -> p2_b1[2E..4E-1]
+    for (int e = e_lo; e < e_hi; ++e) {
+        const int64_t own_off  = int64_t(4 * E + e) * stride_f;
+        const int64_t p3_off   = int64_t(E + e) * stride_f;
+        const int64_t dst_own  = int64_t(2 * E + c2 * E + e) * stride_f;
+        const int64_t dst_p3   = int64_t(2 * E + (1 - c2) * E + e) * stride_f;
+        if (!HAS_LATENT || tid < 384) {
+            float u0[8], u1[8];
+            load_f32_8_glc(local_b1, own_off, tid, u0);
+            load_f32_8_glc(local_b2, p3_off, tid, u1);
+            store_f32_8_uc(p2_b1, dst_own, tid, u0);
+            store_f32_8_uc(p2_b1, dst_p3, tid, u1);
+        } else if constexpr (HAS_LATENT) {
+            float l0[12], l1[12];
+            load_f32_12_glc(local_b1, own_off + 3072LL, tid - 384, l0);
+            load_f32_12_glc(local_b2, p3_off + 3072LL, tid - 384, l1);
+            store_f32_12_uc(p2_b1, dst_own + 3072LL, tid - 384, l0);
+            store_f32_12_uc(p2_b1, dst_p3 + 3072LL, tid - 384, l1);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_ag, 2ULL, static_cast<uint32_t>(nctas), hs);
+
+    // AG0 (P1): push Half(c0) in canonical (c1, c2) order -> p1_b2[2E..6E-1]
+    for (int e = e_lo; e < e_hi; ++e) {
+        const int64_t own_off  = int64_t(4 * E + e) * stride_f;
+        const int64_t p3_off   = int64_t(E + e) * stride_f;
+        const int64_t p2_0_off = int64_t(2 * E + e) * stride_f;
+        const int64_t p2_1_off = int64_t(3 * E + e) * stride_f;
+        const int64_t d_own    = int64_t(2 * E + (c1 * 2 + c2) * E + e) * stride_f;
+        const int64_t d_p3     = int64_t(2 * E + (c1 * 2 + (1 - c2)) * E + e) * stride_f;
+        const int64_t d_p2_0   = int64_t(2 * E + ((1 - c1) * 2 + 0) * E + e) * stride_f;
+        const int64_t d_p2_1   = int64_t(2 * E + ((1 - c1) * 2 + 1) * E + e) * stride_f;
+        if (!HAS_LATENT || tid < 384) {
+            float u0[8], u1[8];
+            load_f32_8_glc(local_b1, own_off, tid, u0);
+            load_f32_8_glc(local_b2, p3_off, tid, u1);
+            store_f32_8_uc(p1_b2, d_own, tid, u0);
+            store_f32_8_uc(p1_b2, d_p3, tid, u1);
+            load_f32_8_glc(local_b1, p2_0_off, tid, u0);
+            load_f32_8_glc(local_b1, p2_1_off, tid, u1);
+            store_f32_8_uc(p1_b2, d_p2_0, tid, u0);
+            store_f32_8_uc(p1_b2, d_p2_1, tid, u1);
+        } else if constexpr (HAS_LATENT) {
+            float l0[12], l1[12];
+            load_f32_12_glc(local_b1, own_off + 3072LL, tid - 384, l0);
+            load_f32_12_glc(local_b2, p3_off + 3072LL, tid - 384, l1);
+            store_f32_12_uc(p1_b2, d_own + 3072LL, tid - 384, l0);
+            store_f32_12_uc(p1_b2, d_p3 + 3072LL, tid - 384, l1);
+            load_f32_12_glc(local_b1, p2_0_off + 3072LL, tid - 384, l0);
+            load_f32_12_glc(local_b1, p2_1_off + 3072LL, tid - 384, l1);
+            store_f32_12_uc(p1_b2, d_p2_0 + 3072LL, tid - 384, l0);
+            store_f32_12_uc(p1_b2, d_p2_1 + 3072LL, tid - 384, l1);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_ag, 3ULL, static_cast<uint32_t>(nctas), hs);
+
+    // Balanced Fused WideRes Epilogue over all 8*E tokens
+    const int my_eig = c0 * 4 + c1 * 2 + c2;
+    const int p3_eig = c0 * 4 + c1 * 2 + (1 - c2);
+    for (int lt = t_lo; lt < t_hi; ++lt) {
+        const int eig = lt / E;
+        const int e   = lt - eig * E;
+        const float* src_buf = local_b2;
+        int src_slot = 0;
+        if (eig == my_eig) {
+            src_buf = local_b1; src_slot = 4 * E + e;
+        } else if (eig == p3_eig) {
+            src_buf = local_b2; src_slot = E + e;
+        } else if ((eig >> 2) == c0) {
+            src_buf = local_b1; src_slot = 2 * E + (eig & 1) * E + e;
+        } else {
+            src_buf = local_b2; src_slot = 2 * E + (eig & 3) * E + e;
+        }
+
+        const int t = tok_off + lt;
+        const int64_t src_off = int64_t(src_slot) * stride_f;
+        float v_main[8], v_lat[12];
+        uint4 si_reg[3];
+        if (!HAS_LATENT || tid < 384) {
+            load_f32_8_glc(src_buf, src_off, tid, v_main);
+            if (single_stream) {
+                si_reg[0] = streams_in[int64_t(t) * 384LL + tid];
+            } else {
+                const uint4* sb = streams_in + int64_t(t) * (3LL * 384LL);
+                si_reg[0] = sb[0 * 384 + tid];
+                si_reg[1] = sb[1 * 384 + tid];
+                si_reg[2] = sb[2 * 384 + tid];
+            }
+        } else if constexpr (HAS_LATENT) {
+            load_f32_12_glc(src_buf, src_off + 3072LL, tid - 384, v_lat);
+        }
+        fused_wide_epilogue_3072<HAS_LATENT>(
+            v_main, v_lat, t, tid, single_stream, (extra_before_ar == 0 && extra_bf16 != nullptr), extra_bf16,
+            si_reg, nw1_reg, nw2_reg, lnw_reg, write_logit, retention_logit, streams_out,
+            do_read1, read_logit1, out1_bf16, do_read2, read_logit2, out2_bf16,
+            do_lat_norm, latent_out_bf16, max_forget, eps, s_wave1, s_wave2);
+        if (do_read1 || do_read2) __syncthreads();
+    }
+
+    xgmi_pf_exit_barrier<8>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, s_ag, static_cast<uint32_t>(nctas), hs);
 }
 
 // TP=4 Direct-Link Tree Prefill Wide AR (100% 1-hop xGMI + BF16_HOP0 + ZERO double reload + Hub signals Leaf before epilogue!)
@@ -4556,15 +5548,15 @@ __device__ __forceinline__ void fused_hc_epilogue_2048(
     const float y[8], int t, int tid, bool do_hc, bool do_norm,
     uint16_t* __restrict__ y_out_bf16, uint16_t* __restrict__ h_out_bf16,
     uint16_t* __restrict__ h_norm_out_bf16,
-    const uint4 h_in_reg[4], const float iw_reg[4], const uint4 nw_reg[4],
+    uint4 h_in_reg[4], const float iw_reg[4], const uint4 nw_reg[4],
     float eps, float s_wave4[16]
 ) {
     if (y_out_bf16 != nullptr) {
         reinterpret_cast<uint4*>(y_out_bf16 + int64_t(t) * 2048LL)[tid] = pack_f32_to_u4_bf16(y);
     }
     if (do_hc) {
+        // Reuse h_in_reg[s] in-place for packed BF16 h_next -> saves 16 VGPRs, 0 spills, 0-ULP bit-exact!
         uint4* ho = reinterpret_cast<uint4*>(h_out_bf16 + int64_t(t) * 8192LL);
-        uint4 h_next_u4[4];
         const int wave = tid >> 6, lane = tid & 63;
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
@@ -4573,11 +5565,12 @@ __device__ __forceinline__ void fused_hc_epilogue_2048(
             const float w_inj = iw_reg[s];
             #pragma unroll
             for (int i = 0; i < 8; ++i) hn[i] = fmaf(y[i], w_inj, hf[i]);
-            h_next_u4[s] = pack_f32_to_u4_bf16(hn);
-            ho[s * 256 + tid] = h_next_u4[s];
+            const uint4 packed = pack_f32_to_u4_bf16(hn);
+            h_in_reg[s] = packed;
+            ho[s * 256 + tid] = packed;
             if (do_norm) {
                 float xb[8], sq = 0.0f;
-                unpack_u4_bf16_to_f32(h_next_u4[s], xb);
+                unpack_u4_bf16_to_f32(packed, xb);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) sq += xb[i] * xb[i];
                 const float ws = warp_sum_f32(sq);
@@ -4592,7 +5585,7 @@ __device__ __forceinline__ void fused_hc_epilogue_2048(
                 const float tot = (s_wave4[s * 4 + 0] + s_wave4[s * 4 + 1]) + (s_wave4[s * 4 + 2] + s_wave4[s * 4 + 3]);
                 const float inv_rms = rsqrtf(tot * (1.0f / 2048.0f) + eps);
                 float xb[8], nw[8], nf[8];
-                unpack_u4_bf16_to_f32(h_next_u4[s], xb);
+                unpack_u4_bf16_to_f32(h_in_reg[s], xb);
                 unpack_u4_bf16_to_f32(nw_reg[s], nw);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) nf[i] = (xb[i] * inv_rms) * (1.0f + nw[i]);
@@ -4633,12 +5626,73 @@ void hc_tp1_generic_kernel(
     __shared__ float s_wave[4];
     const int t = int(blockIdx.x), tid = int(threadIdx.x);
     if (t >= num_tokens) return;
-    const float* pf = static_cast<const float*>(partial_in);
-    const uint16_t* pb = static_cast<const uint16_t*>(partial_in);
-    const uint16_t* sh = static_cast<const uint16_t*>(shared_in_bf16);
     const bool do_hc   = (h_in_bf16 != nullptr && h_out_bf16 != nullptr && inj_w_f32 != nullptr);
     const bool do_norm = do_hc && (h_norm_out_bf16 != nullptr && next_hc_norm_w != nullptr);
     const int64_t base = int64_t(t) * H;
+
+    const bool vec8 = ((H & 7) == 0) &&
+                      ((reinterpret_cast<uintptr_t>(partial_in) & 15u) == 0u) &&
+                      (shared_in_bf16 == nullptr || (reinterpret_cast<uintptr_t>(shared_in_bf16) & 15u) == 0u) &&
+                      (y_out_bf16 == nullptr || (reinterpret_cast<uintptr_t>(y_out_bf16) & 15u) == 0u) &&
+                      (!do_hc || (((reinterpret_cast<uintptr_t>(h_in_bf16) & 15u) == 0u) &&
+                                  ((reinterpret_cast<uintptr_t>(h_out_bf16) & 15u) == 0u))) &&
+                      (!do_norm || (((reinterpret_cast<uintptr_t>(next_hc_norm_w) & 15u) == 0u) &&
+                                    ((reinterpret_cast<uintptr_t>(h_norm_out_bf16) & 15u) == 0u)));
+
+    if (vec8) {
+        const int H8 = H >> 3;
+        if (y_out_bf16 != nullptr) {
+            uint4* yo4 = reinterpret_cast<uint4*>(y_out_bf16 + base);
+            for (int i8 = tid; i8 < H8; i8 += 256) {
+                float y[8];
+                load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, base, i8, y);
+                yo4[i8] = pack_f32_to_u4_bf16(y);
+            }
+        }
+        if (do_hc) {
+            const float* iw = inj_w_f32 + int64_t(t) * 4;
+            for (int s = 0; s < 4; ++s) {
+                const float wi = iw[s];
+                const int64_t hb8 = (int64_t(t) * 4 + s) * H8;
+                const uint4* hi4 = reinterpret_cast<const uint4*>(h_in_bf16) + hb8;
+                uint4*       ho4 = reinterpret_cast<uint4*>(h_out_bf16) + hb8;
+                float sq = 0.0f;
+                for (int i8 = tid; i8 < H8; i8 += 256) {
+                    float y[8], hf[8], hn[8];
+                    load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, base, i8, y);
+                    unpack_u4_bf16_to_f32(hi4[i8], hf);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) hn[i] = fmaf(y[i], wi, hf[i]);
+                    const uint4 hnp = pack_f32_to_u4_bf16(hn);
+                    ho4[i8] = hnp;
+                    if (do_norm) {
+                        float xb[8];
+                        unpack_u4_bf16_to_f32(hnp, xb);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) sq += xb[i] * xb[i];
+                    }
+                }
+                if (do_norm) {
+                    const float inv_rms = rsqrtf(block_sum_256(sq, s_wave) / float(H) + eps);
+                    const uint4* nw4  = reinterpret_cast<const uint4*>(next_hc_norm_w) + int64_t(s) * H8;
+                    uint4*       hno4 = reinterpret_cast<uint4*>(h_norm_out_bf16) + hb8;
+                    for (int i8 = tid; i8 < H8; i8 += 256) {
+                        float xb[8], nw[8], nf[8];
+                        unpack_u4_bf16_to_f32(ho4[i8], xb);
+                        unpack_u4_bf16_to_f32(nw4[i8], nw);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) nf[i] = (xb[i] * inv_rms) * (1.0f + nw[i]);
+                        hno4[i8] = pack_f32_to_u4_bf16(nf);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const float* pf = static_cast<const float*>(partial_in);
+    const uint16_t* pb = static_cast<const uint16_t*>(partial_in);
+    const uint16_t* sh = static_cast<const uint16_t*>(shared_in_bf16);
     if (y_out_bf16 != nullptr) {
         for (int d = tid; d < H; d += 256) {
             float y = in_is_f32 ? pf[base + d] : bf16_to_f32(pb[base + d]);
@@ -4685,41 +5739,38 @@ void xgmi_ar_hc_decode_2048_kernel(
     uint16_t* __restrict__ h_out_bf16, const uint16_t* __restrict__ next_hc_norm_w,
     uint16_t* __restrict__ h_norm_out_bf16, float eps
 ) {
-    __shared__ uint64_t s_seq;
     __shared__ float s_wave4[16];
     const int bid   = SINGLE_TOK ? 0 : int(blockIdx.x);
     const int fslot = SINGLE_TOK ? 0 : cta_flag_slot(bid);
     const int tid   = int(threadIdx.x);
-    if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
-
-    float v[8];
-    uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
-    if constexpr (BF16_HOP0) {
-        raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(bid) * 2048LL)[tid];
-    } else {
-        load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(bid) * 2048LL, tid, v);
-    }
-    __syncthreads();
-    const uint64_t seq = s_seq;
+    const bool hs   = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
     const bool do_hc   = (h_in_bf16 != nullptr && h_out_bf16 != nullptr && inj_w_f32 != nullptr);
     const bool do_norm = do_hc && (h_norm_out_bf16 != nullptr && next_hc_norm_w != nullptr);
     uint4 hi_r[4], nw_r[4]; float iw_r[4];
 
+    float v[8];
+    [[maybe_unused]] uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
     if constexpr (BF16_HOP0) {
+        raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(bid) * 2048LL)[tid];
         glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + ring_base) + tid, raw_bf16);
-        unpack_u4_bf16_to_f32(raw_bf16, v);
     } else {
+        load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(bid) * 2048LL, tid, v);
         store_f32_8_uc(p1_b0, ring_base, tid, v);
     }
     wave_drain_vmcnt();
     __syncthreads();
     if constexpr (TP_SIZE == 2) {
-        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq);
+        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs);
+        if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(raw_bf16, v);
         prefetch_hc_epilogue_2048(bid, tid, do_hc, do_norm, h_in_bf16, inj_w_f32, next_hc_norm_w, hi_r, iw_r, nw_r);
-        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq);
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs);
     } else {
-        if (tid == 0) { xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq); }
+        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs);
+        if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(raw_bf16, v);
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs);
     }
     __syncthreads();
     {
@@ -4735,11 +5786,11 @@ void xgmi_ar_hc_decode_2048_kernel(
         wave_drain_vmcnt();
         __syncthreads();
         if constexpr (TP_SIZE == 4) {
-            if (tid == 0) xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq);
+            if (tid == 0) xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq, hs);
             prefetch_hc_epilogue_2048(bid, tid, do_hc, do_norm, h_in_bf16, inj_w_f32, next_hc_norm_w, hi_r, iw_r, nw_r);
-            if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq);
+            if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq, hs);
         } else {
-            if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq); }
+            if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq, hs); }
         }
         __syncthreads();
         float pv[8]; load_f32_8_glc(local_b1, ring_base, tid, pv);
@@ -4751,9 +5802,9 @@ void xgmi_ar_hc_decode_2048_kernel(
         store_f32_8_uc(p3_b2, ring_base, tid, v);
         wave_drain_vmcnt();
         __syncthreads();
-        if (tid == 0) xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq);
+        if (tid == 0) xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq, hs);
         prefetch_hc_epilogue_2048(bid, tid, do_hc, do_norm, h_in_bf16, inj_w_f32, next_hc_norm_w, hi_r, iw_r, nw_r);
-        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq);
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq, hs);
         __syncthreads();
         float pv[8]; load_f32_8_glc(local_b2, ring_base, tid, pv);
         const bool lt3 = (lt_mask & 4u) != 0u;
@@ -4761,14 +5812,126 @@ void xgmi_ar_hc_decode_2048_kernel(
         for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], pv[i], lt3);
     }
 
+    if constexpr (SINGLE_TOK) {
+        if (tid == 0) {
+            __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+
     fused_hc_epilogue_2048(v, bid, tid, do_hc, do_norm, y_out_bf16, h_out_bf16, h_norm_out_bf16, hi_r, iw_r, nw_r, eps, s_wave4);
+
+    if constexpr (!SINGLE_TOK) {
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
+                                                   __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+            if (done == static_cast<uint32_t>(gridDim.x)) {
+                __hip_atomic_store(u32_ptr(local_flags, kU64LocalDone), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+    }
+}
+
+// 1-Shot Direct All-to-All FullMesh Qwen4 HC Decode (1 RTT for MI300X/MI325X/MI355X FULL_MESH4/8, 0-ULP bit-exact!)
+template <int TP_SIZE, bool SINGLE_TOK, bool BF16_HOP0>
+__global__ __launch_bounds__(256)
+void xgmi_ar_hc_decode_fullmesh_2048_kernel(
+    PeerPtrTable8 tbl, int32_t my_rank,
+    uint64_t* __restrict__ seq_counter_dev, int64_t ring_dim,
+    const void* __restrict__ partial_in, int32_t in_is_f32, const void* __restrict__ shared_in_bf16,
+    uint16_t* __restrict__ y_out_bf16,
+    const uint16_t* __restrict__ h_in_bf16, const float* __restrict__ inj_w_f32,
+    uint16_t* __restrict__ h_out_bf16, const uint16_t* __restrict__ next_hc_norm_w,
+    uint16_t* __restrict__ h_norm_out_bf16, float eps
+) {
+    __shared__ float s_wave4[16];
+    const int bid = SINGLE_TOK ? 0 : int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    uint64_t* local_flags = select_peer8(tbl.flags, my_rank);
+    float*    local_b0    = static_cast<float*>(select_peer8(tbl.b0, my_rank));
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const int64_t slot_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid * TP_SIZE) * ring_dim;
+    const int64_t dst_off   = slot_base + int64_t(my_rank) * ring_dim;
+
+    const bool do_hc   = (h_in_bf16 != nullptr && h_out_bf16 != nullptr && inj_w_f32 != nullptr);
+    const bool do_norm = do_hc && (h_norm_out_bf16 != nullptr && next_hc_norm_w != nullptr);
+    uint4 hi_r[4], nw_r[4]; float iw_r[4];
+
+    float v[8];
+    [[maybe_unused]] uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (BF16_HOP0) {
+        raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(bid) * 2048LL)[tid];
+    } else {
+        load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(bid) * 2048LL, tid, v);
+    }
+    #pragma unroll
+    for (int d = 0; d < TP_SIZE; ++d) {
+        if (d != my_rank) {
+            float* dst_b0 = static_cast<float*>(select_peer8(tbl.b0, d));
+            if constexpr (BF16_HOP0) glc_slc_store_u4(reinterpret_cast<uint4*>(dst_b0 + dst_off) + tid, raw_bf16);
+            else                     store_f32_8_uc(dst_b0, dst_off, tid, v);
+        }
+    }
+    wave_drain_vmcnt();
+    __syncthreads();
+
+    if (tid < TP_SIZE && tid != my_rank) {
+        uint64_t* dst_fl = select_peer8(tbl.flags, tid);
+        xgmi_signal_uc64(&dst_fl[kU64Data0 + fullmesh_flag_slot<TP_SIZE, SINGLE_TOK>(bid, my_rank)], seq);
+    }
+    if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(raw_bf16, v);
+    prefetch_hc_epilogue_2048(bid, tid, do_hc, do_norm, h_in_bf16, inj_w_f32, next_hc_norm_w, hi_r, iw_r, nw_r);
+    if (tid < TP_SIZE && tid != my_rank) {
+        xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fullmesh_flag_slot<TP_SIZE, SINGLE_TOK>(bid, tid)], seq);
+    }
+    __syncthreads();
+
+    // Low-VGPR exact binary-tree reduction in canonical rank order (0+1)+(2+3) [+ ((4+5)+(6+7))] -> 0 spills!
+    {
+        auto load_rk = [&](int rk, float out[8]) {
+            if (rk == my_rank) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) out[i] = v[i];
+            } else {
+                const int64_t roff = slot_base + int64_t(rk) * ring_dim;
+                if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + roff) + tid), out);
+                else                     load_f32_8_glc(local_b0, roff, tid, out);
+            }
+        };
+        float a[8], b[8], acc0[8];
+        load_rk(0, a); load_rk(1, b);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc0[i] = a[i] + b[i];
+        load_rk(2, a); load_rk(3, b);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc0[i] = acc0[i] + (a[i] + b[i]);
+        if constexpr (TP_SIZE == 8) {
+            float acc1[8];
+            load_rk(4, a); load_rk(5, b);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc1[i] = a[i] + b[i];
+            load_rk(6, a); load_rk(7, b);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc0[i] = acc0[i] + (acc1[i] + (a[i] + b[i]));
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = acc0[i];
+    }
 
     if constexpr (SINGLE_TOK) {
         if (tid == 0) {
             __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
-    } else {
+    }
+
+    fused_hc_epilogue_2048(v, bid, tid, do_hc, do_norm, y_out_bf16, h_out_bf16, h_norm_out_bf16, hi_r, iw_r, nw_r, eps, s_wave4);
+
+    if constexpr (!SINGLE_TOK) {
         __syncthreads();
         if (tid == 0) {
             uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
@@ -4796,26 +5959,24 @@ void xgmi_ar_hc_decode_tree4_2048_kernel(
     uint16_t* __restrict__ h_out_bf16, const uint16_t* __restrict__ next_hc_norm_w,
     uint16_t* __restrict__ h_norm_out_bf16, float eps
 ) {
-    __shared__ uint64_t s_seq;
     __shared__ float s_wave4[16];
     const int bid   = SINGLE_TOK ? 0 : int(blockIdx.x);
     const int fslot = SINGLE_TOK ? 0 : cta_flag_slot(bid);
     const int tid   = int(threadIdx.x);
-    if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
+    const bool do_hc   = (h_in_bf16 != nullptr && h_out_bf16 != nullptr && inj_w_f32 != nullptr);
+    const bool do_norm = do_hc && (h_norm_out_bf16 != nullptr && next_hc_norm_w != nullptr);
+    uint4 hi_r[4], nw_r[4]; float iw_r[4];
 
     float v[8];
-    uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
+    [[maybe_unused]] uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
     if constexpr (BF16_HOP0 && !IS_HUB) {
         raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(bid) * 2048LL)[tid];
     } else {
         load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(bid) * 2048LL, tid, v);
     }
-    __syncthreads();
-    const uint64_t seq = s_seq;
-    const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
-    const bool do_hc   = (h_in_bf16 != nullptr && h_out_bf16 != nullptr && inj_w_f32 != nullptr);
-    const bool do_norm = do_hc && (h_norm_out_bf16 != nullptr && next_hc_norm_w != nullptr);
-    uint4 hi_r[4], nw_r[4]; float iw_r[4];
 
     if constexpr (!IS_HUB) {
         if constexpr (BF16_HOP0) glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + ring_base) + tid, raw_bf16);
@@ -4857,14 +6018,16 @@ void xgmi_ar_hc_decode_tree4_2048_kernel(
         if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data2 + fslot], seq);
     }
 
-    fused_hc_epilogue_2048(v, bid, tid, do_hc, do_norm, y_out_bf16, h_out_bf16, h_norm_out_bf16, hi_r, iw_r, nw_r, eps, s_wave4);
-
     if constexpr (SINGLE_TOK) {
         if (tid == 0) {
             __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
-    } else {
+    }
+
+    fused_hc_epilogue_2048(v, bid, tid, do_hc, do_norm, y_out_bf16, h_out_bf16, h_norm_out_bf16, hi_r, iw_r, nw_r, eps, s_wave4);
+
+    if constexpr (!SINGLE_TOK) {
         __syncthreads();
         if (tid == 0) {
             uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
@@ -4878,7 +6041,8 @@ void xgmi_ar_hc_decode_tree4_2048_kernel(
     }
 }
 
-template <int TP_SIZE>
+// Prefill Qwen4 HC AR (chunked 16B uint4/float4 pipeline, BF16_HOP0 + hoisted norm weights + host_staged safe!)
+template <int TP_SIZE, bool BF16_HOP0>
 __global__ __launch_bounds__(256)
 void xgmi_ar_hc_prefill_2048_kernel(
     float* __restrict__ local_b0, float* __restrict__ local_b1, float* __restrict__ local_b2,
@@ -4893,14 +6057,11 @@ void xgmi_ar_hc_prefill_2048_kernel(
     uint16_t* __restrict__ h_norm_out_bf16,
     int32_t tok_off, int32_t chunk_toks, float eps
 ) {
-    __shared__ uint64_t s_seq;
     __shared__ float s_wave4[16];
     const int bid = int(blockIdx.x), tid = int(threadIdx.x), nctas = int(gridDim.x);
-    if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
-    __syncthreads();
-    const uint64_t seq = s_seq;
-
-    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas));
+    const bool hs = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
 
     const int t_lo = int((int64_t(bid) * chunk_toks) / nctas);
     const int t_hi = int((int64_t(bid + 1) * chunk_toks) / nctas);
@@ -4908,64 +6069,542 @@ void xgmi_ar_hc_prefill_2048_kernel(
     const bool do_hc   = (h_in_bf16 != nullptr && h_out_bf16 != nullptr && inj_w_f32 != nullptr);
     const bool do_norm = do_hc && (h_norm_out_bf16 != nullptr && next_hc_norm_w != nullptr);
 
-    for (int lt = t_lo; lt < t_hi; ++lt) {
-        float v[8];
-        load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(tok_off + lt) * 2048LL, tid, v);
-        store_f32_8_uc(p1_b0, int64_t(lt) * 2048LL, tid, v);
+    // Hoist 4x norm weights once per CTA!
+    uint4 nw_r[4];
+    if (do_norm) {
+        const uint4* nw = reinterpret_cast<const uint4*>(next_hc_norm_w);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) nw_r[s] = nw[s * 256 + tid];
     }
-    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas));
+
+    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas), hs);
+
+    for (int lt = t_lo; lt < t_hi; ++lt) {
+        const int t = tok_off + lt;
+        const int64_t bo = int64_t(lt) * 2048LL;
+        if constexpr (BF16_HOP0) {
+            const uint4 raw = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(t) * 2048LL)[tid];
+            glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + bo) + tid, raw);
+        } else {
+            float v[8];
+            load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, v);
+            store_f32_8_uc(p1_b0, bo, tid, v);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas), hs);
 
     if constexpr (TP_SIZE >= 4) {
         for (int lt = t_lo; lt < t_hi; ++lt) {
+            const int t = tok_off + lt;
+            const int64_t bo = int64_t(lt) * 2048LL;
             float v[8], p[8];
-            load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(tok_off + lt) * 2048LL, tid, v);
-            load_f32_8_glc(local_b0, int64_t(lt) * 2048LL, tid, p);
+            load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, v);
+            if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + bo) + tid), p);
+            else                     load_f32_8_glc(local_b0, bo, tid, p);
             #pragma unroll
             for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], p[i], lt1);
-            store_f32_8_uc(p2_b1, int64_t(lt) * 2048LL, tid, v);
-            store_f32_8_uc(local_b0, int64_t(lt) * 2048LL, tid, v);
+            store_f32_8_uc(p2_b1, bo, tid, v);
+            store_f32_8_uc(local_b0, bo, tid, v);
         }
-        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas), hs);
     }
     if constexpr (TP_SIZE >= 8) {
         for (int lt = t_lo; lt < t_hi; ++lt) {
+            const int64_t bo = int64_t(lt) * 2048LL;
             float v[8], p[8];
-            load_f32_8_glc(local_b0, int64_t(lt) * 2048LL, tid, v);
-            load_f32_8_glc(local_b1, int64_t(lt) * 2048LL, tid, p);
+            load_f32_8_glc(local_b0, bo, tid, v);
+            load_f32_8_glc(local_b1, bo, tid, p);
             #pragma unroll
             for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], p[i], lt2);
-            store_f32_8_uc(p3_b2, int64_t(lt) * 2048LL, tid, v);
-            store_f32_8_uc(local_b1, int64_t(lt) * 2048LL, tid, v);
+            store_f32_8_uc(p3_b2, bo, tid, v);
+            store_f32_8_uc(local_b1, bo, tid, v);
         }
-        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas), hs);
     }
 
     for (int lt = t_lo; lt < t_hi; ++lt) {
         const int t = tok_off + lt;
+        const int64_t bo = int64_t(lt) * 2048LL;
         float v[8], p[8];
         if constexpr (TP_SIZE == 2) {
             load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, v);
-            load_f32_8_glc(local_b0, int64_t(lt) * 2048LL, tid, p);
+            if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + bo) + tid), p);
+            else                     load_f32_8_glc(local_b0, bo, tid, p);
             #pragma unroll
             for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], p[i], lt1);
         } else if constexpr (TP_SIZE == 4) {
-            load_f32_8_glc(local_b0, int64_t(lt) * 2048LL, tid, v);
-            load_f32_8_glc(local_b1, int64_t(lt) * 2048LL, tid, p);
+            load_f32_8_glc(local_b0, bo, tid, v);
+            load_f32_8_glc(local_b1, bo, tid, p);
             #pragma unroll
             for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], p[i], lt2);
         } else {
-            load_f32_8_glc(local_b1, int64_t(lt) * 2048LL, tid, v);
-            load_f32_8_glc(local_b2, int64_t(lt) * 2048LL, tid, p);
+            load_f32_8_glc(local_b1, bo, tid, v);
+            load_f32_8_glc(local_b2, bo, tid, p);
             #pragma unroll
             for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], p[i], lt3);
         }
-        uint4 hi_r[4], nw_r[4]; float iw_r[4];
-        prefetch_hc_epilogue_2048(t, tid, do_hc, do_norm, h_in_bf16, inj_w_f32, next_hc_norm_w, hi_r, iw_r, nw_r);
+        uint4 hi_r[4]; float iw_r[4];
+        if (do_hc) {
+            const uint4* hi = reinterpret_cast<const uint4*>(h_in_bf16 + int64_t(t) * 8192LL);
+            const float* iw = inj_w_f32 + int64_t(t) * 4;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) { hi_r[s] = hi[s * 256 + tid]; iw_r[s] = iw[s]; }
+        }
         fused_hc_epilogue_2048(v, t, tid, do_hc, do_norm, y_out_bf16, h_out_bf16, h_norm_out_bf16, hi_r, iw_r, nw_r, eps, s_wave4);
-        __syncthreads();
+        if (do_norm) __syncthreads();
     }
 
-    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas), hs);
+}
+
+// TP=4 Direct-Link Tree Prefill Qwen4 HC AR (100% 1-hop xGMI + BF16_HOP0 + hoisted norm weights + Hub signals Leaf before epilogue!)
+template <bool IS_HUB, bool BF16_HOP0>
+__global__ __launch_bounds__(256)
+void xgmi_ar_hc_prefill_tree4_2048_kernel(
+    float* __restrict__ local_b0, float* __restrict__ local_b1, float* __restrict__ local_b2,
+    float* __restrict__ p1_b0,    float* __restrict__ p2_b1,    float* __restrict__ p1_b2,
+    uint64_t* __restrict__ local_flags, uint64_t* __restrict__ p1_flags, uint64_t* __restrict__ p2_flags,
+    uint64_t* __restrict__ seq_counter_dev, uint32_t lt_mask,
+    const void* __restrict__ partial_in, int32_t in_is_f32, const void* __restrict__ shared_in_bf16,
+    uint16_t* __restrict__ y_out_bf16,
+    const uint16_t* __restrict__ h_in_bf16, const float* __restrict__ inj_w_f32,
+    uint16_t* __restrict__ h_out_bf16, const uint16_t* __restrict__ next_hc_norm_w,
+    uint16_t* __restrict__ h_norm_out_bf16,
+    int32_t tok_off, int32_t chunk_toks, float eps
+) {
+    __shared__ float s_wave4[16];
+    const int bid = int(blockIdx.x), tid = int(threadIdx.x), nctas = int(gridDim.x);
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+
+    const int t_lo = int((int64_t(bid) * chunk_toks) / nctas);
+    const int t_hi = int((int64_t(bid + 1) * chunk_toks) / nctas);
+    const bool do_hc   = (h_in_bf16 != nullptr && h_out_bf16 != nullptr && inj_w_f32 != nullptr);
+    const bool do_norm = do_hc && (h_norm_out_bf16 != nullptr && next_hc_norm_w != nullptr);
+
+    uint4 nw_r[4];
+    if (do_norm) {
+        const uint4* nw = reinterpret_cast<const uint4*>(next_hc_norm_w);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) nw_r[s] = nw[s * 256 + tid];
+    }
+
+    xgmi_pf_tree4_entry_barrier<IS_HUB>(local_flags, p1_flags, p2_flags, seq, static_cast<uint32_t>(nctas));
+
+    if constexpr (!IS_HUB) {
+        for (int lt = t_lo; lt < t_hi; ++lt) {
+            const int t = tok_off + lt;
+            const int64_t bo = int64_t(lt) * 2048LL;
+            if constexpr (BF16_HOP0) {
+                const uint4 raw = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(t) * 2048LL)[tid];
+                glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + bo) + tid, raw);
+            } else {
+                float v[8];
+                load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, v);
+                store_f32_8_uc(p1_b0, bo, tid, v);
+            }
+        }
+        xgmi_pf_signal_then_wait_diff(local_flags, p1_flags, kU64PfData0, kU64PfData2, seq, 1ULL, static_cast<uint32_t>(nctas));
+
+        for (int lt = t_lo; lt < t_hi; ++lt) {
+            const int t = tok_off + lt;
+            const int64_t bo = int64_t(lt) * 2048LL;
+            float v[8];
+            load_f32_8_glc(local_b2, bo, tid, v);
+            uint4 hi_r[4]; float iw_r[4];
+            if (do_hc) {
+                const uint4* hi = reinterpret_cast<const uint4*>(h_in_bf16 + int64_t(t) * 8192LL);
+                const float* iw = inj_w_f32 + int64_t(t) * 4;
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) { hi_r[s] = hi[s * 256 + tid]; iw_r[s] = iw[s]; }
+            }
+            fused_hc_epilogue_2048(v, t, tid, do_hc, do_norm, y_out_bf16, h_out_bf16, h_norm_out_bf16, hi_r, iw_r, nw_r, eps, s_wave4);
+            if (do_norm) __syncthreads();
+        }
+    } else {
+        const bool lt1 = (lt_mask & 1u) != 0u;
+        const bool lt2 = (lt_mask & 2u) != 0u;
+        xgmi_pf_wait_only(local_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas));
+
+        for (int lt = t_lo; lt < t_hi; ++lt) {
+            const int t = tok_off + lt;
+            const int64_t bo = int64_t(lt) * 2048LL;
+            float v[8], p[8];
+            load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, v);
+            if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + bo) + tid), p);
+            else                     load_f32_8_glc(local_b0, bo, tid, p);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], p[i], lt1);
+            store_f32_8_uc(p2_b1, bo, tid, v);
+            store_f32_8_uc(local_b0, bo, tid, v);
+        }
+        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas));
+
+        for (int lt = t_lo; lt < t_hi; ++lt) {
+            const int64_t bo = int64_t(lt) * 2048LL;
+            float a[8], b[8];
+            load_f32_8_glc(local_b0, bo, tid, a);
+            load_f32_8_glc(local_b1, bo, tid, b);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) a[i] = det_add(a[i], b[i], lt2);
+            store_f32_8_uc(p1_b2, bo, tid, a);
+            store_f32_8_uc(local_b2, bo, tid, a);
+        }
+        xgmi_pf_signal_only(local_flags, p1_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas));
+
+        for (int lt = t_lo; lt < t_hi; ++lt) {
+            const int t = tok_off + lt;
+            const int64_t bo = int64_t(lt) * 2048LL;
+            float v[8];
+            load_f32_8_glc(local_b2, bo, tid, v);
+            uint4 hi_r[4]; float iw_r[4];
+            if (do_hc) {
+                const uint4* hi = reinterpret_cast<const uint4*>(h_in_bf16 + int64_t(t) * 8192LL);
+                const float* iw = inj_w_f32 + int64_t(t) * 4;
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) { hi_r[s] = hi[s * 256 + tid]; iw_r[s] = iw[s]; }
+            }
+            fused_hc_epilogue_2048(v, t, tid, do_hc, do_norm, y_out_bf16, h_out_bf16, h_norm_out_bf16, hi_r, iw_r, nw_r, eps, s_wave4);
+            if (do_norm) __syncthreads();
+        }
+    }
+
+    xgmi_pf_tree4_exit_barrier<IS_HUB>(local_flags, p1_flags, p2_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas));
+}
+
+// Token-Partitioned FP32-Exact Hypercube RS+AG Prefill Qwen4 HC AR for TP=4 (2.0x less inter-OAM bytes, 0-ULP exact!)
+template <bool BF16_HOP0>
+__global__ __launch_bounds__(256)
+void xgmi_ar_hc_prefill_rsag_tp4_2048_kernel(
+    float* __restrict__ local_b0, float* __restrict__ local_b1, float* __restrict__ local_b2,
+    float* __restrict__ p1_b0,    float* __restrict__ p2_b1,
+    float* __restrict__ p2_b2,    float* __restrict__ p1_b2,
+    uint64_t* __restrict__ local_flags, uint64_t* __restrict__ p1_flags, uint64_t* __restrict__ p2_flags,
+    uint64_t* __restrict__ seq_counter_dev, uint32_t lt_mask, int32_t cube_coord,
+    const void* __restrict__ partial_in, int32_t in_is_f32, const void* __restrict__ shared_in_bf16,
+    uint16_t* __restrict__ y_out_bf16,
+    const uint16_t* __restrict__ h_in_bf16, const float* __restrict__ inj_w_f32,
+    uint16_t* __restrict__ h_out_bf16, const uint16_t* __restrict__ next_hc_norm_w,
+    uint16_t* __restrict__ h_norm_out_bf16,
+    int32_t tok_off, int32_t chunk_toks, float eps
+) {
+    __shared__ float s_wave4[16];
+    const int bid = int(blockIdx.x), tid = int(threadIdx.x), nctas = int(gridDim.x);
+    const bool hs = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t s_rs =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const uint64_t s_ag = s_rs + 1ULL;
+
+    const int Q  = chunk_toks >> 2;
+    const int c0 = cube_coord & 1;
+    const int c1 = (cube_coord >> 1) & 1;
+    const bool lt1 = (lt_mask & 1u) != 0u;
+    const bool lt2 = (lt_mask & 2u) != 0u;
+    const bool do_hc   = (h_in_bf16 != nullptr && h_out_bf16 != nullptr && inj_w_f32 != nullptr);
+    const bool do_norm = do_hc && (h_norm_out_bf16 != nullptr && next_hc_norm_w != nullptr);
+
+    uint4 nw_r[4];
+    if (do_norm) {
+        const uint4* nw = reinterpret_cast<const uint4*>(next_hc_norm_w);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) nw_r[s] = nw[s * 256 + tid];
+    }
+
+    xgmi_pf_entry_barrier<4>(local_flags, p1_flags, p2_flags, local_flags, s_rs, static_cast<uint32_t>(nctas), hs);
+
+    const int h_lo = int((int64_t(bid) * (2 * Q)) / nctas);
+    const int h_hi = int((int64_t(bid + 1) * (2 * Q)) / nctas);
+    const int q_lo = int((int64_t(bid) * Q) / nctas);
+    const int q_hi = int((int64_t(bid + 1) * Q) / nctas);
+    const int t_lo = int((int64_t(bid) * chunk_toks) / nctas);
+    const int t_hi = int((int64_t(bid + 1) * chunk_toks) / nctas);
+
+    // RS0 (P1): send Half(1 - c0) [2Q tokens] -> p1_b0[0..2Q-1]
+    const int other_h_tok = tok_off + (1 - c0) * (2 * Q);
+    for (int i = h_lo; i < h_hi; ++i) {
+        const int t = other_h_tok + i;
+        const int64_t bo = int64_t(i) * 2048LL;
+        if constexpr (BF16_HOP0) {
+            const uint4 raw = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(t) * 2048LL)[tid];
+            glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + bo) + tid, raw);
+        } else {
+            float v[8];
+            load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, v);
+            store_f32_8_uc(p1_b0, bo, tid, v);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_rs, 1ULL, static_cast<uint32_t>(nctas), hs);
+
+    // RS1 (P2): reduce Quad(c0, 1 - c1) [Q tokens] -> p2_b1[0..Q-1]
+    const int p2_q_tok = tok_off + (c0 * 2 + (1 - c1)) * Q;
+    for (int q = q_lo; q < q_hi; ++q) {
+        const int t = p2_q_tok + q;
+        const int64_t b0_off = int64_t((1 - c1) * Q + q) * 2048LL;
+        const int64_t b1_off = int64_t(q) * 2048LL;
+        float mv[8], pv[8];
+        load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, mv);
+        if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + b0_off) + tid), pv);
+        else                     load_f32_8_glc(local_b0, b0_off, tid, pv);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) mv[i] = det_add(mv[i], pv[i], lt1);
+        store_f32_8_uc(p2_b1, b1_off, tid, mv);
+    }
+    xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_rs, 2ULL, static_cast<uint32_t>(nctas), hs);
+
+    // Reduce + AG1 (P2): complete owned Quad(c0, c1) -> p2_b2[0..Q-1] AND local_b2[3Q..4Q-1]
+    const int my_q_tok = tok_off + (c0 * 2 + c1) * Q;
+    for (int q = q_lo; q < q_hi; ++q) {
+        const int t = my_q_tok + q;
+        const int64_t b0_off  = int64_t(c1 * Q + q) * 2048LL;
+        const int64_t b1_off  = int64_t(q) * 2048LL;
+        const int64_t own_off = int64_t(3 * Q + q) * 2048LL;
+        float mv[8], p0[8], p1[8];
+        load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, mv);
+        if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + b0_off) + tid), p0);
+        else                     load_f32_8_glc(local_b0, b0_off, tid, p0);
+        load_f32_8_glc(local_b1, b1_off, tid, p1);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) mv[i] = det_add(det_add(mv[i], p0[i], lt1), p1[i], lt2);
+        store_f32_8_uc(p2_b2, b1_off, tid, mv);
+        store_f32_8_uc(local_b2, own_off, tid, mv);
+    }
+    xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_ag, 1ULL, static_cast<uint32_t>(nctas), hs);
+
+    // AG0 (P1): push Half(c0) in canonical c1 order -> p1_b2[Q..3Q-1]
+    for (int q = q_lo; q < q_hi; ++q) {
+        const int64_t own_off  = int64_t(3 * Q + q) * 2048LL;
+        const int64_t peer_off = int64_t(q) * 2048LL;
+        const int64_t dst_own  = int64_t(Q + c1 * Q + q) * 2048LL;
+        const int64_t dst_peer = int64_t(Q + (1 - c1) * Q + q) * 2048LL;
+        float u0[8], u1[8];
+        load_f32_8_glc(local_b2, own_off, tid, u0);
+        load_f32_8_glc(local_b2, peer_off, tid, u1);
+        store_f32_8_uc(p1_b2, dst_own, tid, u0);
+        store_f32_8_uc(p1_b2, dst_peer, tid, u1);
+    }
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_ag, 2ULL, static_cast<uint32_t>(nctas), hs);
+
+    // Balanced Fused HC Epilogue over all 4*Q tokens
+    const int my_quad = c0 * 2 + c1;
+    const int p2_quad = c0 * 2 + (1 - c1);
+    for (int lt = t_lo; lt < t_hi; ++lt) {
+        const int quad = lt / Q;
+        const int q    = lt - quad * Q;
+        int src_tok_slot;
+        if (quad == my_quad)      src_tok_slot = 3 * Q + q;
+        else if (quad == p2_quad) src_tok_slot = q;
+        else                      src_tok_slot = Q + (quad & 1) * Q + q;
+
+        const int t = tok_off + lt;
+        float v[8];
+        load_f32_8_glc(local_b2, int64_t(src_tok_slot) * 2048LL, tid, v);
+        uint4 hi_r[4]; float iw_r[4];
+        if (do_hc) {
+            const uint4* hi = reinterpret_cast<const uint4*>(h_in_bf16 + int64_t(t) * 8192LL);
+            const float* iw = inj_w_f32 + int64_t(t) * 4;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) { hi_r[s] = hi[s * 256 + tid]; iw_r[s] = iw[s]; }
+        }
+        fused_hc_epilogue_2048(v, t, tid, do_hc, do_norm, y_out_bf16, h_out_bf16, h_norm_out_bf16, hi_r, iw_r, nw_r, eps, s_wave4);
+        if (do_norm) __syncthreads();
+    }
+
+    xgmi_pf_exit_barrier<4>(local_flags, p1_flags, p2_flags, local_flags, seq_counter_dev, s_ag, static_cast<uint32_t>(nctas), hs);
+}
+
+// Token-Partitioned FP32-Exact Hypercube / Twisted-Cube RS+AG Prefill Qwen4 HC AR for TP=8 (2.67x less inter-OAM bytes!)
+template <bool BF16_HOP0>
+__global__ __launch_bounds__(256)
+void xgmi_ar_hc_prefill_rsag_tp8_2048_kernel(
+    float* __restrict__ local_b0, float* __restrict__ local_b1, float* __restrict__ local_b2,
+    float* __restrict__ p1_b0,    float* __restrict__ p2_b1,    float* __restrict__ p3_b2,
+    float* __restrict__ p1_b2,
+    uint64_t* __restrict__ local_flags, uint64_t* __restrict__ p1_flags,
+    uint64_t* __restrict__ p2_flags,    uint64_t* __restrict__ p3_flags,
+    uint64_t* __restrict__ seq_counter_dev, uint32_t lt_mask, int32_t cube_coord,
+    const void* __restrict__ partial_in, int32_t in_is_f32, const void* __restrict__ shared_in_bf16,
+    uint16_t* __restrict__ y_out_bf16,
+    const uint16_t* __restrict__ h_in_bf16, const float* __restrict__ inj_w_f32,
+    uint16_t* __restrict__ h_out_bf16, const uint16_t* __restrict__ next_hc_norm_w,
+    uint16_t* __restrict__ h_norm_out_bf16,
+    int32_t tok_off, int32_t chunk_toks, float eps
+) {
+    __shared__ float s_wave4[16];
+    const int bid = int(blockIdx.x), tid = int(threadIdx.x), nctas = int(gridDim.x);
+    const bool hs = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t s_rs =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
+    const uint64_t s_ag = s_rs + 1ULL;
+
+    const int E  = chunk_toks >> 3;
+    const int c0 = cube_coord & 1;
+    const int c1 = (cube_coord >> 1) & 1;
+    const int c2 = (cube_coord >> 2) & 1;
+    const bool lt1 = (lt_mask & 1u) != 0u;
+    const bool lt2 = (lt_mask & 2u) != 0u;
+    const bool lt3 = (lt_mask & 4u) != 0u;
+    const bool do_hc   = (h_in_bf16 != nullptr && h_out_bf16 != nullptr && inj_w_f32 != nullptr);
+    const bool do_norm = do_hc && (h_norm_out_bf16 != nullptr && next_hc_norm_w != nullptr);
+
+    uint4 nw_r[4];
+    if (do_norm) {
+        const uint4* nw = reinterpret_cast<const uint4*>(next_hc_norm_w);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) nw_r[s] = nw[s * 256 + tid];
+    }
+
+    xgmi_pf_entry_barrier<8>(local_flags, p1_flags, p2_flags, p3_flags, s_rs, static_cast<uint32_t>(nctas), hs);
+
+    const int h_lo = int((int64_t(bid) * (4 * E)) / nctas);
+    const int h_hi = int((int64_t(bid + 1) * (4 * E)) / nctas);
+    const int q_lo = int((int64_t(bid) * (2 * E)) / nctas);
+    const int q_hi = int((int64_t(bid + 1) * (2 * E)) / nctas);
+    const int e_lo = int((int64_t(bid) * E) / nctas);
+    const int e_hi = int((int64_t(bid + 1) * E) / nctas);
+    const int t_lo = int((int64_t(bid) * chunk_toks) / nctas);
+    const int t_hi = int((int64_t(bid + 1) * chunk_toks) / nctas);
+
+    // RS0 (P1): send Half(1 - c0) [4E tokens] -> p1_b0[0..4E-1]
+    const int other_h_tok = tok_off + (1 - c0) * (4 * E);
+    for (int i = h_lo; i < h_hi; ++i) {
+        const int t = other_h_tok + i;
+        const int64_t bo = int64_t(i) * 2048LL;
+        if constexpr (BF16_HOP0) {
+            const uint4 raw = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(t) * 2048LL)[tid];
+            glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + bo) + tid, raw);
+        } else {
+            float v[8];
+            load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, v);
+            store_f32_8_uc(p1_b0, bo, tid, v);
+        }
+    }
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_rs, 1ULL, static_cast<uint32_t>(nctas), hs);
+
+    // RS1 (P2): reduce Quad(c0, 1 - c1) [2E tokens] -> p2_b1[0..2E-1]
+    const int p2_q_tok = tok_off + (c0 * 4 + (1 - c1) * 2) * E;
+    for (int q = q_lo; q < q_hi; ++q) {
+        const int t = p2_q_tok + q;
+        const int64_t b0_off = int64_t((1 - c1) * (2 * E) + q) * 2048LL;
+        const int64_t b1_off = int64_t(q) * 2048LL;
+        float mv[8], p0[8];
+        load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, mv);
+        if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + b0_off) + tid), p0);
+        else                     load_f32_8_glc(local_b0, b0_off, tid, p0);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) mv[i] = det_add(mv[i], p0[i], lt1);
+        store_f32_8_uc(p2_b1, b1_off, tid, mv);
+    }
+    xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_rs, 2ULL, static_cast<uint32_t>(nctas), hs);
+
+    // RS2 (P3): reduce Eighth(c0, c1, 1 - c2) [E tokens] -> p3_b2[0..E-1]
+    const int p3_e_tok = tok_off + (c0 * 4 + c1 * 2 + (1 - c2)) * E;
+    for (int e = e_lo; e < e_hi; ++e) {
+        const int t = p3_e_tok + e;
+        const int64_t b0_off = int64_t((c1 * 2 + (1 - c2)) * E + e) * 2048LL;
+        const int64_t b1_off = int64_t((1 - c2) * E + e) * 2048LL;
+        const int64_t b2_off = int64_t(e) * 2048LL;
+        float mv[8], p0[8], p1[8];
+        load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, mv);
+        if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + b0_off) + tid), p0);
+        else                     load_f32_8_glc(local_b0, b0_off, tid, p0);
+        load_f32_8_glc(local_b1, b1_off, tid, p1);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) mv[i] = det_add(det_add(mv[i], p0[i], lt1), p1[i], lt2);
+        store_f32_8_uc(p3_b2, b2_off, tid, mv);
+    }
+    xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, s_rs, 3ULL, static_cast<uint32_t>(nctas), hs);
+
+    // Reduce + AG2 (P3): complete owned Eighth(c0, c1, c2) -> p3_b2[E..2E-1] AND local_b1[4E..5E-1]
+    const int my_e_tok = tok_off + (c0 * 4 + c1 * 2 + c2) * E;
+    for (int e = e_lo; e < e_hi; ++e) {
+        const int t = my_e_tok + e;
+        const int64_t b0_off  = int64_t((c1 * 2 + c2) * E + e) * 2048LL;
+        const int64_t b1_off  = int64_t(c2 * E + e) * 2048LL;
+        const int64_t b2_off  = int64_t(e) * 2048LL;
+        const int64_t ag2_off = int64_t(E + e) * 2048LL;
+        const int64_t own_off = int64_t(4 * E + e) * 2048LL;
+        float mv[8], p0[8], p1[8], p2[8];
+        load_local_8(partial_in, in_is_f32, shared_in_bf16, 1, int64_t(t) * 2048LL, tid, mv);
+        if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(glc_load_u4(reinterpret_cast<const uint4*>(local_b0 + b0_off) + tid), p0);
+        else                     load_f32_8_glc(local_b0, b0_off, tid, p0);
+        load_f32_8_glc(local_b1, b1_off, tid, p1);
+        load_f32_8_glc(local_b2, b2_off, tid, p2);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) mv[i] = det_add(det_add(det_add(mv[i], p0[i], lt1), p1[i], lt2), p2[i], lt3);
+        store_f32_8_uc(p3_b2, ag2_off, tid, mv);
+        store_f32_8_uc(local_b1, own_off, tid, mv);
+    }
+    xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, s_ag, 1ULL, static_cast<uint32_t>(nctas), hs);
+
+    // AG1 (P2): push Quad(c0, c1) in canonical c2 order -> p2_b1[2E..4E-1]
+    for (int e = e_lo; e < e_hi; ++e) {
+        const int64_t own_off  = int64_t(4 * E + e) * 2048LL;
+        const int64_t p3_off   = int64_t(E + e) * 2048LL;
+        const int64_t dst_own  = int64_t(2 * E + c2 * E + e) * 2048LL;
+        const int64_t dst_p3   = int64_t(2 * E + (1 - c2) * E + e) * 2048LL;
+        float u0[8], u1[8];
+        load_f32_8_glc(local_b1, own_off, tid, u0);
+        load_f32_8_glc(local_b2, p3_off, tid, u1);
+        store_f32_8_uc(p2_b1, dst_own, tid, u0);
+        store_f32_8_uc(p2_b1, dst_p3, tid, u1);
+    }
+    xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, s_ag, 2ULL, static_cast<uint32_t>(nctas), hs);
+
+    // AG0 (P1): push Half(c0) in canonical (c1, c2) order -> p1_b2[2E..6E-1]
+    for (int e = e_lo; e < e_hi; ++e) {
+        const int64_t own_off  = int64_t(4 * E + e) * 2048LL;
+        const int64_t p3_off   = int64_t(E + e) * 2048LL;
+        const int64_t p2_0_off = int64_t(2 * E + e) * 2048LL;
+        const int64_t p2_1_off = int64_t(3 * E + e) * 2048LL;
+        const int64_t d_own    = int64_t(2 * E + (c1 * 2 + c2) * E + e) * 2048LL;
+        const int64_t d_p3     = int64_t(2 * E + (c1 * 2 + (1 - c2)) * E + e) * 2048LL;
+        const int64_t d_p2_0   = int64_t(2 * E + ((1 - c1) * 2 + 0) * E + e) * 2048LL;
+        const int64_t d_p2_1   = int64_t(2 * E + ((1 - c1) * 2 + 1) * E + e) * 2048LL;
+        float u0[8], u1[8];
+        load_f32_8_glc(local_b1, own_off, tid, u0);
+        load_f32_8_glc(local_b2, p3_off, tid, u1);
+        store_f32_8_uc(p1_b2, d_own, tid, u0);
+        store_f32_8_uc(p1_b2, d_p3, tid, u1);
+        load_f32_8_glc(local_b1, p2_0_off, tid, u0);
+        load_f32_8_glc(local_b1, p2_1_off, tid, u1);
+        store_f32_8_uc(p1_b2, d_p2_0, tid, u0);
+        store_f32_8_uc(p1_b2, d_p2_1, tid, u1);
+    }
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, s_ag, 3ULL, static_cast<uint32_t>(nctas), hs);
+
+    // Balanced Fused HC Epilogue over all 8*E tokens
+    const int my_eig = c0 * 4 + c1 * 2 + c2;
+    const int p3_eig = c0 * 4 + c1 * 2 + (1 - c2);
+    for (int lt = t_lo; lt < t_hi; ++lt) {
+        const int eig = lt / E;
+        const int e   = lt - eig * E;
+        const float* src_buf = local_b2;
+        int src_slot = 0;
+        if (eig == my_eig) {
+            src_buf = local_b1; src_slot = 4 * E + e;
+        } else if (eig == p3_eig) {
+            src_buf = local_b2; src_slot = E + e;
+        } else if ((eig >> 2) == c0) {
+            src_buf = local_b1; src_slot = 2 * E + (eig & 1) * E + e;
+        } else {
+            src_buf = local_b2; src_slot = 2 * E + (eig & 3) * E + e;
+        }
+
+        const int t = tok_off + lt;
+        float v[8];
+        load_f32_8_glc(src_buf, int64_t(src_slot) * 2048LL, tid, v);
+        uint4 hi_r[4]; float iw_r[4];
+        if (do_hc) {
+            const uint4* hi = reinterpret_cast<const uint4*>(h_in_bf16 + int64_t(t) * 8192LL);
+            const float* iw = inj_w_f32 + int64_t(t) * 4;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) { hi_r[s] = hi[s * 256 + tid]; iw_r[s] = iw[s]; }
+        }
+        fused_hc_epilogue_2048(v, t, tid, do_hc, do_norm, y_out_bf16, h_out_bf16, h_norm_out_bf16, hi_r, iw_r, nw_r, eps, s_wave4);
+        if (do_norm) __syncthreads();
+    }
+
+    xgmi_pf_exit_barrier<8>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, s_ag, static_cast<uint32_t>(nctas), hs);
 }
 
 // ============================================================================
@@ -5196,40 +6835,37 @@ void xgmi_ar_mhc_decode_5120_kernel(
     uint4* __restrict__ out_normed, uint4* __restrict__ aux_staging,
     int32_t aux_slot, float eps
 ) {
-    __shared__ uint64_t s_seq;
     __shared__ float s_sum[10];
     const int bid   = SINGLE_TOK ? 0 : int(blockIdx.x);
     const int fslot = SINGLE_TOK ? 0 : cta_flag_slot(bid);
     const int tid   = int(threadIdx.x);
-    if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
-
-    float v[8];
-    uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
-    if constexpr (BF16_HOP0) {
-        raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(bid) * 5120LL)[tid];
-    } else {
-        load_local_8(partial_in, in_is_f32, extra_in_bf16, 1, int64_t(bid) * 5120LL, tid, v);
-    }
-    __syncthreads();
-    const uint64_t seq = s_seq;
+    const bool hs   = (lt_mask & kLtHostStaged) != 0u;
+    const uint64_t seq =
+        __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     const int64_t ring_base = int64_t(seq & 7ULL) * (kRingMaxToks * ring_dim) + int64_t(bid) * ring_dim;
     const bool do_norm = (pre_mix != nullptr && norm_w != nullptr && out_normed != nullptr);
     uint4 r_in_reg[4], nw_reg = make_uint4(0u, 0u, 0u, 0u);
 
+    float v[8];
+    [[maybe_unused]] uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
     if constexpr (BF16_HOP0) {
+        raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(bid) * 5120LL)[tid];
         glc_slc_store_u4(reinterpret_cast<uint4*>(p1_b0 + ring_base) + tid, raw_bf16);
-        unpack_u4_bf16_to_f32(raw_bf16, v);
     } else {
+        load_local_8(partial_in, in_is_f32, extra_in_bf16, 1, int64_t(bid) * 5120LL, tid, v);
         store_f32_8_uc(p1_b0, ring_base, tid, v);
     }
     wave_drain_vmcnt();
     __syncthreads();
     if constexpr (TP_SIZE == 2) {
-        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq);
+        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs);
+        if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(raw_bf16, v);
         prefetch_mhc_epilogue_5120(bid, tid, do_norm, res_in_4h, norm_w, r_in_reg, nw_reg);
-        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq);
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs);
     } else {
-        if (tid == 0) { xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq); }
+        if (tid == 0) xgmi_signal_uc64(&p1_flags[kU64Data0 + fslot], seq, hs);
+        if constexpr (BF16_HOP0) unpack_u4_bf16_to_f32(raw_bf16, v);
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data0 + fslot], seq, hs);
     }
     __syncthreads();
     {
@@ -5245,11 +6881,11 @@ void xgmi_ar_mhc_decode_5120_kernel(
         wave_drain_vmcnt();
         __syncthreads();
         if constexpr (TP_SIZE == 4) {
-            if (tid == 0) xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq);
+            if (tid == 0) xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq, hs);
             prefetch_mhc_epilogue_5120(bid, tid, do_norm, res_in_4h, norm_w, r_in_reg, nw_reg);
-            if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq);
+            if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq, hs);
         } else {
-            if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq); }
+            if (tid == 0) { xgmi_signal_uc64(&p2_flags[kU64Data1 + fslot], seq, hs); xgmi_wait_ge_uc64(&local_flags[kU64Data1 + fslot], seq, hs); }
         }
         __syncthreads();
         float pv[8]; load_f32_8_glc(local_b1, ring_base, tid, pv);
@@ -5261,9 +6897,9 @@ void xgmi_ar_mhc_decode_5120_kernel(
         store_f32_8_uc(p3_b2, ring_base, tid, v);
         wave_drain_vmcnt();
         __syncthreads();
-        if (tid == 0) xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq);
+        if (tid == 0) xgmi_signal_uc64(&p3_flags[kU64Data2 + fslot], seq, hs);
         prefetch_mhc_epilogue_5120(bid, tid, do_norm, res_in_4h, norm_w, r_in_reg, nw_reg);
-        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq);
+        if (tid == 0) xgmi_wait_ge_uc64(&local_flags[kU64Data2 + fslot], seq, hs);
         __syncthreads();
         float pv[8]; load_f32_8_glc(local_b2, ring_base, tid, pv);
         const bool lt3 = (lt_mask & 4u) != 0u;
@@ -5271,17 +6907,18 @@ void xgmi_ar_mhc_decode_5120_kernel(
         for (int i = 0; i < 8; ++i) v[i] = det_add(v[i], pv[i], lt3);
     }
 
-    fused_mhc_epilogue_5120_prefetched(
-        v, bid, tid, r_in_reg, nw_reg, post_mix, comb_mix, pre_mix, do_norm,
-        res_out_4h, out_normed, aux_staging, aux_slot, eps, s_sum);
-
     if constexpr (SINGLE_TOK) {
         if (tid == 0) {
             __hip_atomic_store(&local_flags[kU64GlobalSeq], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             if (seq_counter_dev) __hip_atomic_store(seq_counter_dev, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
-    } else {
-        __syncthreads();
+    }
+
+    fused_mhc_epilogue_5120_prefetched(
+        v, bid, tid, r_in_reg, nw_reg, post_mix, comb_mix, pre_mix, do_norm,
+        res_out_4h, out_normed, aux_staging, aux_slot, eps, s_sum);
+
+    if constexpr (!SINGLE_TOK) {
         if (tid == 0) {
             uint32_t done = __hip_atomic_fetch_add(u32_ptr(local_flags, kU64LocalDone), 1u,
                                                    __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
@@ -5317,7 +6954,7 @@ void xgmi_ar_mhc_decode_tree4_5120_kernel(
     if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
 
     float v[8];
-    uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
+    [[maybe_unused]] uint4 raw_bf16 = make_uint4(0u, 0u, 0u, 0u);
     if constexpr (BF16_HOP0 && !IS_HUB) {
         raw_bf16 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(partial_in) + int64_t(bid) * 5120LL)[tid];
     } else {
@@ -5413,8 +7050,9 @@ void xgmi_ar_mhc_prefill_5120_kernel(
     if (tid == 0) s_seq = __hip_atomic_load(&local_flags[kU64GlobalSeq], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1ULL;
     __syncthreads();
     const uint64_t seq = s_seq;
+    const bool hs      = (lt_mask & kLtHostStaged) != 0u;
 
-    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_entry_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq, static_cast<uint32_t>(nctas), hs);
 
     const int t_lo = int((int64_t(bid) * chunk_toks) / nctas);
     const int t_hi = int((int64_t(bid + 1) * chunk_toks) / nctas);
@@ -5425,7 +7063,7 @@ void xgmi_ar_mhc_prefill_5120_kernel(
         load_local_8(partial_in, in_is_f32, extra_in_bf16, 1, int64_t(tok_off + lt) * 5120LL, tid, v);
         store_f32_8_uc(p1_b0, int64_t(lt) * 5120LL, tid, v);
     }
-    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas));
+    xgmi_pf_hop_barrier(local_flags, p1_flags, kU64PfData0, seq, 1ULL, static_cast<uint32_t>(nctas), hs);
 
     if constexpr (TP_SIZE >= 4) {
         for (int lt = t_lo; lt < t_hi; ++lt) {
@@ -5437,7 +7075,7 @@ void xgmi_ar_mhc_prefill_5120_kernel(
             store_f32_8_uc(p2_b1, int64_t(lt) * 5120LL, tid, v);
             store_f32_8_uc(local_b0, int64_t(lt) * 5120LL, tid, v);
         }
-        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p2_flags, kU64PfData1, seq, 2ULL, static_cast<uint32_t>(nctas), hs);
     }
     if constexpr (TP_SIZE >= 8) {
         for (int lt = t_lo; lt < t_hi; ++lt) {
@@ -5449,7 +7087,7 @@ void xgmi_ar_mhc_prefill_5120_kernel(
             store_f32_8_uc(p3_b2, int64_t(lt) * 5120LL, tid, v);
             store_f32_8_uc(local_b1, int64_t(lt) * 5120LL, tid, v);
         }
-        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas));
+        xgmi_pf_hop_barrier(local_flags, p3_flags, kU64PfData2, seq, 3ULL, static_cast<uint32_t>(nctas), hs);
     }
 
     for (int lt = t_lo; lt < t_hi; ++lt) {
@@ -5476,7 +7114,7 @@ void xgmi_ar_mhc_prefill_5120_kernel(
         __syncthreads();
     }
 
-    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas));
+    xgmi_pf_exit_barrier<TP_SIZE>(local_flags, p1_flags, p2_flags, p3_flags, seq_counter_dev, seq, static_cast<uint32_t>(nctas), hs);
 }
 
 static inline bool host_valid_peers(const SybilaXgmiPeers* p) {
@@ -5504,6 +7142,8 @@ static inline PeerPtrTable8 host_make_peer_table(const SybilaXgmiPeers* p) {
 
 } // namespace sybila_xgmi
 
+#include "xgmi_rsag_pipelined.cuh"
+
 // ============================================================================
 // C ABI Entry Points (include/sybila/ops.h Section A1)
 // ============================================================================
@@ -5514,9 +7154,10 @@ void sybila_xgmi_barrier(const SybilaXgmiPeers* peers, hipStream_t stream) {
     const int32_t tp = peers->tp_size, r = peers->rank, p1 = peers->peer1;
     const int32_t p2 = (tp >= 4) ? peers->peer2 : r;
     const int32_t p3 = (tp >= 8) ? peers->peer3 : r;
-    if (tp == 2)      sybila_xgmi::xgmi_barrier_kernel<2><<<1, 64, 0, stream>>>(peers->flags[r], peers->flags[p1], peers->flags[p2], peers->flags[p3]);
-    else if (tp == 4) sybila_xgmi::xgmi_barrier_kernel<4><<<1, 64, 0, stream>>>(peers->flags[r], peers->flags[p1], peers->flags[p2], peers->flags[p3]);
-    else              sybila_xgmi::xgmi_barrier_kernel<8><<<1, 64, 0, stream>>>(peers->flags[r], peers->flags[p1], peers->flags[p2], peers->flags[p3]);
+    const int32_t hs = sybila::xgmi_topo_is_host_staged(peers->topo_mode) ? 1 : 0;
+    if (tp == 2)      sybila_xgmi::xgmi_barrier_kernel<2><<<1, 64, 0, stream>>>(peers->flags[r], peers->flags[p1], peers->flags[p2], peers->flags[p3], hs);
+    else if (tp == 4) sybila_xgmi::xgmi_barrier_kernel<4><<<1, 64, 0, stream>>>(peers->flags[r], peers->flags[p1], peers->flags[p2], peers->flags[p3], hs);
+    else              sybila_xgmi::xgmi_barrier_kernel<8><<<1, 64, 0, stream>>>(peers->flags[r], peers->flags[p1], peers->flags[p2], peers->flags[p3], hs);
 }
 
 void sybila_xgmi_allreduce(
@@ -5542,7 +7183,6 @@ void sybila_xgmi_allreduce(
     const uint32_t lt = sybila_xgmi::host_lt_mask(peers);
     const int64_t ring_dim  = sybila_xgmi::host_ring_dim(peers);
     const int64_t ring_rows = sybila_xgmi::host_ring_rows(peers);
-    const auto    topo      = sybila_xgmi::host_resolve_topo(peers);
 
     float* lb0 = static_cast<float*>(peers->b0[r]);  float* lb1 = static_cast<float*>(peers->b1[r]);  float* lb2 = static_cast<float*>(peers->b2[r]);
     float* pb0 = static_cast<float*>(peers->b0[p1]); float* pb1 = static_cast<float*>(peers->b1[p2]); float* pb2 = static_cast<float*>(peers->b2[p3]);
@@ -5556,10 +7196,100 @@ void sybila_xgmi_allreduce(
     const bool bf16_h0_base = (in_is_f32 == 0) && (extra_before_ar == 0 || extra_bf16 == nullptr) && aligned_io;
     const bool bf16_h0_ring = bf16_h0_base && ((ring_dim & 3) == 0);
 
-    // 1. Small Decode Latency Path (1-CTA/token Ring, 0 entry/exit barriers, lossless BF16_HOP0 for ALL T>=1!):
+    // 1. Small Decode Latency Path (0-overhead TP=2 Flat Ring + 1-CTA/token Ring for TP=4/8, 0 entry/exit barriers):
     //    - TP=4/8: payload_bytes < 64 KiB -> 1-Shot FullMesh (1 RTT!) / Tree4 (100% 1-hop!) / Butterfly
-    //    - TP=2:   payload_bytes < 1 MiB -> 1-RTT Ring (same 1.0x BF16 wire bytes as RS+AG with 3 fewer RTTs!)
+    //    - TP=2:   payload_bytes < 1 MiB -> 1-RTT Flat Ring (bypasses host_resolve_topo -> ~0 ns host dispatch!)
     const int64_t decode_byte_limit = (tp == 2) ? 1048576LL : 65536LL;
+
+    if (tp == 2 && payload_bytes < decode_byte_limit && aligned_io && sybila_xgmi::host_ring_decode_ok(peers)) {
+        if (dim == 768 && num_tokens <= sybila_xgmi::kRingMaxToks && 768 <= ring_dim && ((ring_dim & 3) == 0)) {
+            #define L_AR768_2(ST, BH0) sybila_xgmi::xgmi_ar_decode_768_kernel<2, ST, BH0><<<num_tokens, 64, 0, stream>>>( \
+                lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, ring_dim, \
+                partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar, static_cast<uint16_t*>(out_bf16))
+            if (num_tokens == 1) { if (bf16_h0_ring) L_AR768_2(true, true);  else L_AR768_2(true, false); }
+            else                 { if (bf16_h0_ring) L_AR768_2(false, true); else L_AR768_2(false, false); }
+            #undef L_AR768_2
+            return;
+        }
+        // Ultra-low-latency 1-CTA x 256-thr 1-pass TP=2 flat ring (<= 4 KiB, e.g. T=1 H=2048 -> 5.5 us!)
+        if ((total_elems & 7LL) == 0LL && (total_elems >> 3) <= 256LL) {
+            const int64_t total_u4         = total_elems >> 3;
+            const int64_t ring_slot_floats = sybila_xgmi::kRingMaxToks * ring_dim;
+            const int64_t need_floats      = bf16_h0_base ? (total_u4 * 4LL) : total_elems;
+            if (((ring_slot_floats & 3LL) == 0LL) && need_floats <= ring_slot_floats) {
+                if (bf16_h0_base) {
+                    sybila_xgmi::xgmi_ar_tp2_flat_ring_reg_kernel<true, 1, true><<<1u, 256, 0, stream>>>(
+                        lb0, pb0, lfl, p1fl, seq_counter_dev, lt, ring_slot_floats, total_u4,
+                        partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar, static_cast<uint4*>(out_bf16));
+                } else {
+                    sybila_xgmi::xgmi_ar_tp2_flat_ring_reg_kernel<true, 1, false><<<1u, 256, 0, stream>>>(
+                        lb0, pb0, lfl, p1fl, seq_counter_dev, lt, ring_slot_floats, total_u4,
+                        partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar, static_cast<uint4*>(out_bf16));
+                }
+                return;
+            }
+        }
+        // Standard TP=2 decode ring (T <= 64, dim <= 8192): 1-CTA/token with up to 640 thr/CTA, 1 pass, RTT-overlapped unpack & 0 host_resolve_topo!
+        if (num_tokens <= sybila_xgmi::kRingMaxToks && dim <= ring_dim && ((ring_dim & 3) == 0) &&
+            (dim & 7) == 0 && dim <= 8192) {
+            #define L_VEC2(ST, BT, VP, BH0) sybila_xgmi::xgmi_ar_decode_vec_kernel<2, ST, BT, VP, BH0><<<num_tokens, BT, 0, stream>>>( \
+                lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, dim, ring_dim, \
+                partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar, static_cast<uint4*>(out_bf16))
+            #define D_VEC2(BT, VP) do { \
+                if (num_tokens == 1) { if (bf16_h0_ring) L_VEC2(true, BT, VP, true);  else L_VEC2(true, BT, VP, false); } \
+                else                 { if (bf16_h0_ring) L_VEC2(false, BT, VP, true); else L_VEC2(false, BT, VP, false); } \
+            } while (0)
+            if (dim <= 2048)      D_VEC2(256, 1);
+            else if (dim <= 3072) D_VEC2(384, 1);
+            else if (dim <= 4096) D_VEC2(512, 1);
+            else if (dim <= 5120) D_VEC2(640, 1);
+            else                  D_VEC2(512, 2);
+            #undef D_VEC2
+            #undef L_VEC2
+            return;
+        }
+        // Flat 1-RTT TP=2 ring fallback for irregular shapes (T > 64 or dim > 8192 with payload < 1 MiB)
+        if ((total_elems & 7LL) == 0LL) {
+            const int64_t total_u4         = total_elems >> 3;
+            const int64_t ring_slot_floats = sybila_xgmi::kRingMaxToks * ring_dim;
+            const int64_t need_floats      = bf16_h0_base ? (total_u4 * 4LL) : total_elems;
+            if (((ring_slot_floats & 3LL) == 0LL) && need_floats <= ring_slot_floats) {
+                #define L_TP2_REG(ST, P, BH0, NCTA) sybila_xgmi::xgmi_ar_tp2_flat_ring_reg_kernel<ST, P, BH0><<<NCTA, 256, 0, stream>>>( \
+                    lb0, pb0, lfl, p1fl, seq_counter_dev, lt, ring_slot_floats, total_u4, \
+                    partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar, static_cast<uint4*>(out_bf16))
+                if (total_u4 <= 512LL) {
+                    if (bf16_h0_base) L_TP2_REG(true, 2, true, 1u);
+                    else              L_TP2_REG(true, 2, false, 1u);
+                } else if (bf16_h0_base && total_u4 <= 768LL) {
+                    L_TP2_REG(true, 3, true, 1u);
+                } else if (bf16_h0_base && total_u4 <= 1024LL) {
+                    L_TP2_REG(true, 4, true, 1u);
+                } else if (total_u4 <= 6144LL) {
+                    const unsigned nctas = static_cast<unsigned>((total_u4 + 511LL) / 512LL);
+                    if (bf16_h0_base) L_TP2_REG(false, 2, true, nctas);
+                    else              L_TP2_REG(false, 2, false, nctas);
+                } else if (bf16_h0_base && total_u4 <= 16384LL) {
+                    const unsigned nctas = static_cast<unsigned>((total_u4 + 1023LL) / 1024LL);
+                    L_TP2_REG(false, 4, true, nctas);
+                } else {
+                    if (bf16_h0_base) {
+                        sybila_xgmi::xgmi_ar_tp2_flat_ring_stream_kernel<true><<<16u, 256, 0, stream>>>(
+                            lb0, pb0, lfl, p1fl, seq_counter_dev, lt, ring_slot_floats, total_u4,
+                            partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar, static_cast<uint4*>(out_bf16));
+                    } else {
+                        sybila_xgmi::xgmi_ar_tp2_flat_ring_stream_kernel<false><<<16u, 256, 0, stream>>>(
+                            lb0, pb0, lfl, p1fl, seq_counter_dev, lt, ring_slot_floats, total_u4,
+                            partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar, static_cast<uint4*>(out_bf16));
+                    }
+                }
+                #undef L_TP2_REG
+                return;
+            }
+        }
+    }
+
+    const auto topo = sybila_xgmi::host_resolve_topo(peers);
+
     if (payload_bytes < decode_byte_limit && num_tokens <= sybila_xgmi::kRingMaxToks &&
         dim <= ring_dim && ((ring_dim & 3) == 0) && sybila_xgmi::host_ring_decode_ok(peers) && aligned_io) {
         if (dim == 768 && !topo.use_tree4) {
@@ -5655,7 +7385,11 @@ void sybila_xgmi_allreduce(
     int64_t vec_done = 0;
 
     if (aligned_io && half_bytes >= 4096ULL) {
-        if (tp == 4 && topo.use_tree4 && total_elems >= 16) {
+        if (sybila_xgmi::try_launch_xgmi_ar_rsag_pipelined(
+                peers, topo, lt, partial_in, in_is_f32, extra_bf16, extra_before_ar,
+                out_bf16, total_elems, half_bytes, bf16_h0_base, vec_done, seq_counter_dev, stream)) {
+            // Overlapped multi-buffered pipelined RS+AG launched; any <16/32/64 tail falls through.
+        } else if (tp == 4 && topo.use_tree4 && total_elems >= 16) {
             const int64_t vec_total = total_elems & ~15LL;
             const int64_t max_chunk = (bf16_h0_base ? int64_t(half_bytes / 2ULL) : int64_t(half_bytes / 4ULL)) & ~15LL;
             if (vec_total > 0 && max_chunk >= 16) {
@@ -5772,6 +7506,7 @@ void sybila_xgmi_allgather(
     const int64_t ring_dim  = sybila_xgmi::host_ring_dim(peers);
     const int64_t ring_rows = sybila_xgmi::host_ring_rows(peers);
     const auto    topo      = sybila_xgmi::host_resolve_topo(peers);
+    const int32_t hs        = topo.is_host_staged ? 1 : 0;
 
     uint16_t* lb0 = static_cast<uint16_t*>(peers->b0[r]);  uint16_t* lb1 = static_cast<uint16_t*>(peers->b1[r]);  uint16_t* lb2 = static_cast<uint16_t*>(peers->b2[r]);
     uint16_t* pb0 = static_cast<uint16_t*>(peers->b0[p1]); uint16_t* pb1 = static_cast<uint16_t*>(peers->b1[p2]); uint16_t* pb2 = static_cast<uint16_t*>(peers->b2[p3]);
@@ -5796,7 +7531,7 @@ void sybila_xgmi_allgather(
                 #define L_AG_U4(TP) sybila_xgmi::xgmi_allgather_vec_u4_kernel<TP><<<grid, 256, 0, stream>>>( \
                     lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, r, \
                     static_cast<const uint4*>(src_bf16), static_cast<uint4*>(dst_bf16), \
-                    num_tokens, C8, gather_dim, tok_off, chunk_toks)
+                    num_tokens, C8, gather_dim, tok_off, chunk_toks, hs)
                 if (tp == 2)      L_AG_U4(2);
                 else if (tp == 4) L_AG_U4(4);
                 else              L_AG_U4(8);
@@ -5815,7 +7550,7 @@ void sybila_xgmi_allgather(
         #define L_AG(TP) sybila_xgmi::xgmi_allgather_chunked_kernel<TP><<<grid, 256, 0, stream>>>( \
             lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, r, \
             static_cast<const uint16_t*>(src_bf16), static_cast<uint16_t*>(dst_bf16), \
-            num_tokens, cols_per_rank, gather_dim, off, chunk)
+            num_tokens, cols_per_rank, gather_dim, off, chunk, hs)
         if (tp == 2)      L_AG(2);
         else if (tp == 4) L_AG(4);
         else              L_AG(8);
@@ -5845,13 +7580,19 @@ void sybila_xgmi_argmax_reduce(
     const int32_t p3 = (tp >= 8) ? peers->peer3 : r;
     const int64_t ring_dim = sybila_xgmi::host_ring_dim(peers);
     const int64_t ring_slot_u64 = (sybila_xgmi::kRingMaxToks * ring_dim) / 2LL;
-    const auto    topo = sybila_xgmi::host_resolve_topo(peers);
+    const int32_t hs = sybila::xgmi_topo_is_host_staged(peers->topo_mode) ? 1 : 0;
 
     uint64_t* lb0 = static_cast<uint64_t*>(peers->b0[r]);  uint64_t* lb1 = static_cast<uint64_t*>(peers->b1[r]);  uint64_t* lb2 = static_cast<uint64_t*>(peers->b2[r]);
     uint64_t* pb0 = static_cast<uint64_t*>(peers->b0[p1]); uint64_t* pb1 = static_cast<uint64_t*>(peers->b1[p2]); uint64_t* pb2 = static_cast<uint64_t*>(peers->b2[p3]);
     uint64_t* lfl = peers->flags[r], *p1fl = peers->flags[p1], *p2fl = peers->flags[p2], *p3fl = peers->flags[p3];
 
     if (num_tokens <= 256 && sybila_xgmi::host_ring_decode_ok(peers) && int64_t(num_tokens) <= ring_slot_u64) {
+        if (tp == 2) {
+            sybila_xgmi::xgmi_argmax_reduce_small_kernel<2><<<1, 256, 0, stream>>>(
+                lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, ring_slot_u64, local_best_u64, out_token_ids, num_tokens, hs);
+            return;
+        }
+        const auto topo = sybila_xgmi::host_resolve_topo(peers);
         if (topo.use_tree4) {
             uint64_t* p1b2 = static_cast<uint64_t*>(peers->b2[p1]);
             if (topo.is_tree4_hub) {
@@ -5863,18 +7604,17 @@ void sybila_xgmi_argmax_reduce(
             }
             return;
         }
-        if (tp == 2)      sybila_xgmi::xgmi_argmax_reduce_small_kernel<2><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, ring_slot_u64, local_best_u64, out_token_ids, num_tokens);
-        else if (tp == 4) sybila_xgmi::xgmi_argmax_reduce_small_kernel<4><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, ring_slot_u64, local_best_u64, out_token_ids, num_tokens);
-        else              sybila_xgmi::xgmi_argmax_reduce_small_kernel<8><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, ring_slot_u64, local_best_u64, out_token_ids, num_tokens);
+        if (tp == 4) sybila_xgmi::xgmi_argmax_reduce_small_kernel<4><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, ring_slot_u64, local_best_u64, out_token_ids, num_tokens, hs);
+        else         sybila_xgmi::xgmi_argmax_reduce_small_kernel<8><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, ring_slot_u64, local_best_u64, out_token_ids, num_tokens, hs);
     } else {
         const int64_t max_toks = (sybila_xgmi::host_ring_rows(peers) * ring_dim) / 2LL;
         if (max_toks <= 0) return;
         const int32_t step = (max_toks > 0x7FFFFFFFLL) ? 0x7FFFFFFF : int32_t(max_toks);
         for (int32_t off = 0; off < num_tokens; off += step) {
             const int32_t chunk = (num_tokens - off < step) ? (num_tokens - off) : step;
-            if (tp == 2)      sybila_xgmi::xgmi_argmax_reduce_large_kernel<2><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, local_best_u64 + off, out_token_ids + off, chunk);
-            else if (tp == 4) sybila_xgmi::xgmi_argmax_reduce_large_kernel<4><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, local_best_u64 + off, out_token_ids + off, chunk);
-            else              sybila_xgmi::xgmi_argmax_reduce_large_kernel<8><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, local_best_u64 + off, out_token_ids + off, chunk);
+            if (tp == 2)      sybila_xgmi::xgmi_argmax_reduce_large_kernel<2><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, local_best_u64 + off, out_token_ids + off, chunk, hs);
+            else if (tp == 4) sybila_xgmi::xgmi_argmax_reduce_large_kernel<4><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, local_best_u64 + off, out_token_ids + off, chunk, hs);
+            else              sybila_xgmi::xgmi_argmax_reduce_large_kernel<8><<<1, 256, 0, stream>>>(lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, local_best_u64 + off, out_token_ids + off, chunk, hs);
         }
     }
 }
@@ -5953,7 +7693,6 @@ void sybila_xgmi_ar_residual_rmsnorm(
     const uint32_t lt = sybila_xgmi::host_lt_mask(peers);
     const int64_t ring_dim  = sybila_xgmi::host_ring_dim(peers);
     const int64_t ring_rows = sybila_xgmi::host_ring_rows(peers);
-    const auto    topo      = sybila_xgmi::host_resolve_topo(peers);
 
     float* lb0 = static_cast<float*>(peers->b0[r]);  float* lb1 = static_cast<float*>(peers->b1[r]);  float* lb2 = static_cast<float*>(peers->b2[r]);
     float* pb0 = static_cast<float*>(peers->b0[p1]); float* pb1 = static_cast<float*>(peers->b1[p2]); float* pb2 = static_cast<float*>(peers->b2[p3]);
@@ -5966,6 +7705,27 @@ void sybila_xgmi_ar_residual_rmsnorm(
     // 1. Fused 1-CTA/token Ring Decode (ZERO intermediate HBM round-trip + last-hop prefetch of res_in & norm_w!)
     if (num_tokens <= sybila_xgmi::kRingMaxToks && hidden_size <= ring_dim && ((ring_dim & 3) == 0) &&
         sybila_xgmi::host_ring_decode_ok(peers) && vec_aligned) {
+        if (tp == 2) {
+            // Bypass host_resolve_topo on hot TP=2 decode!
+            #define L_RNDEC2(ST, BT, VP, BH0) sybila_xgmi::xgmi_ar_res_rmsnorm_decode_vec_kernel<2, ST, BT, VP, BH0><<<num_tokens, BT, 0, stream>>>( \
+                lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, hidden_size, ring_dim, \
+                partial_in, in_is_f32, static_cast<const uint16_t*>(extra_bf16), extra_before_ar, \
+                static_cast<const uint4*>(res_in_bf16), static_cast<const uint4*>(norm_w_bf16), \
+                static_cast<uint4*>(res_out_bf16), static_cast<uint4*>(normed_out_bf16), eps)
+            #define D_RNDEC2(BT, VP) do { \
+                if (num_tokens == 1) { if (bf16_h0_ring) L_RNDEC2(true, BT, VP, true); else L_RNDEC2(true, BT, VP, false); } \
+                else                 { if (bf16_h0_ring) L_RNDEC2(false, BT, VP, true); else L_RNDEC2(false, BT, VP, false); } \
+            } while (0)
+            if (hidden_size <= 2048)      D_RNDEC2(256, 1);
+            else if (hidden_size <= 3072) D_RNDEC2(384, 1);
+            else if (hidden_size <= 4096) D_RNDEC2(512, 1);
+            else if (hidden_size <= 5120) D_RNDEC2(640, 1);
+            else                          D_RNDEC2(512, 2);
+            #undef D_RNDEC2
+            #undef L_RNDEC2
+            return;
+        }
+        const auto topo = sybila_xgmi::host_resolve_topo(peers);
         if (topo.is_full_mesh && ((tp == 4 && num_tokens <= 16) || (tp == 8 && num_tokens <= 8))) {
             const auto tbl = sybila_xgmi::host_make_peer_table(peers);
             #define L_RNFM(TP, ST, BT, VP, BH0) sybila_xgmi::xgmi_ar_res_rmsnorm_decode_fullmesh_kernel<TP, ST, BT, VP, BH0><<<num_tokens, BT, 0, stream>>>( \
@@ -6024,9 +7784,8 @@ void sybila_xgmi_ar_residual_rmsnorm(
             else                 { if (bf16_h0_ring) L_RNDEC(TP, false, BT, VP, true); else L_RNDEC(TP, false, BT, VP, false); } \
         } while (0)
         #define D_RNDEC(BT, VP) do { \
-            if (tp == 2)      D_RNDEC_TP(2, BT, VP); \
-            else if (tp == 4) D_RNDEC_TP(4, BT, VP); \
-            else              D_RNDEC_TP(8, BT, VP); \
+            if (tp == 4) D_RNDEC_TP(4, BT, VP); \
+            else         D_RNDEC_TP(8, BT, VP); \
         } while (0)
         if (hidden_size <= 2048)      D_RNDEC(256, 1);
         else if (hidden_size <= 3072) D_RNDEC(384, 1);
@@ -6051,6 +7810,7 @@ void sybila_xgmi_ar_residual_rmsnorm(
     }
 
     // 3. Fused Chunked Prefill / Aliased / Arbitrary-H Fallback
+    const auto topo = sybila_xgmi::host_resolve_topo(peers);
     const int64_t max_toks_chunk = (ring_rows * ring_dim) / int64_t(hidden_size);
     if (max_toks_chunk <= 0) return;
     const int32_t step_toks = (max_toks_chunk > 0x7FFFFFFFLL) ? 0x7FFFFFFF : int32_t(max_toks_chunk);
@@ -6118,17 +7878,62 @@ void sybila_xgmi_ar_wide_write_read_norm(
         const int32_t p3 = (tp >= 8) ? peers->peer3 : r;
         const uint32_t lt = sybila_xgmi::host_lt_mask(peers);
         const int64_t ring_dim = sybila_xgmi::host_ring_dim(peers);
-        const auto    topo     = sybila_xgmi::host_resolve_topo(peers);
 
         float* lb0 = static_cast<float*>(peers->b0[r]);  float* lb1 = static_cast<float*>(peers->b1[r]);  float* lb2 = static_cast<float*>(peers->b2[r]);
         float* pb0 = static_cast<float*>(peers->b0[p1]); float* pb1 = static_cast<float*>(peers->b1[p2]); float* pb2 = static_cast<float*>(peers->b2[p3]);
         uint64_t* lfl = peers->flags[r], *p1fl = peers->flags[p1], *p2fl = peers->flags[p2], *p3fl = peers->flags[p3];
 
         const int64_t need_dim = has_lat ? 3840LL : 3072LL;
-        const bool bf16_h0 = (in_is_f32 == 0) && (extra_before_ar == 0 || extra_update_bf16 == nullptr) &&
-                             ((ring_dim & 3) == 0) && ((reinterpret_cast<uintptr_t>(partial_in) & 15u) == 0u);
+        const bool bf16_h0_pf  = (in_is_f32 == 0) && (extra_before_ar == 0 || extra_update_bf16 == nullptr) &&
+                                 ((reinterpret_cast<uintptr_t>(partial_in) & 15u) == 0u);
+        const bool bf16_h0     = bf16_h0_pf && ((ring_dim & 3) == 0);
+        const bool ring_ok     = (need_dim <= ring_dim) && sybila_xgmi::host_ring_decode_ok(peers);
 
-        if (num_tokens <= sybila_xgmi::kRingMaxToks && need_dim <= ring_dim && sybila_xgmi::host_ring_decode_ok(peers)) {
+        // 0-overhead TP=2 Decode Fastpath (bypasses host_resolve_topo completely!)
+        if (tp == 2 && num_tokens <= sybila_xgmi::kRingMaxToks && ring_ok) {
+            #define L_WDEC2(ST, HL, BH0) sybila_xgmi::xgmi_ar_wide_decode_3072_kernel<2, ST, HL, BH0><<<num_tokens, (HL) ? 448 : 384, 0, stream>>>( \
+                lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, ring_dim, \
+                partial_in, in_is_f32, static_cast<const uint16_t*>(extra_update_bf16), extra_before_ar, \
+                latent_partial_f32, static_cast<const uint16_t*>(latent_norm_w_bf16), static_cast<uint16_t*>(latent_norm_out_bf16), \
+                static_cast<const uint4*>(streams_in_bf16), static_cast<const uint16_t*>(write_logit_bf16), \
+                static_cast<const uint16_t*>(retention_logit_bf16), static_cast<uint4*>(streams_out_bf16), \
+                static_cast<const uint16_t*>(next_read_logit1), static_cast<const uint4*>(next_norm_w1), static_cast<uint4*>(next_out1_bf16), \
+                static_cast<const uint16_t*>(next_read_logit2), static_cast<const uint4*>(next_norm_w2), static_cast<uint4*>(next_out2_bf16), \
+                max_forget, eps)
+            #define D_WDEC2_BH0(ST, HL) do { if (bf16_h0) L_WDEC2(ST, HL, true); else L_WDEC2(ST, HL, false); } while (0)
+            if (num_tokens == 1) { if (has_lat) D_WDEC2_BH0(true, true);  else D_WDEC2_BH0(true, false); }
+            else                 { if (has_lat) D_WDEC2_BH0(false, true); else D_WDEC2_BH0(false, false); }
+            #undef D_WDEC2_BH0
+            #undef L_WDEC2
+            return;
+        }
+
+        const auto topo = sybila_xgmi::host_resolve_topo(peers);
+
+        // 1. Decode Ring Paths: FullMesh (1 RTT!) / Tree4 (100% 1-hop!) / Butterfly (T < 64 for TP=4/8 RS+AG)
+        if (ring_ok && num_tokens <= sybila_xgmi::kRingMaxToks) {
+            if (topo.is_full_mesh && ((tp == 4 && num_tokens <= 16) || (tp == 8 && num_tokens <= 8))) {
+                const auto tbl = sybila_xgmi::host_make_peer_table(peers);
+                #define L_WFM(TP, ST, HL, BH0) sybila_xgmi::xgmi_ar_wide_decode_fullmesh_3072_kernel<TP, ST, HL, BH0><<<num_tokens, (HL) ? 448 : 384, 0, stream>>>( \
+                    tbl, r, seq_counter_dev, ring_dim, \
+                    partial_in, in_is_f32, static_cast<const uint16_t*>(extra_update_bf16), extra_before_ar, \
+                    latent_partial_f32, static_cast<const uint16_t*>(latent_norm_w_bf16), static_cast<uint16_t*>(latent_norm_out_bf16), \
+                    static_cast<const uint4*>(streams_in_bf16), static_cast<const uint16_t*>(write_logit_bf16), \
+                    static_cast<const uint16_t*>(retention_logit_bf16), static_cast<uint4*>(streams_out_bf16), \
+                    static_cast<const uint16_t*>(next_read_logit1), static_cast<const uint4*>(next_norm_w1), static_cast<uint4*>(next_out1_bf16), \
+                    static_cast<const uint16_t*>(next_read_logit2), static_cast<const uint4*>(next_norm_w2), static_cast<uint4*>(next_out2_bf16), \
+                    max_forget, eps)
+                #define D_WFM_BH0(TP, ST, HL) do { if (bf16_h0) L_WFM(TP, ST, HL, true); else L_WFM(TP, ST, HL, false); } while (0)
+                #define D_WFM(TP) do { \
+                    if (num_tokens == 1) { if (has_lat) D_WFM_BH0(TP, true, true);  else D_WFM_BH0(TP, true, false); } \
+                    else                 { if (has_lat) D_WFM_BH0(TP, false, true); else D_WFM_BH0(TP, false, false); } \
+                } while (0)
+                if (tp == 4) D_WFM(4); else D_WFM(8);
+                #undef D_WFM
+                #undef D_WFM_BH0
+                #undef L_WFM
+                return;
+            }
             if (topo.use_tree4) {
                 float* p1b2 = static_cast<float*>(peers->b2[p1]);
                 const bool is_hub = topo.is_tree4_hub;
@@ -6151,34 +7956,59 @@ void sybila_xgmi_ar_wide_write_read_norm(
                 #undef L_WT4
                 return;
             }
-            #define L_WDEC(TP, ST, HL, BH0) sybila_xgmi::xgmi_ar_wide_decode_3072_kernel<TP, ST, HL, BH0><<<num_tokens, (HL) ? 448 : 384, 0, stream>>>( \
-                lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, ring_dim, \
+            if (!(topo.cube_coord_ok && (tp == 4 || tp == 8) && num_tokens >= 64)) {
+                #define L_WDEC(TP, ST, HL, BH0) sybila_xgmi::xgmi_ar_wide_decode_3072_kernel<TP, ST, HL, BH0><<<num_tokens, (HL) ? 448 : 384, 0, stream>>>( \
+                    lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, ring_dim, \
+                    partial_in, in_is_f32, static_cast<const uint16_t*>(extra_update_bf16), extra_before_ar, \
+                    latent_partial_f32, static_cast<const uint16_t*>(latent_norm_w_bf16), static_cast<uint16_t*>(latent_norm_out_bf16), \
+                    static_cast<const uint4*>(streams_in_bf16), static_cast<const uint16_t*>(write_logit_bf16), \
+                    static_cast<const uint16_t*>(retention_logit_bf16), static_cast<uint4*>(streams_out_bf16), \
+                    static_cast<const uint16_t*>(next_read_logit1), static_cast<const uint4*>(next_norm_w1), static_cast<uint4*>(next_out1_bf16), \
+                    static_cast<const uint16_t*>(next_read_logit2), static_cast<const uint4*>(next_norm_w2), static_cast<uint4*>(next_out2_bf16), \
+                    max_forget, eps)
+                #define D_WDEC_BH0(TP, ST, HL) do { if (bf16_h0) L_WDEC(TP, ST, HL, true); else L_WDEC(TP, ST, HL, false); } while (0)
+                #define D_WDEC(TP) do { \
+                    if (num_tokens == 1) { if (has_lat) D_WDEC_BH0(TP, true, true);  else D_WDEC_BH0(TP, true, false); } \
+                    else                 { if (has_lat) D_WDEC_BH0(TP, false, true); else D_WDEC_BH0(TP, false, false); } \
+                } while (0)
+                if (tp == 2)      D_WDEC(2);
+                else if (tp == 4) D_WDEC(4);
+                else              D_WDEC(8);
+                #undef D_WDEC
+                #undef D_WDEC_BH0
+                #undef L_WDEC
+                return;
+            }
+        }
+
+        // 2. Prefill Wide AR: Tree4 / Token-Partitioned FP32-Exact RS+AG (TP=4/8, T>=64) / Chunked 16B BF16_HOP0!
+        const int64_t max_toks_chunk = (sybila_xgmi::host_ring_rows(peers) * ring_dim) / need_dim;
+        if (max_toks_chunk <= 0) return;
+        const int32_t step_toks = (max_toks_chunk > 0x7FFFFFFFLL) ? 0x7FFFFFFF : int32_t(max_toks_chunk);
+        const unsigned grid = sybila_xgmi::host_select_pf_grid(topo, tp, (num_tokens >= 64) ? 64u : 8u);
+
+        auto launch_wide_pf_chunk = [&](int32_t off, int32_t chunk) {
+            const unsigned g = sybila_xgmi::host_select_pf_grid(topo, tp, (chunk >= 64) ? 64u : 8u);
+            #define L_WPF(TP, HL, BH0) sybila_xgmi::xgmi_ar_wide_prefill_3072_kernel<TP, HL, BH0><<<g, (HL) ? 448 : 384, 0, stream>>>( \
+                lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, \
                 partial_in, in_is_f32, static_cast<const uint16_t*>(extra_update_bf16), extra_before_ar, \
                 latent_partial_f32, static_cast<const uint16_t*>(latent_norm_w_bf16), static_cast<uint16_t*>(latent_norm_out_bf16), \
                 static_cast<const uint4*>(streams_in_bf16), static_cast<const uint16_t*>(write_logit_bf16), \
                 static_cast<const uint16_t*>(retention_logit_bf16), static_cast<uint4*>(streams_out_bf16), \
                 static_cast<const uint16_t*>(next_read_logit1), static_cast<const uint4*>(next_norm_w1), static_cast<uint4*>(next_out1_bf16), \
                 static_cast<const uint16_t*>(next_read_logit2), static_cast<const uint4*>(next_norm_w2), static_cast<uint4*>(next_out2_bf16), \
-                max_forget, eps)
-            #define D_WDEC_BH0(TP, ST, HL) do { if (bf16_h0) L_WDEC(TP, ST, HL, true); else L_WDEC(TP, ST, HL, false); } while (0)
-            #define D_WDEC(TP) do { \
-                if (num_tokens == 1) { if (has_lat) D_WDEC_BH0(TP, true, true);  else D_WDEC_BH0(TP, true, false); } \
-                else                 { if (has_lat) D_WDEC_BH0(TP, false, true); else D_WDEC_BH0(TP, false, false); } \
+                off, chunk, max_forget, eps)
+            #define D_WPF(TP) do { \
+                if (has_lat) { if (bf16_h0_pf) L_WPF(TP, true, true);  else L_WPF(TP, true, false); } \
+                else         { if (bf16_h0_pf) L_WPF(TP, false, true); else L_WPF(TP, false, false); } \
             } while (0)
-            if (tp == 2)      D_WDEC(2);
-            else if (tp == 4) D_WDEC(4);
-            else              D_WDEC(8);
-            #undef D_WDEC
-            #undef D_WDEC_BH0
-            #undef L_WDEC
-            return;
-        }
+            if (tp == 2)      D_WPF(2);
+            else if (tp == 4) D_WPF(4);
+            else              D_WPF(8);
+            #undef D_WPF
+            #undef L_WPF
+        };
 
-        // Chunked Prefill Wide AR (uses full allocated ring_rows + Direct-Link Tree4 with BF16_HOP0!)
-        const int64_t max_toks_chunk = (sybila_xgmi::host_ring_rows(peers) * ring_dim) / need_dim;
-        if (max_toks_chunk <= 0) return;
-        const int32_t step_toks = (max_toks_chunk > 0x7FFFFFFFLL) ? 0x7FFFFFFF : int32_t(max_toks_chunk);
-        const unsigned grid = sybila_xgmi::host_select_pf_grid(topo, tp, (num_tokens >= 64) ? 64u : 8u);
         if (topo.use_tree4) {
             float* p1b2 = static_cast<float*>(peers->b2[p1]);
             const bool is_hub = topo.is_tree4_hub;
@@ -6194,8 +8024,8 @@ void sybila_xgmi_ar_wide_write_read_norm(
                     static_cast<const uint16_t*>(next_read_logit2), static_cast<const uint4*>(next_norm_w2), static_cast<uint4*>(next_out2_bf16), \
                     off, chunk, max_forget, eps)
                 #define D_WPF_T4(HL) do { \
-                    if (bf16_h0) { if (is_hub) L_WPF_T4(HL, true, true);  else L_WPF_T4(HL, false, true); } \
-                    else         { if (is_hub) L_WPF_T4(HL, true, false); else L_WPF_T4(HL, false, false); } \
+                    if (bf16_h0_pf) { if (is_hub) L_WPF_T4(HL, true, true);  else L_WPF_T4(HL, false, true); } \
+                    else            { if (is_hub) L_WPF_T4(HL, true, false); else L_WPF_T4(HL, false, false); } \
                 } while (0)
                 if (has_lat) D_WPF_T4(true); else D_WPF_T4(false);
                 #undef D_WPF_T4
@@ -6203,21 +8033,55 @@ void sybila_xgmi_ar_wide_write_read_norm(
             }
             return;
         }
+
+        if (topo.cube_coord_ok && (tp == 4 || tp == 8) && num_tokens >= tp) {
+            const int64_t rsag_step64 = (tp == 4) ? ((max_toks_chunk / 4LL) * 4LL)
+                                                  : ((max_toks_chunk / 6LL) * 8LL);
+            if (rsag_step64 >= tp) {
+                const int32_t rsag_step = (rsag_step64 > 0x7FFFFFF0LL) ? 0x7FFFFFF0 : int32_t(rsag_step64);
+                const int32_t main_toks = (num_tokens / tp) * tp;
+                float* p1b2 = static_cast<float*>(peers->b2[p1]);
+                for (int32_t off = 0; off < main_toks; off += rsag_step) {
+                    const int32_t chunk = (main_toks - off < rsag_step) ? (main_toks - off) : rsag_step;
+                    if (tp == 4) {
+                        float* p2b2 = static_cast<float*>(peers->b2[p2]);
+                        #define L_WRS4(HL, BH0) sybila_xgmi::xgmi_ar_wide_prefill_rsag_tp4_3072_kernel<HL, BH0><<<grid, (HL) ? 448 : 384, 0, stream>>>( \
+                            lb0, lb1, lb2, pb0, pb1, p2b2, p1b2, lfl, p1fl, p2fl, seq_counter_dev, lt, topo.cube_coord, \
+                            partial_in, in_is_f32, static_cast<const uint16_t*>(extra_update_bf16), extra_before_ar, \
+                            latent_partial_f32, static_cast<const uint16_t*>(latent_norm_w_bf16), static_cast<uint16_t*>(latent_norm_out_bf16), \
+                            static_cast<const uint4*>(streams_in_bf16), static_cast<const uint16_t*>(write_logit_bf16), \
+                            static_cast<const uint16_t*>(retention_logit_bf16), static_cast<uint4*>(streams_out_bf16), \
+                            static_cast<const uint16_t*>(next_read_logit1), static_cast<const uint4*>(next_norm_w1), static_cast<uint4*>(next_out1_bf16), \
+                            static_cast<const uint16_t*>(next_read_logit2), static_cast<const uint4*>(next_norm_w2), static_cast<uint4*>(next_out2_bf16), \
+                            off, chunk, max_forget, eps)
+                        if (has_lat) { if (bf16_h0_pf) L_WRS4(true, true);  else L_WRS4(true, false); }
+                        else         { if (bf16_h0_pf) L_WRS4(false, true); else L_WRS4(false, false); }
+                        #undef L_WRS4
+                    } else {
+                        #define L_WRS8(HL, BH0) sybila_xgmi::xgmi_ar_wide_prefill_rsag_tp8_3072_kernel<HL, BH0><<<grid, (HL) ? 448 : 384, 0, stream>>>( \
+                            lb0, lb1, lb2, pb0, pb1, pb2, p1b2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, topo.cube_coord, \
+                            partial_in, in_is_f32, static_cast<const uint16_t*>(extra_update_bf16), extra_before_ar, \
+                            latent_partial_f32, static_cast<const uint16_t*>(latent_norm_w_bf16), static_cast<uint16_t*>(latent_norm_out_bf16), \
+                            static_cast<const uint4*>(streams_in_bf16), static_cast<const uint16_t*>(write_logit_bf16), \
+                            static_cast<const uint16_t*>(retention_logit_bf16), static_cast<uint4*>(streams_out_bf16), \
+                            static_cast<const uint16_t*>(next_read_logit1), static_cast<const uint4*>(next_norm_w1), static_cast<uint4*>(next_out1_bf16), \
+                            static_cast<const uint16_t*>(next_read_logit2), static_cast<const uint4*>(next_norm_w2), static_cast<uint4*>(next_out2_bf16), \
+                            off, chunk, max_forget, eps)
+                        if (has_lat) { if (bf16_h0_pf) L_WRS8(true, true);  else L_WRS8(true, false); }
+                        else         { if (bf16_h0_pf) L_WRS8(false, true); else L_WRS8(false, false); }
+                        #undef L_WRS8
+                    }
+                }
+                if (main_toks < num_tokens) {
+                    launch_wide_pf_chunk(main_toks, num_tokens - main_toks);
+                }
+                return;
+            }
+        }
+
         for (int32_t off = 0; off < num_tokens; off += step_toks) {
             const int32_t chunk = (num_tokens - off < step_toks) ? (num_tokens - off) : step_toks;
-            #define L_WPF(TP, HL) sybila_xgmi::xgmi_ar_wide_prefill_3072_kernel<TP, HL><<<grid, (HL) ? 448 : 384, 0, stream>>>( \
-                lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, \
-                partial_in, in_is_f32, static_cast<const uint16_t*>(extra_update_bf16), extra_before_ar, \
-                latent_partial_f32, static_cast<const uint16_t*>(latent_norm_w_bf16), static_cast<uint16_t*>(latent_norm_out_bf16), \
-                static_cast<const uint4*>(streams_in_bf16), static_cast<const uint16_t*>(write_logit_bf16), \
-                static_cast<const uint16_t*>(retention_logit_bf16), static_cast<uint4*>(streams_out_bf16), \
-                static_cast<const uint16_t*>(next_read_logit1), static_cast<const uint4*>(next_norm_w1), static_cast<uint4*>(next_out1_bf16), \
-                static_cast<const uint16_t*>(next_read_logit2), static_cast<const uint4*>(next_norm_w2), static_cast<uint4*>(next_out2_bf16), \
-                off, chunk, max_forget, eps)
-            if (tp == 2)      { if (has_lat) L_WPF(2, true); else L_WPF(2, false); }
-            else if (tp == 4) { if (has_lat) L_WPF(4, true); else L_WPF(4, false); }
-            else              { if (has_lat) L_WPF(8, true); else L_WPF(8, false); }
-            #undef L_WPF
+            launch_wide_pf_chunk(off, chunk);
         }
         return;
     }
@@ -6281,16 +8145,50 @@ void sybila_xgmi_ar_hc_combine_norm(
     const int32_t p3 = (tp >= 8) ? peers->peer3 : r;
     const uint32_t lt = sybila_xgmi::host_lt_mask(peers);
     const int64_t ring_dim = sybila_xgmi::host_ring_dim(peers);
-    const auto    topo     = sybila_xgmi::host_resolve_topo(peers);
 
     float* lb0 = static_cast<float*>(peers->b0[r]);  float* lb1 = static_cast<float*>(peers->b1[r]);  float* lb2 = static_cast<float*>(peers->b2[r]);
     float* pb0 = static_cast<float*>(peers->b0[p1]); float* pb1 = static_cast<float*>(peers->b1[p2]); float* pb2 = static_cast<float*>(peers->b2[p3]);
     uint64_t* lfl = peers->flags[r], *p1fl = peers->flags[p1], *p2fl = peers->flags[p2], *p3fl = peers->flags[p3];
 
     if (hidden_size == 2048) {
-        const bool bf16_h0 = (in_is_f32 == 0) && (shared_in_bf16 == nullptr) &&
-                             ((ring_dim & 3) == 0) && ((reinterpret_cast<uintptr_t>(partial_in) & 15u) == 0u);
-        if (num_tokens <= sybila_xgmi::kRingMaxToks && 2048 <= ring_dim && sybila_xgmi::host_ring_decode_ok(peers)) {
+        const bool bf16_h0_pf = (in_is_f32 == 0) && (shared_in_bf16 == nullptr) &&
+                                ((reinterpret_cast<uintptr_t>(partial_in) & 15u) == 0u);
+        const bool bf16_h0    = bf16_h0_pf && ((ring_dim & 3) == 0);
+        const bool ring_ok    = (2048 <= ring_dim) && sybila_xgmi::host_ring_decode_ok(peers);
+
+        // 0-overhead TP=2 Decode Fastpath (bypasses host_resolve_topo completely!)
+        if (tp == 2 && num_tokens <= sybila_xgmi::kRingMaxToks && ring_ok) {
+            #define L_HC_DEC2(ST, BH0) sybila_xgmi::xgmi_ar_hc_decode_2048_kernel<2, ST, BH0><<<num_tokens, 256, 0, stream>>>( \
+                lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, ring_dim, \
+                partial_in, in_is_f32, shared_in_bf16, static_cast<uint16_t*>(y_out_bf16), \
+                static_cast<const uint16_t*>(h_in_bf16), inj_w_f32, static_cast<uint16_t*>(h_out_bf16), \
+                static_cast<const uint16_t*>(next_hc_norm_w), static_cast<uint16_t*>(h_norm_out_bf16), eps)
+            if (num_tokens == 1) { if (bf16_h0) L_HC_DEC2(true, true);  else L_HC_DEC2(true, false); }
+            else                 { if (bf16_h0) L_HC_DEC2(false, true); else L_HC_DEC2(false, false); }
+            #undef L_HC_DEC2
+            return;
+        }
+
+        const auto topo = sybila_xgmi::host_resolve_topo(peers);
+
+        // 1. Decode Ring Paths: FullMesh (1 RTT!) / Tree4 (100% 1-hop!) / Butterfly (T < 64 for TP=4/8 RS+AG)
+        if (ring_ok && num_tokens <= sybila_xgmi::kRingMaxToks) {
+            if (topo.is_full_mesh && ((tp == 4 && num_tokens <= 16) || (tp == 8 && num_tokens <= 8))) {
+                const auto tbl = sybila_xgmi::host_make_peer_table(peers);
+                #define L_HC_FM(TP, ST, BH0) sybila_xgmi::xgmi_ar_hc_decode_fullmesh_2048_kernel<TP, ST, BH0><<<num_tokens, 256, 0, stream>>>( \
+                    tbl, r, seq_counter_dev, ring_dim, \
+                    partial_in, in_is_f32, shared_in_bf16, static_cast<uint16_t*>(y_out_bf16), \
+                    static_cast<const uint16_t*>(h_in_bf16), inj_w_f32, static_cast<uint16_t*>(h_out_bf16), \
+                    static_cast<const uint16_t*>(next_hc_norm_w), static_cast<uint16_t*>(h_norm_out_bf16), eps)
+                #define D_HC_FM(TP) do { \
+                    if (num_tokens == 1) { if (bf16_h0) L_HC_FM(TP, true, true);  else L_HC_FM(TP, true, false); } \
+                    else                 { if (bf16_h0) L_HC_FM(TP, false, true); else L_HC_FM(TP, false, false); } \
+                } while (0)
+                if (tp == 4) D_HC_FM(4); else D_HC_FM(8);
+                #undef D_HC_FM
+                #undef L_HC_FM
+                return;
+            }
             if (topo.use_tree4) {
                 float* p1b2 = static_cast<float*>(peers->b2[p1]);
                 const bool is_hub = topo.is_tree4_hub;
@@ -6308,37 +8206,99 @@ void sybila_xgmi_ar_hc_combine_norm(
                 #undef L_HC_T4
                 return;
             }
-            #define L_HC_DEC(TP, ST, BH0) sybila_xgmi::xgmi_ar_hc_decode_2048_kernel<TP, ST, BH0><<<num_tokens, 256, 0, stream>>>( \
-                lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, ring_dim, \
-                partial_in, in_is_f32, shared_in_bf16, static_cast<uint16_t*>(y_out_bf16), \
-                static_cast<const uint16_t*>(h_in_bf16), inj_w_f32, static_cast<uint16_t*>(h_out_bf16), \
-                static_cast<const uint16_t*>(next_hc_norm_w), static_cast<uint16_t*>(h_norm_out_bf16), eps)
-            #define D_HC_DEC(TP) do { \
-                if (num_tokens == 1) { if (bf16_h0) L_HC_DEC(TP, true, true);  else L_HC_DEC(TP, true, false); } \
-                else                 { if (bf16_h0) L_HC_DEC(TP, false, true); else L_HC_DEC(TP, false, false); } \
-            } while (0)
-            if (tp == 2)      D_HC_DEC(2);
-            else if (tp == 4) D_HC_DEC(4);
-            else              D_HC_DEC(8);
-            #undef D_HC_DEC
-            #undef L_HC_DEC
-            return;
+            if (!(topo.cube_coord_ok && (tp == 4 || tp == 8) && num_tokens >= 64)) {
+                #define L_HC_DEC(TP, ST, BH0) sybila_xgmi::xgmi_ar_hc_decode_2048_kernel<TP, ST, BH0><<<num_tokens, 256, 0, stream>>>( \
+                    lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, ring_dim, \
+                    partial_in, in_is_f32, shared_in_bf16, static_cast<uint16_t*>(y_out_bf16), \
+                    static_cast<const uint16_t*>(h_in_bf16), inj_w_f32, static_cast<uint16_t*>(h_out_bf16), \
+                    static_cast<const uint16_t*>(next_hc_norm_w), static_cast<uint16_t*>(h_norm_out_bf16), eps)
+                #define D_HC_DEC(TP) do { \
+                    if (num_tokens == 1) { if (bf16_h0) L_HC_DEC(TP, true, true);  else L_HC_DEC(TP, true, false); } \
+                    else                 { if (bf16_h0) L_HC_DEC(TP, false, true); else L_HC_DEC(TP, false, false); } \
+                } while (0)
+                if (tp == 2)      D_HC_DEC(2);
+                else if (tp == 4) D_HC_DEC(4);
+                else              D_HC_DEC(8);
+                #undef D_HC_DEC
+                #undef L_HC_DEC
+                return;
+            }
         }
+
+        // 2. Prefill Qwen4 HC AR: Tree4 / Token-Partitioned FP32-Exact RS+AG (TP=4/8, T>=64) / Chunked 16B BF16_HOP0!
         const int64_t max_toks_chunk = (sybila_xgmi::host_ring_rows(peers) * ring_dim) / 2048LL;
         if (max_toks_chunk <= 0) return;
         const int32_t step_toks = (max_toks_chunk > 0x7FFFFFFFLL) ? 0x7FFFFFFF : int32_t(max_toks_chunk);
         const unsigned grid = sybila_xgmi::host_select_pf_grid(topo, tp, (num_tokens >= 64) ? 64u : 8u);
-        for (int32_t off = 0; off < num_tokens; off += step_toks) {
-            const int32_t chunk = (num_tokens - off < step_toks) ? (num_tokens - off) : step_toks;
-            #define L_HC_PF(TP) sybila_xgmi::xgmi_ar_hc_prefill_2048_kernel<TP><<<grid, 256, 0, stream>>>( \
+
+        auto launch_hc_pf_chunk = [&](int32_t off, int32_t chunk) {
+            const unsigned g = sybila_xgmi::host_select_pf_grid(topo, tp, (chunk >= 64) ? 64u : 8u);
+            #define L_HC_PF(TP, BH0) sybila_xgmi::xgmi_ar_hc_prefill_2048_kernel<TP, BH0><<<g, 256, 0, stream>>>( \
                 lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, \
                 partial_in, in_is_f32, shared_in_bf16, static_cast<uint16_t*>(y_out_bf16), \
                 static_cast<const uint16_t*>(h_in_bf16), inj_w_f32, static_cast<uint16_t*>(h_out_bf16), \
                 static_cast<const uint16_t*>(next_hc_norm_w), static_cast<uint16_t*>(h_norm_out_bf16), off, chunk, eps)
-            if (tp == 2)      L_HC_PF(2);
-            else if (tp == 4) L_HC_PF(4);
-            else              L_HC_PF(8);
+            if (tp == 2)      { if (bf16_h0_pf) L_HC_PF(2, true); else L_HC_PF(2, false); }
+            else if (tp == 4) { if (bf16_h0_pf) L_HC_PF(4, true); else L_HC_PF(4, false); }
+            else              { if (bf16_h0_pf) L_HC_PF(8, true); else L_HC_PF(8, false); }
             #undef L_HC_PF
+        };
+
+        if (topo.use_tree4) {
+            float* p1b2 = static_cast<float*>(peers->b2[p1]);
+            const bool is_hub = topo.is_tree4_hub;
+            for (int32_t off = 0; off < num_tokens; off += step_toks) {
+                const int32_t chunk = (num_tokens - off < step_toks) ? (num_tokens - off) : step_toks;
+                #define L_HC_PF_T4(HUB, BH0) sybila_xgmi::xgmi_ar_hc_prefill_tree4_2048_kernel<HUB, BH0><<<grid, 256, 0, stream>>>( \
+                    lb0, lb1, lb2, pb0, pb1, p1b2, lfl, p1fl, p2fl, seq_counter_dev, lt, \
+                    partial_in, in_is_f32, shared_in_bf16, static_cast<uint16_t*>(y_out_bf16), \
+                    static_cast<const uint16_t*>(h_in_bf16), inj_w_f32, static_cast<uint16_t*>(h_out_bf16), \
+                    static_cast<const uint16_t*>(next_hc_norm_w), static_cast<uint16_t*>(h_norm_out_bf16), off, chunk, eps)
+                if (bf16_h0_pf) { if (is_hub) L_HC_PF_T4(true, true);  else L_HC_PF_T4(false, true); }
+                else            { if (is_hub) L_HC_PF_T4(true, false); else L_HC_PF_T4(false, false); }
+                #undef L_HC_PF_T4
+            }
+            return;
+        }
+
+        if (topo.cube_coord_ok && (tp == 4 || tp == 8) && num_tokens >= tp) {
+            const int64_t rsag_step64 = (tp == 4) ? ((max_toks_chunk / 4LL) * 4LL)
+                                                  : ((max_toks_chunk / 6LL) * 8LL);
+            if (rsag_step64 >= tp) {
+                const int32_t rsag_step = (rsag_step64 > 0x7FFFFFF0LL) ? 0x7FFFFFF0 : int32_t(rsag_step64);
+                const int32_t main_toks = (num_tokens / tp) * tp;
+                float* p1b2 = static_cast<float*>(peers->b2[p1]);
+                for (int32_t off = 0; off < main_toks; off += rsag_step) {
+                    const int32_t chunk = (main_toks - off < rsag_step) ? (main_toks - off) : rsag_step;
+                    if (tp == 4) {
+                        float* p2b2 = static_cast<float*>(peers->b2[p2]);
+                        #define L_HCRS4(BH0) sybila_xgmi::xgmi_ar_hc_prefill_rsag_tp4_2048_kernel<BH0><<<grid, 256, 0, stream>>>( \
+                            lb0, lb1, lb2, pb0, pb1, p2b2, p1b2, lfl, p1fl, p2fl, seq_counter_dev, lt, topo.cube_coord, \
+                            partial_in, in_is_f32, shared_in_bf16, static_cast<uint16_t*>(y_out_bf16), \
+                            static_cast<const uint16_t*>(h_in_bf16), inj_w_f32, static_cast<uint16_t*>(h_out_bf16), \
+                            static_cast<const uint16_t*>(next_hc_norm_w), static_cast<uint16_t*>(h_norm_out_bf16), off, chunk, eps)
+                        if (bf16_h0_pf) L_HCRS4(true); else L_HCRS4(false);
+                        #undef L_HCRS4
+                    } else {
+                        #define L_HCRS8(BH0) sybila_xgmi::xgmi_ar_hc_prefill_rsag_tp8_2048_kernel<BH0><<<grid, 256, 0, stream>>>( \
+                            lb0, lb1, lb2, pb0, pb1, pb2, p1b2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, topo.cube_coord, \
+                            partial_in, in_is_f32, shared_in_bf16, static_cast<uint16_t*>(y_out_bf16), \
+                            static_cast<const uint16_t*>(h_in_bf16), inj_w_f32, static_cast<uint16_t*>(h_out_bf16), \
+                            static_cast<const uint16_t*>(next_hc_norm_w), static_cast<uint16_t*>(h_norm_out_bf16), off, chunk, eps)
+                        if (bf16_h0_pf) L_HCRS8(true); else L_HCRS8(false);
+                        #undef L_HCRS8
+                    }
+                }
+                if (main_toks < num_tokens) {
+                    launch_hc_pf_chunk(main_toks, num_tokens - main_toks);
+                }
+                return;
+            }
+        }
+
+        for (int32_t off = 0; off < num_tokens; off += step_toks) {
+            const int32_t chunk = (num_tokens - off < step_toks) ? (num_tokens - off) : step_toks;
+            launch_hc_pf_chunk(off, chunk);
         }
         return;
     }
@@ -6391,7 +8351,6 @@ void sybila_xgmi_ar_mhc_combine_norm(
     const int32_t p3 = (tp >= 8) ? peers->peer3 : r;
     const uint32_t lt = sybila_xgmi::host_lt_mask(peers);
     const int64_t ring_dim = sybila_xgmi::host_ring_dim(peers);
-    const auto    topo     = sybila_xgmi::host_resolve_topo(peers);
 
     float* lb0 = static_cast<float*>(peers->b0[r]);  float* lb1 = static_cast<float*>(peers->b1[r]);  float* lb2 = static_cast<float*>(peers->b2[r]);
     float* pb0 = static_cast<float*>(peers->b0[p1]); float* pb1 = static_cast<float*>(peers->b1[p2]); float* pb2 = static_cast<float*>(peers->b2[p3]);
@@ -6401,6 +8360,19 @@ void sybila_xgmi_ar_mhc_combine_norm(
         const bool bf16_h0 = (in_is_f32 == 0) && (extra_in_bf16 == nullptr) &&
                              ((ring_dim & 3) == 0) && ((reinterpret_cast<uintptr_t>(partial_in) & 15u) == 0u);
         if (num_tokens <= sybila_xgmi::kRingMaxToks && 5120 <= ring_dim && sybila_xgmi::host_ring_decode_ok(peers)) {
+            if (tp == 2) {
+                #define L_MHC_DEC2(ST, BH0) sybila_xgmi::xgmi_ar_mhc_decode_5120_kernel<2, ST, BH0><<<num_tokens, 640, 0, stream>>>( \
+                    lb0, lb1, lb2, pb0, pb1, pb2, lfl, p1fl, p2fl, p3fl, seq_counter_dev, lt, ring_dim, \
+                    partial_in, in_is_f32, extra_in_bf16, \
+                    static_cast<const uint4*>(res_in_4h_bf16), post_mix_f32, comb_mix_f32, pre_mix_f32, \
+                    static_cast<const uint4*>(norm_w_bf16), static_cast<uint4*>(res_out_4h_bf16), \
+                    static_cast<uint4*>(out_normed_bf16), static_cast<uint4*>(aux_staging_bf16), aux_slot, eps)
+                if (num_tokens == 1) { if (bf16_h0) L_MHC_DEC2(true, true);  else L_MHC_DEC2(true, false); }
+                else                 { if (bf16_h0) L_MHC_DEC2(false, true); else L_MHC_DEC2(false, false); }
+                #undef L_MHC_DEC2
+                return;
+            }
+            const auto topo = sybila_xgmi::host_resolve_topo(peers);
             if (topo.use_tree4) {
                 float* p1b2 = static_cast<float*>(peers->b2[p1]);
                 const bool is_hub = topo.is_tree4_hub;
@@ -6429,13 +8401,13 @@ void sybila_xgmi_ar_mhc_combine_norm(
                 if (num_tokens == 1) { if (bf16_h0) L_MHC_DEC(TP, true, true);  else L_MHC_DEC(TP, true, false); } \
                 else                 { if (bf16_h0) L_MHC_DEC(TP, false, true); else L_MHC_DEC(TP, false, false); } \
             } while (0)
-            if (tp == 2)      D_MHC_DEC(2);
-            else if (tp == 4) D_MHC_DEC(4);
-            else              D_MHC_DEC(8);
+            if (tp == 4) D_MHC_DEC(4);
+            else         D_MHC_DEC(8);
             #undef D_MHC_DEC
             #undef L_MHC_DEC
             return;
         }
+        const auto topo = sybila_xgmi::host_resolve_topo(peers);
         const int64_t max_toks_chunk = (sybila_xgmi::host_ring_rows(peers) * ring_dim) / 5120LL;
         if (max_toks_chunk <= 0) return;
         const int32_t step_toks = (max_toks_chunk > 0x7FFFFFFFLL) ? 0x7FFFFFFF : int32_t(max_toks_chunk);

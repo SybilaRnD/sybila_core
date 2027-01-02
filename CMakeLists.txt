@@ -181,6 +181,9 @@ set(SYBILA_KERNEL_CORE_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/cdna_intrinsics.cuh
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/dispatch_utils.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/core/detail/sampling_mtp_impl.cuh
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/runtime/hsaco_loader.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/hip/gfx90a_hsaco_cache.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/cdna/hip/xgmi_rsag_pipelined.cuh
 )
 
 # ============================================================================
@@ -227,6 +230,7 @@ list(SORT SYBILA_RDNA_HIP_SRCS)
 set(SYBILA_KERNEL_API_CPP_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/arch_detect.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/api/ops_dispatch.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/runtime/hsaco_loader.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/generic/register_generic.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/cdna/register_cdna.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/register_gfx90a.cpp
@@ -511,7 +515,6 @@ set(SYBILA_OPTIONAL_CORE_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/pixtral_vit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/qwen4_vit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/vision/dsv41_vit.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/runtime/hsaco_loader.cpp
 )
 
 set(ALL_GPU_CORE_PRESENT TRUE)

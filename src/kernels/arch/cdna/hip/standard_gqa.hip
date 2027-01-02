@@ -26,6 +26,7 @@ namespace sybila_std_gqa_cdna {
 using Bf16x4 = short    __attribute__((ext_vector_type(4)));
 using Fp16x2 = _Float16 __attribute__((ext_vector_type(2)));
 using Fp16x4 = _Float16 __attribute__((ext_vector_type(4)));
+using Float2 = float    __attribute__((ext_vector_type(2)));
 using Float4 = float    __attribute__((ext_vector_type(4)));
 #if defined(__gfx950__)
 using Bf16x8 = __bf16   __attribute__((ext_vector_type(8)));
@@ -125,16 +126,42 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3fn_rne(float x) {
     return uint8_t(sign | code);
 }
 
-// 1-cycle v_pk_mul_f16(..., 256.0h) E4M3FN -> exact NORMAL FP16 unpack!
+// 1-instruction CDNA hardware exp2 (v_exp_f32: <=1 ULP on [-126,0], 0->1, -Inf->0)
+__device__ __forceinline__ float hw_exp2(float x) {
+    return __builtin_amdgcn_exp2f(x);
+}
+
+// Fast packed BF16x8 dot product: v_pk_fma_f32 on CDNA2/3, native v_dot2_f32_bf16 on CDNA4!
+__device__ __forceinline__ Float2 unpack_bf16x2_f2(uint32_t u) {
+    return Float2{bf16_lo_to_f32(u), bf16_hi_to_f32(u)};
+}
+
+__device__ __forceinline__ Float2 dot8_bf16_u4_pk(uint4 a, uint4 b, Float2 acc) {
+#if defined(__gfx950__)
+    float s0 = acc[0];
+    float s1 = acc[1];
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s0) : "v"(a.x), "v"(b.x));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s1) : "v"(a.y), "v"(b.y));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s0) : "v"(a.z), "v"(b.z));
+    asm volatile("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(s1) : "v"(a.w), "v"(b.w));
+    return Float2{s0, s1};
+#else
+    acc = __builtin_elementwise_fma(unpack_bf16x2_f2(a.x), unpack_bf16x2_f2(b.x), acc);
+    acc = __builtin_elementwise_fma(unpack_bf16x2_f2(a.y), unpack_bf16x2_f2(b.y), acc);
+    acc = __builtin_elementwise_fma(unpack_bf16x2_f2(a.z), unpack_bf16x2_f2(b.z), acc);
+    acc = __builtin_elementwise_fma(unpack_bf16x2_f2(a.w), unpack_bf16x2_f2(b.w), acc);
+    return acc;
+#endif
+}
+
+// 1-cycle v_perm_b32 + v_pk_mul_f16(..., 256.0h) E4M3FN -> exact NORMAL FP16 unpack (6 VALU)!
 // Promotes all 14 E4M3FN subnormals (+-1/512..+-7/512) into normal FP16 (>= 2^-9)
 // so v_mfma_f32_16x16x16f16 and v_dot2_f32_f16 NEVER flush them to zero.
 __device__ __forceinline__ Fp16x2 unpack2_fp8_to_fp16x2(uint32_t p2) {
     constexpr Fp16x2 kScale256 = {(_Float16)256.0f, (_Float16)256.0f};
-    const uint32_t b0 = p2 & 0xFFu;
-    const uint32_t b1 = (p2 >> 8) & 0xFFu;
-    const uint32_t h0 = ((b0 & 0x80u) << 8) | ((b0 & 0x7Fu) << 7);
-    const uint32_t h1 = ((b1 & 0x80u) << 8) | ((b1 & 0x7Fu) << 7);
-    return __builtin_bit_cast(Fp16x2, h0 | (h1 << 16)) * kScale256;
+    const uint32_t w   = __builtin_amdgcn_perm(0u, p2, 0x0C010C00u);
+    const uint32_t raw = ((w & 0x00800080u) << 8) | ((w & 0x007F007Fu) << 7);
+    return __builtin_bit_cast(Fp16x2, raw) * kScale256;
 }
 
 __device__ __forceinline__ void unpack4_fp8_raw_evenodd(uint32_t W, Fp16x2& p02, Fp16x2& p13) {
@@ -229,10 +256,10 @@ __device__ __forceinline__ float wave64_max_dpp(float v) {
 
 __device__ __forceinline__ float safe_sigmoid_f32(float x) {
     if (x >= 0.0f) {
-        const float e = exp2f(-x * kLog2E);
+        const float e = hw_exp2(-x * kLog2E);
         return 1.0f / (1.0f + e);
     }
-    const float e = exp2f(x * kLog2E);
+    const float e = hw_exp2(x * kLog2E);
     return e / (1.0f + e);
 }
 
@@ -813,13 +840,15 @@ void std_qkv_norm_rope_kv_insert_wave64_kernel(
 
 // ============================================================================
 // 2. CDNA Wave64 FlashDecoding Paged GQA Decode:
-//    - 4/8-Wave In-LDS Merge (<= 16.5 KiB LDS, batched parallel head merge!)
-//    - GQA Head Sharing HQ=1/2/4/8 (Llama-3 HQ=8 halves KV HBM reads!)
-//    - UNROLL_K=2 (BF16) / UNROLL_K=4 (FP8, 2 for HQ=8) K/V Prefetching
-//    - 1-cycle FP8->FP16 v_pk_mul_f16(..., 256.0h) + v_dot2_f32_f16 (fdot2)!
+//    - Single-launch splits==1 fastpath (fuses O/l + BF16 RNE, skips Stage-2!)
+//    - Streaming NT_KV (slc=1) on paged KV loads for B <= 4 (zero L2 weight thrash!)
+//    - 2-stage software-pipelined K-then-V prefetch overlapping global_load w/ compute
+//    - Wave-uniform online softmax via 1-cycle hw_exp2 (v_exp_f32) -> 2x fewer exp2 & V-FMA!
+//    - 4/8-Wave In-LDS Merge (<= 16.5 KiB LDS), GQA Head Sharing HQ=1/2/4/8
+//    - 1-cycle FP8->FP16 v_perm_b32 + v_pk_mul_f16(..., 256.0h) + v_dot2_f32_f16!
 //    - 1-cycle DPP reductions, Specialized HD=64/128/256, 0 VGPR spills!
 // ============================================================================
-template <int HD, int HQ, int NWAVES, bool SINGLE_PASS, bool KV_FP8, bool HAS_SOFTCAP, int UNROLL_K>
+template <int HD, int HQ, int NWAVES, bool SINGLE_PASS, bool KV_FP8, bool HAS_SOFTCAP, bool NT_KV>
 __global__ __launch_bounds__(NWAVES * 64, (NWAVES == 8 ? 1 : 2))
 void std_paged_gqa_decode_cdna_kernel(
     const uint16_t* __restrict__ q_bf16,
@@ -843,7 +872,8 @@ void std_paged_gqa_decode_cdna_kernel(
     int32_t                      window_size
 ) {
     static_assert(HD == 64 || HD == 128 || HD == 256, "Specialized HD must be 64, 128, or 256");
-    constexpr int VEC = HD / 64; // 1, 2, or 4 elems/lane
+    constexpr int VEC   = HD / 64; // 1, 2, or 4 elems/lane
+    constexpr int kPipe = 2;       // 2-token double-buffered software pipeline
 
     const int tok  = int(blockIdx.x);
     const int grp  = int(blockIdx.y);
@@ -912,7 +942,7 @@ void std_paged_gqa_decode_cdna_kernel(
                     const float am = wave64_max_dpp(fmaxf(fabsf(r0), fabsf(r1)));
                     const float qs = (am > 0.0f && isfinite(am)) ? ceil_pow2_ue8m0(am) : 1.0f;
                     const float inv = 1.0f / qs;
-                    qe[h]  = Fp16x2{(_Float16)(r0 * inv), (_Float16)(r1 * inv)};
+                    qe[h]  = __builtin_bit_cast(Fp16x2, __builtin_amdgcn_cvt_pkrtz(r0 * inv, r1 * inv));
                     qsc[h] = qs * q_mul;
                 } else {
                     const uint2 q4 = valid_h ? reinterpret_cast<const uint2*>(q_row)[lane] : make_uint2(0u, 0u);
@@ -924,8 +954,8 @@ void std_paged_gqa_decode_cdna_kernel(
                     const float qs = (am > 0.0f && isfinite(am)) ? ceil_pow2_ue8m0(am) : 1.0f;
                     const float inv = 1.0f / qs;
                     // Even/odd order {r0, r2} and {r1, r3} matches unpack4_fp8_raw_evenodd!
-                    qe[h]  = Fp16x2{(_Float16)(r0 * inv), (_Float16)(r2 * inv)};
-                    qo[h]  = Fp16x2{(_Float16)(r1 * inv), (_Float16)(r3 * inv)};
+                    qe[h]  = __builtin_bit_cast(Fp16x2, __builtin_amdgcn_cvt_pkrtz(r0 * inv, r2 * inv));
+                    qo[h]  = __builtin_bit_cast(Fp16x2, __builtin_amdgcn_cvt_pkrtz(r1 * inv, r3 * inv));
                     qsc[h] = qs * q_mul;
                 }
             } else {
@@ -966,226 +996,363 @@ void std_paged_gqa_decode_cdna_kernel(
             }
         }
         uint64_t vmask = __ballot(my_ptok >= 0);
+        if (vmask == 0ULL) continue;
         const uint32_t my_lo = uint32_t(uint64_t(my_ptok));
         const uint32_t my_hi = uint32_t(uint64_t(my_ptok) >> 32);
 
-        while (vmask != 0ULL) {
-            int lanes_u[UNROLL_K];
+        auto pop_batch = [&](int lanes_out[kPipe]) -> int {
             int n_u = 0;
             #pragma unroll
-            for (int u = 0; u < UNROLL_K; ++u) {
+            for (int u = 0; u < kPipe; ++u) {
                 if (vmask != 0ULL) {
                     const int kl = __builtin_ctzll(vmask);
                     vmask &= (vmask - 1ULL);
-                    lanes_u[u] = kl;
+                    lanes_out[u] = kl;
                     n_u = u + 1;
                 } else {
-                    lanes_u[u] = -1;
+                    lanes_out[u] = -1;
                 }
             }
+            return n_u;
+        };
 
-            if constexpr (KV_FP8) {
-                uint32_t kp[UNROLL_K], vp[UNROLL_K];
-                float    ksc[UNROLL_K], vsc[UNROLL_K];
+        auto read_pt = [&](int kl) -> int64_t {
+            return int64_t(
+                uint64_t(__builtin_amdgcn_readlane(int(my_lo), kl)) |
+                (uint64_t(__builtin_amdgcn_readlane(int(my_hi), kl)) << 32));
+        };
+
+        if constexpr (KV_FP8) {
+            auto load_fp8 = [&](const int lanes_u[kPipe], int n_u,
+                                uint32_t kp[kPipe], uint32_t vp[kPipe],
+                                float ksc[kPipe], float vsc[kPipe]) {
+                int64_t pts[kPipe];
                 #pragma unroll
-                for (int u = 0; u < UNROLL_K; ++u) {
+                for (int u = 0; u < kPipe; ++u) {
                     if (u < n_u) {
-                        const int64_t pt = int64_t(
-                            uint64_t(__builtin_amdgcn_readlane(int(my_lo), lanes_u[u])) |
-                            (uint64_t(__builtin_amdgcn_readlane(int(my_hi), lanes_u[u])) << 32));
+                        const int64_t pt  = read_pt(lanes_u[u]);
+                        pts[u]            = pt;
                         const uint8_t* kr = k_u8 + pt * kFp8RowBytes;
-                        const uint8_t* vr = v_u8 + pt * kFp8RowBytes;
-                        ksc[u] = *reinterpret_cast<const float*>(kr + HD);
-                        vsc[u] = *reinterpret_cast<const float*>(vr + HD);
+                        ksc[u]            = *reinterpret_cast<const float*>(kr + HD);
                         if constexpr (VEC == 1) {
-                            kp[u] = uint32_t(kr[lane]);
-                            vp[u] = uint32_t(vr[lane]);
+                            kp[u] = uint32_t(sybila::kernels::cdna_core::load_opt<NT_KV>(kr + lane));
                         } else if constexpr (VEC == 2) {
-                            kp[u] = uint32_t(reinterpret_cast<const uint16_t*>(kr)[lane]);
-                            vp[u] = uint32_t(reinterpret_cast<const uint16_t*>(vr)[lane]);
+                            kp[u] = uint32_t(sybila::kernels::cdna_core::load_opt<NT_KV>(
+                                reinterpret_cast<const uint16_t*>(kr) + lane));
                         } else {
-                            kp[u] = reinterpret_cast<const uint32_t*>(kr)[lane];
-                            vp[u] = reinterpret_cast<const uint32_t*>(vr)[lane];
+                            kp[u] = sybila::kernels::cdna_core::load_opt<NT_KV>(
+                                reinterpret_cast<const uint32_t*>(kr) + lane);
                         }
                     }
+                }
+                #pragma unroll
+                for (int u = 0; u < kPipe; ++u) {
+                    if (u < n_u) {
+                        const uint8_t* vr = v_u8 + pts[u] * kFp8RowBytes;
+                        vsc[u]            = *reinterpret_cast<const float*>(vr + HD);
+                        if constexpr (VEC == 1) {
+                            vp[u] = uint32_t(sybila::kernels::cdna_core::load_opt<NT_KV>(vr + lane));
+                        } else if constexpr (VEC == 2) {
+                            vp[u] = uint32_t(sybila::kernels::cdna_core::load_opt<NT_KV>(
+                                reinterpret_cast<const uint16_t*>(vr) + lane));
+                        } else {
+                            vp[u] = sybila::kernels::cdna_core::load_opt<NT_KV>(
+                                reinterpret_cast<const uint32_t*>(vr) + lane);
+                        }
+                    }
+                }
+            };
+
+            int lanes_cur[kPipe];
+            int n_cur = pop_batch(lanes_cur);
+            uint32_t kp_c[kPipe], vp_c[kPipe];
+            float    ksc_c[kPipe], vsc_c[kPipe];
+            load_fp8(lanes_cur, n_cur, kp_c, vp_c, ksc_c, vsc_c);
+
+            while (n_cur > 0) {
+                int lanes_nxt[kPipe];
+                const int n_nxt = pop_batch(lanes_nxt);
+                uint32_t kp_n[kPipe], vp_n[kPipe];
+                float    ksc_n[kPipe], vsc_n[kPipe];
+                if (n_nxt > 0) {
+                    load_fp8(lanes_nxt, n_nxt, kp_n, vp_n, ksc_n, vsc_n);
                 }
 
                 #pragma unroll
-                for (int u = 0; u < UNROLL_K; ++u) {
-                    if (u >= n_u) break;
+                for (int u = 0; u < kPipe; ++u) {
+                    if (u >= n_cur) break;
                     if constexpr (VEC == 1) {
-                        // Unpack both K and V in ONE single v_pk_mul_f16 instruction!
-                        const Fp16x2 kv_h2 = unpack2_fp8_to_fp16x2(kp[u] | (vp[u] << 8));
-                        const float kf0 = float(kv_h2[0]) * ksc[u];
-                        const float vf0 = float(kv_h2[1]) * vsc[u];
-                        #pragma unroll
-                        for (int h = 0; h < HQ; ++h) {
-                            float qk = wave64_sum_dpp(qf[h][0] * kf0);
-                            if constexpr (HAS_SOFTCAP) {
-                                qk = (softcap * tanhf(qk * inv_softcap)) * kLog2E;
-                            }
-                            if (isfinite(qk)) {
-                                const float nm = fmaxf(m_max[h], qk);
-                                const float al = (m_max[h] == kNegInf || !isfinite(nm)) ? 0.0f : exp2f(m_max[h] - nm);
-                                const float p  = isfinite(nm) ? exp2f(qk - nm) : 0.0f;
-                                l_sum[h]  = fmaf(l_sum[h], al, p);
-                                acc[h][0] = fmaf(acc[h][0], al, p * vf0);
-                                m_max[h]  = nm;
-                            }
-                        }
-                    } else if constexpr (VEC == 2) {
-                        const Fp16x2 kh = unpack2_fp8_to_fp16x2(kp[u]);
-                        const Fp16x2 vh = unpack2_fp8_to_fp16x2(vp[u]);
-                        const float vf0 = float(vh[0]) * vsc[u];
-                        const float vf1 = float(vh[1]) * vsc[u];
-                        #pragma unroll
-                        for (int h = 0; h < HQ; ++h) {
-                            const float dot = __builtin_amdgcn_fdot2(qe[h], kh, 0.0f, false);
-                            float qk = wave64_sum_dpp(dot) * (ksc[u] * qsc[h]);
-                            if constexpr (HAS_SOFTCAP) {
-                                qk = (softcap * tanhf(qk * inv_softcap)) * kLog2E;
-                            }
-                            if (isfinite(qk)) {
-                                const float nm = fmaxf(m_max[h], qk);
-                                const float al = (m_max[h] == kNegInf || !isfinite(nm)) ? 0.0f : exp2f(m_max[h] - nm);
-                                const float p  = isfinite(nm) ? exp2f(qk - nm) : 0.0f;
-                                l_sum[h]  = fmaf(l_sum[h], al, p);
-                                acc[h][0] = fmaf(acc[h][0], al, p * vf0);
-                                acc[h][1] = fmaf(acc[h][1], al, p * vf1);
-                                m_max[h]  = nm;
-                            }
-                        }
-                    } else {
-                        Fp16x2 ke, ko, ve, vo;
-                        unpack4_fp8_raw_evenodd(kp[u], ke, ko);
-                        unpack4_fp8_raw_evenodd(vp[u], ve, vo);
-                        const float vf0 = float(ve[0]) * vsc[u];
-                        const float vf1 = float(vo[0]) * vsc[u];
-                        const float vf2 = float(ve[1]) * vsc[u];
-                        const float vf3 = float(vo[1]) * vsc[u];
-                        #pragma unroll
-                        for (int h = 0; h < HQ; ++h) {
-                            float dot = __builtin_amdgcn_fdot2(qe[h], ke, 0.0f, false);
-                            dot       = __builtin_amdgcn_fdot2(qo[h], ko, dot, false);
-                            float qk  = wave64_sum_dpp(dot) * (ksc[u] * qsc[h]);
-                            if constexpr (HAS_SOFTCAP) {
-                                qk = (softcap * tanhf(qk * inv_softcap)) * kLog2E;
-                            }
-                            if (isfinite(qk)) {
-                                const float nm = fmaxf(m_max[h], qk);
-                                const float al = (m_max[h] == kNegInf || !isfinite(nm)) ? 0.0f : exp2f(m_max[h] - nm);
-                                const float p  = isfinite(nm) ? exp2f(qk - nm) : 0.0f;
-                                l_sum[h]  = fmaf(l_sum[h], al, p);
-                                acc[h][0] = fmaf(acc[h][0], al, p * vf0);
-                                acc[h][1] = fmaf(acc[h][1], al, p * vf1);
-                                acc[h][2] = fmaf(acc[h][2], al, p * vf2);
-                                acc[h][3] = fmaf(acc[h][3], al, p * vf3);
-                                m_max[h]  = nm;
-                            }
-                        }
-                    }
-                }
-            } else {
-                // BF16 KV with UNROLL_K prefetching
-                if constexpr (VEC == 1) {
-                    uint16_t kr_u[UNROLL_K], vr_u[UNROLL_K];
-                    #pragma unroll
-                    for (int u = 0; u < UNROLL_K; ++u) {
-                        if (u < n_u) {
-                            const int64_t pt = int64_t(
-                                uint64_t(__builtin_amdgcn_readlane(int(my_lo), lanes_u[u])) |
-                                (uint64_t(__builtin_amdgcn_readlane(int(my_hi), lanes_u[u])) << 32));
-                            kr_u[u] = k_u16[pt * HD + lane];
-                            vr_u[u] = v_u16[pt * HD + lane];
-                        }
-                    }
-                    #pragma unroll
-                    for (int u = 0; u < UNROLL_K; ++u) {
-                        if (u >= n_u) break;
-                        const float kf0 = bf16_to_f32(kr_u[u]);
-                        const float vf0 = bf16_to_f32(vr_u[u]);
+                        const Fp16x2 kv_h2 = unpack2_fp8_to_fp16x2(kp_c[u] | (vp_c[u] << 8));
+                        const float kf0 = float(kv_h2[0]) * ksc_c[u];
+                        const float vf0 = float(kv_h2[1]) * vsc_c[u];
                         #pragma unroll
                         for (int h = 0; h < HQ; ++h) {
                             float qk = wave64_sum_dpp(qf[h][0] * kf0);
                             if constexpr (HAS_SOFTCAP) qk = (softcap * tanhf(qk * inv_softcap)) * kLog2E;
                             if (isfinite(qk)) {
-                                const float nm = fmaxf(m_max[h], qk);
-                                const float al = (m_max[h] == kNegInf || !isfinite(nm)) ? 0.0f : exp2f(m_max[h] - nm);
-                                const float p  = isfinite(nm) ? exp2f(qk - nm) : 0.0f;
-                                l_sum[h]  = fmaf(l_sum[h], al, p);
-                                acc[h][0] = fmaf(acc[h][0], al, p * vf0);
-                                m_max[h]  = nm;
+                                if (qk > m_max[h]) {
+                                    const float al = (m_max[h] == kNegInf) ? 0.0f : hw_exp2(m_max[h] - qk);
+                                    l_sum[h]  = fmaf(l_sum[h], al, 1.0f);
+                                    acc[h][0] = fmaf(acc[h][0], al, vf0);
+                                    m_max[h]  = qk;
+                                } else {
+                                    const float p = hw_exp2(qk - m_max[h]);
+                                    l_sum[h] += p;
+                                    acc[h][0] = fmaf(p, vf0, acc[h][0]);
+                                }
+                            }
+                        }
+                    } else if constexpr (VEC == 2) {
+                        const Fp16x2 kh = unpack2_fp8_to_fp16x2(kp_c[u]);
+                        const Fp16x2 vh = unpack2_fp8_to_fp16x2(vp_c[u]);
+                        const float vf0 = float(vh[0]) * vsc_c[u];
+                        const float vf1 = float(vh[1]) * vsc_c[u];
+                        #pragma unroll
+                        for (int h = 0; h < HQ; ++h) {
+                            const float dot = __builtin_amdgcn_fdot2(qe[h], kh, 0.0f, false);
+                            float qk = wave64_sum_dpp(dot) * (ksc_c[u] * qsc[h]);
+                            if constexpr (HAS_SOFTCAP) qk = (softcap * tanhf(qk * inv_softcap)) * kLog2E;
+                            if (isfinite(qk)) {
+                                if (qk > m_max[h]) {
+                                    const float al = (m_max[h] == kNegInf) ? 0.0f : hw_exp2(m_max[h] - qk);
+                                    l_sum[h]  = fmaf(l_sum[h], al, 1.0f);
+                                    acc[h][0] = fmaf(acc[h][0], al, vf0);
+                                    acc[h][1] = fmaf(acc[h][1], al, vf1);
+                                    m_max[h]  = qk;
+                                } else {
+                                    const float p = hw_exp2(qk - m_max[h]);
+                                    l_sum[h] += p;
+                                    acc[h][0] = fmaf(p, vf0, acc[h][0]);
+                                    acc[h][1] = fmaf(p, vf1, acc[h][1]);
+                                }
+                            }
+                        }
+                    } else {
+                        Fp16x2 ke, ko, ve, vo;
+                        unpack4_fp8_raw_evenodd(kp_c[u], ke, ko);
+                        unpack4_fp8_raw_evenodd(vp_c[u], ve, vo);
+                        const float vf0 = float(ve[0]) * vsc_c[u];
+                        const float vf1 = float(vo[0]) * vsc_c[u];
+                        const float vf2 = float(ve[1]) * vsc_c[u];
+                        const float vf3 = float(vo[1]) * vsc_c[u];
+                        #pragma unroll
+                        for (int h = 0; h < HQ; ++h) {
+                            float dot = __builtin_amdgcn_fdot2(qe[h], ke, 0.0f, false);
+                            dot       = __builtin_amdgcn_fdot2(qo[h], ko, dot, false);
+                            float qk  = wave64_sum_dpp(dot) * (ksc_c[u] * qsc[h]);
+                            if constexpr (HAS_SOFTCAP) qk = (softcap * tanhf(qk * inv_softcap)) * kLog2E;
+                            if (isfinite(qk)) {
+                                if (qk > m_max[h]) {
+                                    const float al = (m_max[h] == kNegInf) ? 0.0f : hw_exp2(m_max[h] - qk);
+                                    l_sum[h]  = fmaf(l_sum[h], al, 1.0f);
+                                    acc[h][0] = fmaf(acc[h][0], al, vf0);
+                                    acc[h][1] = fmaf(acc[h][1], al, vf1);
+                                    acc[h][2] = fmaf(acc[h][2], al, vf2);
+                                    acc[h][3] = fmaf(acc[h][3], al, vf3);
+                                    m_max[h]  = qk;
+                                } else {
+                                    const float p = hw_exp2(qk - m_max[h]);
+                                    l_sum[h] += p;
+                                    acc[h][0] = fmaf(p, vf0, acc[h][0]);
+                                    acc[h][1] = fmaf(p, vf1, acc[h][1]);
+                                    acc[h][2] = fmaf(p, vf2, acc[h][2]);
+                                    acc[h][3] = fmaf(p, vf3, acc[h][3]);
+                                }
                             }
                         }
                     }
-                } else if constexpr (VEC == 2) {
-                    uint32_t kr_u[UNROLL_K], vr_u[UNROLL_K];
+                }
+
+                n_cur = n_nxt;
+                if (n_nxt == 0) break;
+                #pragma unroll
+                for (int u = 0; u < kPipe; ++u) {
+                    kp_c[u]  = kp_n[u];
+                    vp_c[u]  = vp_n[u];
+                    ksc_c[u] = ksc_n[u];
+                    vsc_c[u] = vsc_n[u];
+                }
+            }
+        } else {
+            // BF16 KV with 2-stage software-pipelined K-then-V streaming prefetch
+            if constexpr (VEC == 1) {
+                auto load_bf1 = [&](const int lanes_u[kPipe], int n_u, uint16_t kr[kPipe], uint16_t vr[kPipe]) {
+                    int64_t pts[kPipe];
                     #pragma unroll
-                    for (int u = 0; u < UNROLL_K; ++u) {
+                    for (int u = 0; u < kPipe; ++u) {
                         if (u < n_u) {
-                            const int64_t pt = int64_t(
-                                uint64_t(__builtin_amdgcn_readlane(int(my_lo), lanes_u[u])) |
-                                (uint64_t(__builtin_amdgcn_readlane(int(my_hi), lanes_u[u])) << 32));
-                            kr_u[u] = reinterpret_cast<const uint32_t*>(k_u16 + pt * HD)[lane];
-                            vr_u[u] = reinterpret_cast<const uint32_t*>(v_u16 + pt * HD)[lane];
+                            pts[u] = read_pt(lanes_u[u]);
+                            kr[u]  = sybila::kernels::cdna_core::load_opt<NT_KV>(k_u16 + pts[u] * HD + lane);
                         }
                     }
                     #pragma unroll
-                    for (int u = 0; u < UNROLL_K; ++u) {
-                        if (u >= n_u) break;
-                        const float kf0 = bf16_lo_to_f32(kr_u[u]), kf1 = bf16_hi_to_f32(kr_u[u]);
-                        const float vf0 = bf16_lo_to_f32(vr_u[u]), vf1 = bf16_hi_to_f32(vr_u[u]);
+                    for (int u = 0; u < kPipe; ++u) {
+                        if (u < n_u) {
+                            vr[u] = sybila::kernels::cdna_core::load_opt<NT_KV>(v_u16 + pts[u] * HD + lane);
+                        }
+                    }
+                };
+                int lanes_cur[kPipe];
+                int n_cur = pop_batch(lanes_cur);
+                uint16_t kr_c[kPipe], vr_c[kPipe];
+                load_bf1(lanes_cur, n_cur, kr_c, vr_c);
+                while (n_cur > 0) {
+                    int lanes_nxt[kPipe];
+                    const int n_nxt = pop_batch(lanes_nxt);
+                    uint16_t kr_n[kPipe], vr_n[kPipe];
+                    if (n_nxt > 0) load_bf1(lanes_nxt, n_nxt, kr_n, vr_n);
+
+                    #pragma unroll
+                    for (int u = 0; u < kPipe; ++u) {
+                        if (u >= n_cur) break;
+                        const float kf0 = bf16_to_f32(kr_c[u]);
+                        const float vf0 = bf16_to_f32(vr_c[u]);
+                        #pragma unroll
+                        for (int h = 0; h < HQ; ++h) {
+                            float qk = wave64_sum_dpp(qf[h][0] * kf0);
+                            if constexpr (HAS_SOFTCAP) qk = (softcap * tanhf(qk * inv_softcap)) * kLog2E;
+                            if (isfinite(qk)) {
+                                if (qk > m_max[h]) {
+                                    const float al = (m_max[h] == kNegInf) ? 0.0f : hw_exp2(m_max[h] - qk);
+                                    l_sum[h]  = fmaf(l_sum[h], al, 1.0f);
+                                    acc[h][0] = fmaf(acc[h][0], al, vf0);
+                                    m_max[h]  = qk;
+                                } else {
+                                    const float p = hw_exp2(qk - m_max[h]);
+                                    l_sum[h] += p;
+                                    acc[h][0] = fmaf(p, vf0, acc[h][0]);
+                                }
+                            }
+                        }
+                    }
+                    n_cur = n_nxt;
+                    if (n_nxt == 0) break;
+                    #pragma unroll
+                    for (int u = 0; u < kPipe; ++u) { kr_c[u] = kr_n[u]; vr_c[u] = vr_n[u]; }
+                }
+            } else if constexpr (VEC == 2) {
+                auto load_bf2 = [&](const int lanes_u[kPipe], int n_u, uint32_t kr[kPipe], uint32_t vr[kPipe]) {
+                    int64_t pts[kPipe];
+                    #pragma unroll
+                    for (int u = 0; u < kPipe; ++u) {
+                        if (u < n_u) {
+                            pts[u] = read_pt(lanes_u[u]);
+                            kr[u]  = sybila::kernels::cdna_core::load_opt<NT_KV>(
+                                reinterpret_cast<const uint32_t*>(k_u16 + pts[u] * HD) + lane);
+                        }
+                    }
+                    #pragma unroll
+                    for (int u = 0; u < kPipe; ++u) {
+                        if (u < n_u) {
+                            vr[u] = sybila::kernels::cdna_core::load_opt<NT_KV>(
+                                reinterpret_cast<const uint32_t*>(v_u16 + pts[u] * HD) + lane);
+                        }
+                    }
+                };
+                int lanes_cur[kPipe];
+                int n_cur = pop_batch(lanes_cur);
+                uint32_t kr_c[kPipe], vr_c[kPipe];
+                load_bf2(lanes_cur, n_cur, kr_c, vr_c);
+                while (n_cur > 0) {
+                    int lanes_nxt[kPipe];
+                    const int n_nxt = pop_batch(lanes_nxt);
+                    uint32_t kr_n[kPipe], vr_n[kPipe];
+                    if (n_nxt > 0) load_bf2(lanes_nxt, n_nxt, kr_n, vr_n);
+
+                    #pragma unroll
+                    for (int u = 0; u < kPipe; ++u) {
+                        if (u >= n_cur) break;
+                        const float kf0 = bf16_lo_to_f32(kr_c[u]), kf1 = bf16_hi_to_f32(kr_c[u]);
+                        const float vf0 = bf16_lo_to_f32(vr_c[u]), vf1 = bf16_hi_to_f32(vr_c[u]);
                         #pragma unroll
                         for (int h = 0; h < HQ; ++h) {
                             float qk = wave64_sum_dpp(fmaf(qf[h][1], kf1, qf[h][0] * kf0));
                             if constexpr (HAS_SOFTCAP) qk = (softcap * tanhf(qk * inv_softcap)) * kLog2E;
                             if (isfinite(qk)) {
-                                const float nm = fmaxf(m_max[h], qk);
-                                const float al = (m_max[h] == kNegInf || !isfinite(nm)) ? 0.0f : exp2f(m_max[h] - nm);
-                                const float p  = isfinite(nm) ? exp2f(qk - nm) : 0.0f;
-                                l_sum[h]  = fmaf(l_sum[h], al, p);
-                                acc[h][0] = fmaf(acc[h][0], al, p * vf0);
-                                acc[h][1] = fmaf(acc[h][1], al, p * vf1);
-                                m_max[h]  = nm;
+                                if (qk > m_max[h]) {
+                                    const float al = (m_max[h] == kNegInf) ? 0.0f : hw_exp2(m_max[h] - qk);
+                                    l_sum[h]  = fmaf(l_sum[h], al, 1.0f);
+                                    acc[h][0] = fmaf(acc[h][0], al, vf0);
+                                    acc[h][1] = fmaf(acc[h][1], al, vf1);
+                                    m_max[h]  = qk;
+                                } else {
+                                    const float p = hw_exp2(qk - m_max[h]);
+                                    l_sum[h] += p;
+                                    acc[h][0] = fmaf(p, vf0, acc[h][0]);
+                                    acc[h][1] = fmaf(p, vf1, acc[h][1]);
+                                }
                             }
                         }
                     }
-                } else {
-                    uint2 kr_u[UNROLL_K], vr_u[UNROLL_K];
+                    n_cur = n_nxt;
+                    if (n_nxt == 0) break;
                     #pragma unroll
-                    for (int u = 0; u < UNROLL_K; ++u) {
+                    for (int u = 0; u < kPipe; ++u) { kr_c[u] = kr_n[u]; vr_c[u] = vr_n[u]; }
+                }
+            } else {
+                auto load_bf4 = [&](const int lanes_u[kPipe], int n_u, uint2 kr[kPipe], uint2 vr[kPipe]) {
+                    int64_t pts[kPipe];
+                    #pragma unroll
+                    for (int u = 0; u < kPipe; ++u) {
                         if (u < n_u) {
-                            const int64_t pt = int64_t(
-                                uint64_t(__builtin_amdgcn_readlane(int(my_lo), lanes_u[u])) |
-                                (uint64_t(__builtin_amdgcn_readlane(int(my_hi), lanes_u[u])) << 32));
-                            kr_u[u] = reinterpret_cast<const uint2*>(k_u16 + pt * HD)[lane];
-                            vr_u[u] = reinterpret_cast<const uint2*>(v_u16 + pt * HD)[lane];
+                            pts[u] = read_pt(lanes_u[u]);
+                            kr[u]  = sybila::kernels::cdna_core::load_opt<NT_KV>(
+                                reinterpret_cast<const uint2*>(k_u16 + pts[u] * HD) + lane);
                         }
                     }
                     #pragma unroll
-                    for (int u = 0; u < UNROLL_K; ++u) {
-                        if (u >= n_u) break;
-                        const float kf0 = bf16_lo_to_f32(kr_u[u].x), kf1 = bf16_hi_to_f32(kr_u[u].x);
-                        const float kf2 = bf16_lo_to_f32(kr_u[u].y), kf3 = bf16_hi_to_f32(kr_u[u].y);
-                        const float vf0 = bf16_lo_to_f32(vr_u[u].x), vf1 = bf16_hi_to_f32(vr_u[u].x);
-                        const float vf2 = bf16_lo_to_f32(vr_u[u].y), vf3 = bf16_hi_to_f32(vr_u[u].y);
+                    for (int u = 0; u < kPipe; ++u) {
+                        if (u < n_u) {
+                            vr[u] = sybila::kernels::cdna_core::load_opt<NT_KV>(
+                                reinterpret_cast<const uint2*>(v_u16 + pts[u] * HD) + lane);
+                        }
+                    }
+                };
+                int lanes_cur[kPipe];
+                int n_cur = pop_batch(lanes_cur);
+                uint2 kr_c[kPipe], vr_c[kPipe];
+                load_bf4(lanes_cur, n_cur, kr_c, vr_c);
+                while (n_cur > 0) {
+                    int lanes_nxt[kPipe];
+                    const int n_nxt = pop_batch(lanes_nxt);
+                    uint2 kr_n[kPipe], vr_n[kPipe];
+                    if (n_nxt > 0) load_bf4(lanes_nxt, n_nxt, kr_n, vr_n);
+
+                    #pragma unroll
+                    for (int u = 0; u < kPipe; ++u) {
+                        if (u >= n_cur) break;
+                        const float kf0 = bf16_lo_to_f32(kr_c[u].x), kf1 = bf16_hi_to_f32(kr_c[u].x);
+                        const float kf2 = bf16_lo_to_f32(kr_c[u].y), kf3 = bf16_hi_to_f32(kr_c[u].y);
+                        const float vf0 = bf16_lo_to_f32(vr_c[u].x), vf1 = bf16_hi_to_f32(vr_c[u].x);
+                        const float vf2 = bf16_lo_to_f32(vr_c[u].y), vf3 = bf16_hi_to_f32(vr_c[u].y);
                         #pragma unroll
                         for (int h = 0; h < HQ; ++h) {
                             float qk = wave64_sum_dpp(fmaf(qf[h][0], kf0, fmaf(qf[h][1], kf1, fmaf(qf[h][2], kf2, qf[h][3] * kf3))));
                             if constexpr (HAS_SOFTCAP) qk = (softcap * tanhf(qk * inv_softcap)) * kLog2E;
                             if (isfinite(qk)) {
-                                const float nm = fmaxf(m_max[h], qk);
-                                const float al = (m_max[h] == kNegInf || !isfinite(nm)) ? 0.0f : exp2f(m_max[h] - nm);
-                                const float p  = isfinite(nm) ? exp2f(qk - nm) : 0.0f;
-                                l_sum[h]  = fmaf(l_sum[h], al, p);
-                                acc[h][0] = fmaf(acc[h][0], al, p * vf0);
-                                acc[h][1] = fmaf(acc[h][1], al, p * vf1);
-                                acc[h][2] = fmaf(acc[h][2], al, p * vf2);
-                                acc[h][3] = fmaf(acc[h][3], al, p * vf3);
-                                m_max[h]  = nm;
+                                if (qk > m_max[h]) {
+                                    const float al = (m_max[h] == kNegInf) ? 0.0f : hw_exp2(m_max[h] - qk);
+                                    l_sum[h]  = fmaf(l_sum[h], al, 1.0f);
+                                    acc[h][0] = fmaf(acc[h][0], al, vf0);
+                                    acc[h][1] = fmaf(acc[h][1], al, vf1);
+                                    acc[h][2] = fmaf(acc[h][2], al, vf2);
+                                    acc[h][3] = fmaf(acc[h][3], al, vf3);
+                                    m_max[h]  = qk;
+                                } else {
+                                    const float p = hw_exp2(qk - m_max[h]);
+                                    l_sum[h] += p;
+                                    acc[h][0] = fmaf(p, vf0, acc[h][0]);
+                                    acc[h][1] = fmaf(p, vf1, acc[h][1]);
+                                    acc[h][2] = fmaf(p, vf2, acc[h][2]);
+                                    acc[h][3] = fmaf(p, vf3, acc[h][3]);
+                                }
                             }
                         }
                     }
+                    n_cur = n_nxt;
+                    if (n_nxt == 0) break;
+                    #pragma unroll
+                    for (int u = 0; u < kPipe; ++u) { kr_c[u] = kr_n[u]; vr_c[u] = vr_n[u]; }
                 }
             }
         }
@@ -1238,7 +1405,7 @@ void std_paged_gqa_decode_cdna_kernel(
                     const float lw = s_l[hi][w];
                     const float mw = s_m[hi][w];
                     if (lw <= 0.0f || !isfinite(mw)) continue;
-                    const float wt = isfinite(mw - gm) ? exp2f(mw - gm) : 0.0f;
+                    const float wt = isfinite(mw - gm) ? hw_exp2(mw - gm) : 0.0f;
                     gl = fmaf(lw, wt, gl);
                     #pragma unroll
                     for (int v = 0; v < VEC; ++v) {
@@ -1395,14 +1562,20 @@ void std_paged_gqa_general_wave64_kernel(
             qk = (softcap * tanhf(qk * inv_softcap)) * kLog2E;
         }
         if (isfinite(qk)) {
-            const float nm = fmaxf(m_max, qk);
-            const float al = (m_max == kNegInf || !isfinite(nm)) ? 0.0f : exp2f(m_max - nm);
-            const float p  = isfinite(nm) ? exp2f(qk - nm) : 0.0f;
-            l_sum = fmaf(l_sum, al, p);
-            for (int i = 0; i < n_iters; ++i) {
-                ov[i] = fmaf(ov[i], al, p * vv[i]);
+            if (qk > m_max) {
+                const float al = (m_max == kNegInf) ? 0.0f : hw_exp2(m_max - qk);
+                l_sum = fmaf(l_sum, al, 1.0f);
+                for (int i = 0; i < n_iters; ++i) {
+                    ov[i] = fmaf(ov[i], al, vv[i]);
+                }
+                m_max = qk;
+            } else {
+                const float p = hw_exp2(qk - m_max);
+                l_sum += p;
+                for (int i = 0; i < n_iters; ++i) {
+                    ov[i] = fmaf(p, vv[i], ov[i]);
+                }
             }
-            m_max = nm;
         }
     }
 
@@ -1462,7 +1635,7 @@ void std_paged_gqa_stage2_reduce_wave64_kernel(
                 const float ls = split_l[base + s];
                 const float ms = split_m[base + s];
                 if (ls <= 0.0f || !isfinite(ms)) continue;
-                const float w = isfinite(ms - m_max) ? exp2f(ms - m_max) : 0.0f;
+                const float w = isfinite(ms - m_max) ? hw_exp2(ms - m_max) : 0.0f;
                 l_tot = fmaf(ls, w, l_tot);
                 const float4 so = reinterpret_cast<const float4*>(split_o + (base + s) * 256)[lane];
                 o.x = fmaf(so.x, w, o.x); o.y = fmaf(so.y, w, o.y);
@@ -1484,7 +1657,7 @@ void std_paged_gqa_stage2_reduce_wave64_kernel(
                 const float ls = split_l[base + s];
                 const float ms = split_m[base + s];
                 if (ls <= 0.0f || !isfinite(ms)) continue;
-                const float w = isfinite(ms - m_max) ? exp2f(ms - m_max) : 0.0f;
+                const float w = isfinite(ms - m_max) ? hw_exp2(ms - m_max) : 0.0f;
                 l_tot = fmaf(ls, w, l_tot);
                 const float2 so = reinterpret_cast<const float2*>(split_o + (base + s) * 128)[lane];
                 o.x = fmaf(so.x, w, o.x); o.y = fmaf(so.y, w, o.y);
@@ -1505,7 +1678,7 @@ void std_paged_gqa_stage2_reduce_wave64_kernel(
                 const float ls = split_l[base + s];
                 const float ms = split_m[base + s];
                 if (ls <= 0.0f || !isfinite(ms)) continue;
-                const float w = isfinite(ms - m_max) ? exp2f(ms - m_max) : 0.0f;
+                const float w = isfinite(ms - m_max) ? hw_exp2(ms - m_max) : 0.0f;
                 l_tot = fmaf(ls, w, l_tot);
                 const float4* so4 = reinterpret_cast<const float4*>(split_o + (base + s) * head_dim);
                 if (lane < hd4) {
@@ -1546,7 +1719,7 @@ void std_paged_gqa_stage2_reduce_wave64_kernel(
             const float ls = split_l[base + s];
             const float ms = split_m[base + s];
             if (ls <= 0.0f || !isfinite(ms)) continue;
-            const float w = isfinite(ms - m_max) ? exp2f(ms - m_max) : 0.0f;
+            const float w = isfinite(ms - m_max) ? hw_exp2(ms - m_max) : 0.0f;
             l_tot = fmaf(ls, w, l_tot);
             const float* so_s = split_o + (base + s) * head_dim;
             for (int i = 0; i < n_iters; ++i) {
@@ -2093,14 +2266,14 @@ void std_paged_gqa_prefill_cdna_kernel(
             const float m_new = isfinite(m_tile) ? fmaxf(m_cur, m_tile) : m_cur;
             const float alpha = (!my_req_active)
                 ? 1.0f
-                : ((m_cur == kNegInf || !isfinite(m_new)) ? 0.0f : exp2f(m_cur - m_new));
+                : ((m_cur == kNegInf || !isfinite(m_new)) ? 0.0f : hw_exp2(m_cur - m_new));
 
             float p0[4], p1[4];
             float sum_p = 0.0f;
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                p0[r] = (ok0[r] && isfinite(m_new)) ? exp2f(sc0[r] - m_new) : 0.0f;
-                p1[r] = (ok1[r] && isfinite(m_new)) ? exp2f(sc1[r] - m_new) : 0.0f;
+                p0[r] = (ok0[r] && isfinite(m_new)) ? hw_exp2(sc0[r] - m_new) : 0.0f;
+                p1[r] = (ok1[r] && isfinite(m_new)) ? hw_exp2(sc1[r] - m_new) : 0.0f;
                 sum_p += p0[r] + p1[r];
             }
             sum_p += __shfl_xor(sum_p, 16, 64);
@@ -2275,9 +2448,11 @@ void std_geglu_bf16_scalar_kernel(
     }
 }
 
-// 4A. Wave64 BF16 MoE G1+Act & G2+Reduce (small-M decode fastpath, M < 4)
+// 4A. Wave64 BF16 MoE G1+Act & G2+Reduce (small-M decode fastpath, M = 1..3)
+//     Upgraded with Float2 v_pk_fma_f32 (v_dot2_f32_bf16 on gfx950) + nt_load_u4
+//     (slc=1 on weights) + 2-row simultaneous x reuse + 2x unrolled weight loads!
 template <int ACT_KIND>
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256, 4)
 void std_moe_bf16_g1_act_wave64_kernel(
     const uint16_t* __restrict__ x_bf16,
     const uint16_t* __restrict__ w13_bf16,
@@ -2291,7 +2466,7 @@ void std_moe_bf16_g1_act_wave64_kernel(
     const int slot = int(blockIdx.x);
     const int n0   = int(blockIdx.y) * kRowsPerBlock;
     const int tid  = int(threadIdx.x);
-    const int wave = tid >> 6; // 0..3
+    const int wave = tid >> 6; // 0..3 -> 2 rows/wave = 8 rows/CTA
     const int lane = tid & 63;
 
     const int e = topk_ids[slot];
@@ -2305,57 +2480,90 @@ void std_moe_bf16_g1_act_wave64_kernel(
                       ((reinterpret_cast<uintptr_t>(x_row) & 15u) == 0u) &&
                       ((reinterpret_cast<uintptr_t>(exp_w) & 15u) == 0u);
 
-    for (int r = wave; r < kRowsPerBlock; r += 4) {
-        const int n = n0 + r;
-        if (n >= inter_local) break;
+    const int n_a = n0 + wave * 2;
+    const int n_b = n_a + 1;
+    if (n_a >= inter_local) return;
+    const bool has_b = (n_b < inter_local);
 
-        const uint16_t* wg_row = exp_w + int64_t(n) * hidden_size;
-        const uint16_t* wu_row = exp_w + int64_t(inter_local + n) * hidden_size;
-        float g_tot = 0.0f, u_tot = 0.0f;
+    const uint16_t* wga_row = exp_w + int64_t(n_a) * hidden_size;
+    const uint16_t* wua_row = exp_w + int64_t(inter_local + n_a) * hidden_size;
+    const uint16_t* wgb_row = has_b ? (exp_w + int64_t(n_b) * hidden_size) : wga_row;
+    const uint16_t* wub_row = has_b ? (exp_w + int64_t(inter_local + n_b) * hidden_size) : wua_row;
 
-        if (vec8) {
-            const int h8 = hidden_size >> 3;
-            const uint4* x4  = reinterpret_cast<const uint4*>(x_row);
-            const uint4* wg4 = reinterpret_cast<const uint4*>(wg_row);
-            const uint4* wu4 = reinterpret_cast<const uint4*>(wu_row);
+    float ga_tot = 0.0f, ua_tot = 0.0f;
+    float gb_tot = 0.0f, ub_tot = 0.0f;
+
+    if (vec8) {
+        const int h8 = hidden_size >> 3;
+        const uint4* x4   = reinterpret_cast<const uint4*>(x_row);
+        const uint4* wga4 = reinterpret_cast<const uint4*>(wga_row);
+        const uint4* wua4 = reinterpret_cast<const uint4*>(wua_row);
+        const uint4* wgb4 = reinterpret_cast<const uint4*>(wgb_row);
+        const uint4* wub4 = reinterpret_cast<const uint4*>(wub_row);
+
+        Float2 ga = Float2{0.0f, 0.0f}, ua = Float2{0.0f, 0.0f};
+        Float2 gb = Float2{0.0f, 0.0f}, ub = Float2{0.0f, 0.0f};
+
+        if (has_b) {
             for (int i = lane; i < h8; i += 64) {
-                const uint4 xv = x4[i];
-                const uint4 gv = wg4[i];
-                const uint4 uv = wu4[i];
-                const float x0 = bf16_lo_to_f32(xv.x), x1 = bf16_hi_to_f32(xv.x);
-                const float x2 = bf16_lo_to_f32(xv.y), x3 = bf16_hi_to_f32(xv.y);
-                const float x4f = bf16_lo_to_f32(xv.z), x5 = bf16_hi_to_f32(xv.z);
-                const float x6 = bf16_lo_to_f32(xv.w), x7 = bf16_hi_to_f32(xv.w);
-                g_tot = fmaf(x0, bf16_lo_to_f32(gv.x), fmaf(x1, bf16_hi_to_f32(gv.x), g_tot));
-                g_tot = fmaf(x2, bf16_lo_to_f32(gv.y), fmaf(x3, bf16_hi_to_f32(gv.y), g_tot));
-                g_tot = fmaf(x4f, bf16_lo_to_f32(gv.z), fmaf(x5, bf16_hi_to_f32(gv.z), g_tot));
-                g_tot = fmaf(x6, bf16_lo_to_f32(gv.w), fmaf(x7, bf16_hi_to_f32(gv.w), g_tot));
-                u_tot = fmaf(x0, bf16_lo_to_f32(uv.x), fmaf(x1, bf16_hi_to_f32(uv.x), u_tot));
-                u_tot = fmaf(x2, bf16_lo_to_f32(uv.y), fmaf(x3, bf16_hi_to_f32(uv.y), u_tot));
-                u_tot = fmaf(x4f, bf16_lo_to_f32(uv.z), fmaf(x5, bf16_hi_to_f32(uv.z), u_tot));
-                u_tot = fmaf(x6, bf16_lo_to_f32(uv.w), fmaf(x7, bf16_hi_to_f32(uv.w), u_tot));
+                const uint4 xv  = x4[i];
+                const uint4 gva = sybila::kernels::cdna_core::load_opt<true>(wga4 + i);
+                const uint4 uva = sybila::kernels::cdna_core::load_opt<true>(wua4 + i);
+                const uint4 gvb = sybila::kernels::cdna_core::load_opt<true>(wgb4 + i);
+                const uint4 uvb = sybila::kernels::cdna_core::load_opt<true>(wub4 + i);
+                ga = dot8_bf16_u4_pk(xv, gva, ga);
+                ua = dot8_bf16_u4_pk(xv, uva, ua);
+                gb = dot8_bf16_u4_pk(xv, gvb, gb);
+                ub = dot8_bf16_u4_pk(xv, uvb, ub);
             }
+            gb_tot = gb[0] + gb[1];
+            ub_tot = ub[0] + ub[1];
         } else {
-            for (int k = lane; k < hidden_size; k += 64) {
-                const float xv = bf16_to_f32(x_row[k]);
-                g_tot = fmaf(xv, bf16_to_f32(wg_row[k]), g_tot);
-                u_tot = fmaf(xv, bf16_to_f32(wu_row[k]), u_tot);
+            for (int i = lane; i < h8; i += 64) {
+                const uint4 xv  = x4[i];
+                const uint4 gva = sybila::kernels::cdna_core::load_opt<true>(wga4 + i);
+                const uint4 uva = sybila::kernels::cdna_core::load_opt<true>(wua4 + i);
+                ga = dot8_bf16_u4_pk(xv, gva, ga);
+                ua = dot8_bf16_u4_pk(xv, uva, ua);
             }
         }
+        ga_tot = ga[0] + ga[1];
+        ua_tot = ua[0] + ua[1];
+    } else {
+        for (int k = lane; k < hidden_size; k += 64) {
+            const float xv = bf16_to_f32(x_row[k]);
+            ga_tot = fmaf(xv, bf16_to_f32(wga_row[k]), ga_tot);
+            ua_tot = fmaf(xv, bf16_to_f32(wua_row[k]), ua_tot);
+            if (has_b) {
+                gb_tot = fmaf(xv, bf16_to_f32(wgb_row[k]), gb_tot);
+                ub_tot = fmaf(xv, bf16_to_f32(wub_row[k]), ub_tot);
+            }
+        }
+    }
 
-        g_tot = wave64_sum_dpp(g_tot);
-        u_tot = wave64_sum_dpp(u_tot);
+    ga_tot = wave64_sum_dpp(ga_tot);
+    ua_tot = wave64_sum_dpp(ua_tot);
+    if (lane == 0) {
+        float act = 0.0f;
+        if constexpr (ACT_KIND == 0)      act = safe_silu_f32(ga_tot) * ua_tot;
+        else if constexpr (ACT_KIND == 1) act = gelu_tanh_f32(ga_tot) * ua_tot;
+        else                              act = gelu_erf_f32(ga_tot) * ua_tot;
+        inter_bf16[int64_t(slot) * inter_local + n_a] = f32_to_bf16_rne(act);
+    }
+    if (has_b) {
+        gb_tot = wave64_sum_dpp(gb_tot);
+        ub_tot = wave64_sum_dpp(ub_tot);
         if (lane == 0) {
             float act = 0.0f;
-            if constexpr (ACT_KIND == 0)      act = safe_silu_f32(g_tot) * u_tot;
-            else if constexpr (ACT_KIND == 1) act = gelu_tanh_f32(g_tot) * u_tot;
-            else                              act = gelu_erf_f32(g_tot) * u_tot;
-            inter_bf16[int64_t(slot) * inter_local + n] = f32_to_bf16_rne(act);
+            if constexpr (ACT_KIND == 0)      act = safe_silu_f32(gb_tot) * ub_tot;
+            else if constexpr (ACT_KIND == 1) act = gelu_tanh_f32(gb_tot) * ub_tot;
+            else                              act = gelu_erf_f32(gb_tot) * ub_tot;
+            inter_bf16[int64_t(slot) * inter_local + n_b] = f32_to_bf16_rne(act);
         }
     }
 }
 
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256, 4)
 void std_moe_bf16_g2_reduce_wave64_kernel(
     const uint16_t* __restrict__ inter_bf16,
     const uint16_t* __restrict__ w2_bf16,
@@ -2370,8 +2578,13 @@ void std_moe_bf16_g2_reduce_wave64_kernel(
     const int tok  = int(blockIdx.x);
     const int n0   = int(blockIdx.y) * kRowsPerBlock;
     const int tid  = int(threadIdx.x);
-    const int wave = tid >> 6;
+    const int wave = tid >> 6; // 0..3 -> 2 rows/wave = 8 rows/CTA
     const int lane = tid & 63;
+
+    const int n_a = n0 + wave * 2;
+    const int n_b = n_a + 1;
+    if (n_a >= hidden_size) return;
+    const bool has_b = (n_b < hidden_size);
 
     const int32_t* tok_ids = topk_ids     + int64_t(tok) * topk;
     const float*   tok_w   = topk_weights + int64_t(tok) * topk;
@@ -2379,44 +2592,77 @@ void std_moe_bf16_g2_reduce_wave64_kernel(
                       ((reinterpret_cast<uintptr_t>(inter_bf16) & 15u) == 0u) &&
                       ((reinterpret_cast<uintptr_t>(w2_bf16) & 15u) == 0u);
 
-    for (int r = wave; r < kRowsPerBlock; r += 4) {
-        const int n = n0 + r;
-        if (n >= hidden_size) break;
+    float acc_a = 0.0f, acc_b = 0.0f;
+    for (int ks = 0; ks < topk; ++ks) {
+        const int e = tok_ids[ks];
+        if (e < 0) continue;
+        const float rw = tok_w[ks];
+        const uint16_t* x_row  = inter_bf16 + (int64_t(tok) * topk + ks) * inter_local;
+        const uint16_t* wa_row = w2_bf16 + (int64_t(e) * hidden_size + n_a) * inter_local;
+        const uint16_t* wb_row = has_b ? (w2_bf16 + (int64_t(e) * hidden_size + n_b) * inter_local) : wa_row;
 
-        float acc = 0.0f;
-        for (int ks = 0; ks < topk; ++ks) {
-            const int e = tok_ids[ks];
-            if (e < 0) continue;
-            const float rw = tok_w[ks];
-            const uint16_t* x_row = inter_bf16 + (int64_t(tok) * topk + ks) * inter_local;
-            const uint16_t* w_row = w2_bf16 + (int64_t(e) * hidden_size + n) * inter_local;
-            float k_dot = 0.0f;
-
-            if (vec8) {
-                const int il8 = inter_local >> 3;
-                const uint4* x4 = reinterpret_cast<const uint4*>(x_row);
-                const uint4* w4 = reinterpret_cast<const uint4*>(w_row);
-                for (int i = lane; i < il8; i += 64) {
+        if (vec8) {
+            const int il8 = inter_local >> 3;
+            const uint4* x4  = reinterpret_cast<const uint4*>(x_row);
+            const uint4* wa4 = reinterpret_cast<const uint4*>(wa_row);
+            const uint4* wb4 = reinterpret_cast<const uint4*>(wb_row);
+            Float2 da = Float2{0.0f, 0.0f}, db = Float2{0.0f, 0.0f};
+            int i = lane;
+            if (has_b) {
+                for (; i + 64 < il8; i += 128) {
+                    const uint4 xv0 = x4[i];
+                    const uint4 xv1 = x4[i + 64];
+                    const uint4 wa0 = sybila::kernels::cdna_core::load_opt<true>(wa4 + i);
+                    const uint4 wb0 = sybila::kernels::cdna_core::load_opt<true>(wb4 + i);
+                    const uint4 wa1 = sybila::kernels::cdna_core::load_opt<true>(wa4 + i + 64);
+                    const uint4 wb1 = sybila::kernels::cdna_core::load_opt<true>(wb4 + i + 64);
+                    da = dot8_bf16_u4_pk(xv0, wa0, da);
+                    db = dot8_bf16_u4_pk(xv0, wb0, db);
+                    da = dot8_bf16_u4_pk(xv1, wa1, da);
+                    db = dot8_bf16_u4_pk(xv1, wb1, db);
+                }
+                if (i < il8) {
                     const uint4 xv = x4[i];
-                    const uint4 wv = w4[i];
-                    k_dot = fmaf(bf16_lo_to_f32(xv.x), bf16_lo_to_f32(wv.x), k_dot);
-                    k_dot = fmaf(bf16_hi_to_f32(xv.x), bf16_hi_to_f32(wv.x), k_dot);
-                    k_dot = fmaf(bf16_lo_to_f32(xv.y), bf16_lo_to_f32(wv.y), k_dot);
-                    k_dot = fmaf(bf16_hi_to_f32(xv.y), bf16_hi_to_f32(wv.y), k_dot);
-                    k_dot = fmaf(bf16_lo_to_f32(xv.z), bf16_lo_to_f32(wv.z), k_dot);
-                    k_dot = fmaf(bf16_hi_to_f32(xv.z), bf16_hi_to_f32(wv.z), k_dot);
-                    k_dot = fmaf(bf16_lo_to_f32(xv.w), bf16_lo_to_f32(wv.w), k_dot);
-                    k_dot = fmaf(bf16_hi_to_f32(xv.w), bf16_hi_to_f32(wv.w), k_dot);
+                    const uint4 wa = sybila::kernels::cdna_core::load_opt<true>(wa4 + i);
+                    const uint4 wb = sybila::kernels::cdna_core::load_opt<true>(wb4 + i);
+                    da = dot8_bf16_u4_pk(xv, wa, da);
+                    db = dot8_bf16_u4_pk(xv, wb, db);
                 }
+                acc_a = fmaf(rw, da[0] + da[1], acc_a);
+                acc_b = fmaf(rw, db[0] + db[1], acc_b);
             } else {
-                for (int k = lane; k < inter_local; k += 64) {
-                    k_dot = fmaf(bf16_to_f32(x_row[k]), bf16_to_f32(w_row[k]), k_dot);
+                for (; i + 64 < il8; i += 128) {
+                    const uint4 xv0 = x4[i];
+                    const uint4 xv1 = x4[i + 64];
+                    const uint4 wa0 = sybila::kernels::cdna_core::load_opt<true>(wa4 + i);
+                    const uint4 wa1 = sybila::kernels::cdna_core::load_opt<true>(wa4 + i + 64);
+                    da = dot8_bf16_u4_pk(xv0, wa0, da);
+                    da = dot8_bf16_u4_pk(xv1, wa1, da);
                 }
+                if (i < il8) {
+                    const uint4 xv = x4[i];
+                    const uint4 wa = sybila::kernels::cdna_core::load_opt<true>(wa4 + i);
+                    da = dot8_bf16_u4_pk(xv, wa, da);
+                }
+                acc_a = fmaf(rw, da[0] + da[1], acc_a);
             }
-            acc = fmaf(rw, k_dot, acc);
+        } else {
+            float ka = 0.0f, kb = 0.0f;
+            for (int k = lane; k < inter_local; k += 64) {
+                const float xv = bf16_to_f32(x_row[k]);
+                ka = fmaf(xv, bf16_to_f32(wa_row[k]), ka);
+                if (has_b) kb = fmaf(xv, bf16_to_f32(wb_row[k]), kb);
+            }
+            acc_a = fmaf(rw, ka, acc_a);
+            if (has_b) acc_b = fmaf(rw, kb, acc_b);
         }
-        acc = wave64_sum_dpp(acc);
-        if (lane == 0) out_f32[int64_t(tok) * hidden_size + n] = acc;
+    }
+
+    acc_a = wave64_sum_dpp(acc_a);
+    if (lane == 0) out_f32[int64_t(tok) * hidden_size + n_a] = acc_a;
+    if (has_b) {
+        acc_b = wave64_sum_dpp(acc_b);
+        if (lane == 0) out_f32[int64_t(tok) * hidden_size + n_b] = acc_b;
     }
 }
 
@@ -2899,6 +3145,58 @@ void dispatch_qkv_cdna(
     #undef LAUNCH_QKV_C
 }
 
+static inline int choose_decode_hq_cdna(
+    int32_t num_tokens, int32_t q_heads_local, int32_t kv_heads_local, int32_t splits, int cu
+) noexcept {
+    const int gqa_ratio = q_heads_local / kv_heads_local;
+    if ((gqa_ratio % 8) == 0) {
+        const int64_t ctas8 = int64_t(num_tokens) * (kv_heads_local * (gqa_ratio / 8)) * splits;
+        if (ctas8 >= cu / 4 || num_tokens >= 4) return 8;
+    }
+    if ((gqa_ratio % 4) == 0) {
+        const int64_t ctas4 = int64_t(num_tokens) * (kv_heads_local * (gqa_ratio / 4)) * splits;
+        if (ctas4 >= cu / 4 || num_tokens >= 2) return 4;
+    }
+    if ((gqa_ratio % 2) == 0) return 2;
+    return 1;
+}
+
+template <int HD, int HQ, bool SINGLE_PASS, bool KV_FP8, bool HAS_SOFTCAP>
+static inline void launch_decode_hq_cdna(
+    const uint16_t* q16, const void* k_cache, const void* v_cache,
+    const int32_t* block_table, int32_t bt_stride,
+    const int32_t* token_to_req_slot, const int64_t* positions,
+    float* split_m, float* split_l, float* split_o, uint16_t* out16,
+    int32_t num_tokens, int32_t q_heads_local, int32_t kv_heads_local,
+    int32_t splits, int32_t gpk, float attn_scale, float softcap, float inv_softcap,
+    int32_t window_size, int cu, hipStream_t stream
+) {
+    const int sp_grid   = SINGLE_PASS ? 1 : splits;
+    const int gqa_ratio = q_heads_local / kv_heads_local;
+    const int64_t ctas  = int64_t(num_tokens) * (kv_heads_local * gpk) * sp_grid;
+    const bool use_8w   = (ctas <= cu);
+    // Stream KV with slc=1 for small decode batches (B<=4) when KV is not shared across
+    // multiple Q-head CTAs or when long-context Split-K is active (protects 8 MiB L2 weights!).
+    const bool nt_kv    = (num_tokens <= 4) && (HQ == gqa_ratio || !SINGLE_PASS);
+    const dim3 grid(static_cast<unsigned>(num_tokens),
+                    static_cast<unsigned>(kv_heads_local * gpk),
+                    static_cast<unsigned>(sp_grid));
+    #define LA_DEC_STD(NW, NT) \
+        std_paged_gqa_decode_cdna_kernel<HD, HQ, NW, SINGLE_PASS, KV_FP8, HAS_SOFTCAP, NT> \
+            <<<grid, dim3(static_cast<unsigned>((NW) * 64)), 0, stream>>>( \
+                q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions, \
+                split_m, split_l, split_o, out16, q_heads_local, kv_heads_local, \
+                splits, gpk, attn_scale, softcap, inv_softcap, window_size)
+    if (use_8w) {
+        if (nt_kv) LA_DEC_STD(8, true);
+        else       LA_DEC_STD(8, false);
+    } else {
+        if (nt_kv) LA_DEC_STD(4, true);
+        else       LA_DEC_STD(4, false);
+    }
+    #undef LA_DEC_STD
+}
+
 template <int HD, bool SINGLE_PASS, bool KV_FP8, bool HAS_SOFTCAP>
 void dispatch_decode_hd_cdna(
     const uint16_t* q16, const void* k_cache, const void* v_cache,
@@ -2909,103 +3207,31 @@ void dispatch_decode_hd_cdna(
     int32_t splits, float attn_scale, float softcap, float inv_softcap,
     int32_t window_size, hipStream_t stream
 ) {
-    constexpr int kUnroll4 = KV_FP8 ? 4 : 2;
     const int cu        = get_cached_cu_count();
     const int gqa_ratio = q_heads_local / kv_heads_local;
     const int sp_grid   = SINGLE_PASS ? 1 : splits;
+    const int hq        = choose_decode_hq_cdna(num_tokens, q_heads_local, kv_heads_local, sp_grid, cu);
 
-    if (gqa_ratio >= 8 && (gqa_ratio % 8 == 0)) {
-        const int gpk8     = gqa_ratio / 8;
-        const int ctas_hq8 = num_tokens * (kv_heads_local * gpk8) * sp_grid;
-        const int gpk4     = gqa_ratio / 4;
-        const int ctas_hq4 = num_tokens * (kv_heads_local * gpk4) * sp_grid;
-        if (ctas_hq8 >= cu || num_tokens >= 12) {
-            const dim3 grid(static_cast<unsigned>(num_tokens),
-                            static_cast<unsigned>(kv_heads_local * gpk8),
-                            static_cast<unsigned>(sp_grid));
-            std_paged_gqa_decode_cdna_kernel<HD, 8, 4, SINGLE_PASS, KV_FP8, HAS_SOFTCAP, 2>
-                <<<grid, dim3(256u), 0, stream>>>(
-                    q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
-                    split_m, split_l, split_o, out16, q_heads_local, kv_heads_local,
-                    splits, gpk8, attn_scale, softcap, inv_softcap, window_size);
-            return;
-        }
-        const dim3 grid(static_cast<unsigned>(num_tokens),
-                        static_cast<unsigned>(kv_heads_local * gpk4),
-                        static_cast<unsigned>(sp_grid));
-        if (ctas_hq4 <= cu) {
-            std_paged_gqa_decode_cdna_kernel<HD, 4, 8, SINGLE_PASS, KV_FP8, HAS_SOFTCAP, kUnroll4>
-                <<<grid, dim3(512u), 0, stream>>>(
-                    q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
-                    split_m, split_l, split_o, out16, q_heads_local, kv_heads_local,
-                    splits, gpk4, attn_scale, softcap, inv_softcap, window_size);
-        } else {
-            std_paged_gqa_decode_cdna_kernel<HD, 4, 4, SINGLE_PASS, KV_FP8, HAS_SOFTCAP, kUnroll4>
-                <<<grid, dim3(256u), 0, stream>>>(
-                    q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
-                    split_m, split_l, split_o, out16, q_heads_local, kv_heads_local,
-                    splits, gpk4, attn_scale, softcap, inv_softcap, window_size);
-        }
-        return;
-    }
-
-    if (gqa_ratio >= 4 && (gqa_ratio % 4 == 0)) {
-        const int gpk  = gqa_ratio / 4;
-        const int ctas = num_tokens * (kv_heads_local * gpk) * sp_grid;
-        const dim3 grid(static_cast<unsigned>(num_tokens),
-                        static_cast<unsigned>(kv_heads_local * gpk),
-                        static_cast<unsigned>(sp_grid));
-        if (ctas <= cu) {
-            std_paged_gqa_decode_cdna_kernel<HD, 4, 8, SINGLE_PASS, KV_FP8, HAS_SOFTCAP, kUnroll4>
-                <<<grid, dim3(512u), 0, stream>>>(
-                    q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
-                    split_m, split_l, split_o, out16, q_heads_local, kv_heads_local,
-                    splits, gpk, attn_scale, softcap, inv_softcap, window_size);
-        } else {
-            std_paged_gqa_decode_cdna_kernel<HD, 4, 4, SINGLE_PASS, KV_FP8, HAS_SOFTCAP, kUnroll4>
-                <<<grid, dim3(256u), 0, stream>>>(
-                    q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
-                    split_m, split_l, split_o, out16, q_heads_local, kv_heads_local,
-                    splits, gpk, attn_scale, softcap, inv_softcap, window_size);
-        }
-    } else if (gqa_ratio >= 2 && (gqa_ratio % 2 == 0)) {
-        const int gpk  = gqa_ratio / 2;
-        const int ctas = num_tokens * (kv_heads_local * gpk) * sp_grid;
-        const dim3 grid(static_cast<unsigned>(num_tokens),
-                        static_cast<unsigned>(kv_heads_local * gpk),
-                        static_cast<unsigned>(sp_grid));
-        if (ctas <= cu) {
-            std_paged_gqa_decode_cdna_kernel<HD, 2, 8, SINGLE_PASS, KV_FP8, HAS_SOFTCAP, kUnroll4>
-                <<<grid, dim3(512u), 0, stream>>>(
-                    q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
-                    split_m, split_l, split_o, out16, q_heads_local, kv_heads_local,
-                    splits, gpk, attn_scale, softcap, inv_softcap, window_size);
-        } else {
-            std_paged_gqa_decode_cdna_kernel<HD, 2, 4, SINGLE_PASS, KV_FP8, HAS_SOFTCAP, kUnroll4>
-                <<<grid, dim3(256u), 0, stream>>>(
-                    q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
-                    split_m, split_l, split_o, out16, q_heads_local, kv_heads_local,
-                    splits, gpk, attn_scale, softcap, inv_softcap, window_size);
-        }
+    if (hq == 8) {
+        launch_decode_hq_cdna<HD, 8, SINGLE_PASS, KV_FP8, HAS_SOFTCAP>(
+            q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
+            split_m, split_l, split_o, out16, num_tokens, q_heads_local, kv_heads_local,
+            splits, gqa_ratio / 8, attn_scale, softcap, inv_softcap, window_size, cu, stream);
+    } else if (hq == 4) {
+        launch_decode_hq_cdna<HD, 4, SINGLE_PASS, KV_FP8, HAS_SOFTCAP>(
+            q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
+            split_m, split_l, split_o, out16, num_tokens, q_heads_local, kv_heads_local,
+            splits, gqa_ratio / 4, attn_scale, softcap, inv_softcap, window_size, cu, stream);
+    } else if (hq == 2) {
+        launch_decode_hq_cdna<HD, 2, SINGLE_PASS, KV_FP8, HAS_SOFTCAP>(
+            q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
+            split_m, split_l, split_o, out16, num_tokens, q_heads_local, kv_heads_local,
+            splits, gqa_ratio / 2, attn_scale, softcap, inv_softcap, window_size, cu, stream);
     } else {
-        const int gpk  = gqa_ratio;
-        const int ctas = num_tokens * (kv_heads_local * gpk) * sp_grid;
-        const dim3 grid(static_cast<unsigned>(num_tokens),
-                        static_cast<unsigned>(kv_heads_local * gpk),
-                        static_cast<unsigned>(sp_grid));
-        if (ctas <= cu) {
-            std_paged_gqa_decode_cdna_kernel<HD, 1, 8, SINGLE_PASS, KV_FP8, HAS_SOFTCAP, kUnroll4>
-                <<<grid, dim3(512u), 0, stream>>>(
-                    q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
-                    split_m, split_l, split_o, out16, q_heads_local, kv_heads_local,
-                    splits, gpk, attn_scale, softcap, inv_softcap, window_size);
-        } else {
-            std_paged_gqa_decode_cdna_kernel<HD, 1, 4, SINGLE_PASS, KV_FP8, HAS_SOFTCAP, kUnroll4>
-                <<<grid, dim3(256u), 0, stream>>>(
-                    q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
-                    split_m, split_l, split_o, out16, q_heads_local, kv_heads_local,
-                    splits, gpk, attn_scale, softcap, inv_softcap, window_size);
-        }
+        launch_decode_hq_cdna<HD, 1, SINGLE_PASS, KV_FP8, HAS_SOFTCAP>(
+            q16, k_cache, v_cache, block_table, bt_stride, token_to_req_slot, positions,
+            split_m, split_l, split_o, out16, num_tokens, q_heads_local, kv_heads_local,
+            splits, gqa_ratio, attn_scale, softcap, inv_softcap, window_size, cu, stream);
     }
 }
 
@@ -3223,6 +3449,35 @@ void sybila_std_paged_gqa_decode(
     int32_t splits = (num_splits > 1 && split_m != nullptr && split_l != nullptr && split_o != nullptr)
         ? num_splits : 1;
     if (splits > 65535) splits = 65535;
+
+    // Dynamic cu_count-scaled split auto-tuning (always 1 <= splits <= caller num_splits!):
+    //  - Auto-collapses to SINGLE_PASS (splits==1, skips Stage-2!) when base grid already saturates CUs
+    //  - Aligns multi-split grids to 1x CU (NWAVES=8, 0 tail wave) or caps over-splitting at 2x CU
+    const bool fast_aligned =
+        ((reinterpret_cast<uintptr_t>(q_bf16) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_bf16) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(k_cache) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(v_cache) & 7u) == 0u) &&
+        ((q_heads_local % kv_heads_local) == 0) &&
+        (head_dim == 64 || head_dim == 128 || head_dim == 256);
+    if (splits > 1 && fast_aligned) {
+        const int cu      = sybila_std_gqa_cdna::get_cached_cu_count();
+        const int hq_est  = sybila_std_gqa_cdna::choose_decode_hq_cdna(
+            num_tokens, q_heads_local, kv_heads_local, splits, cu);
+        const int64_t base_ctas = int64_t(num_tokens) * (q_heads_local / hq_est);
+        if (base_ctas >= cu) {
+            splits = 1;
+        } else if (base_ctas * splits > cu) {
+            const int32_t sp_1x = static_cast<int32_t>(cu / base_ctas);
+            const int32_t sp_2x = static_cast<int32_t>((int64_t(2) * cu) / base_ctas);
+            if (sp_1x >= 2 && base_ctas * sp_1x >= (int64_t(cu) * 3) / 4) {
+                splits = sp_1x;
+            } else if (sp_2x >= 2 && splits > sp_2x) {
+                splits = sp_2x;
+            }
+        }
+    }
+
     const bool has_softcap = (attn_logit_softcap > 0.0f);
     const float inv_sc     = has_softcap ? (1.0f / attn_logit_softcap) : 0.0f;
 
