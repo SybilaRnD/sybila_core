@@ -35,15 +35,80 @@ using models_common::StageTag;
 using models_common::TrackedWeightBuf;
 using RankStageTimer = models_common::RankStageTimer<512>;
 
-inline int choose_decode_splits(int max_ctx_len, int num_tokens, size_t max_split_slots) noexcept {
-    int sp = 1;
-    if (max_ctx_len > 4096)      sp = 16;
-    else if (max_ctx_len > 1024) sp = 8;
-    else if (max_ctx_len > 256)  sp = 4;
-    if (num_tokens > 0) {
-        while (sp > 1 && static_cast<size_t>(num_tokens) * static_cast<size_t>(sp) > max_split_slots) {
-            sp >>= 1;
+inline int get_cached_cu_count(int dev_id) noexcept {
+    static std::atomic<int> cached_cus[64]{};
+    int dev = dev_id;
+    if (dev < 0 || dev >= 64) {
+        if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) dev = 0;
+    }
+    int cu = cached_cus[dev].load(std::memory_order_relaxed);
+    if (cu <= 0) {
+        int attr = 0;
+        if (hipDeviceGetAttribute(&attr, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && attr > 0) {
+            cu = attr;
+        } else {
+            cu = 64;
         }
+        cached_cus[dev].store(cu, std::memory_order_relaxed);
+    }
+    return cu;
+}
+
+inline size_t compute_split_slots(int max_toks, int max_dec_toks) noexcept {
+    const size_t T  = static_cast<size_t>(std::max(max_toks, 64));
+    const size_t TD = static_cast<size_t>(std::max(max_dec_toks, 64));
+    return std::max<size_t>(TD * static_cast<size_t>(64), T);
+}
+
+inline size_t extra_split_arena_delta_bytes(
+    const GenericTransformerParams& p, int tp_size, int max_toks, int max_dec_toks) noexcept
+{
+    const int    tp        = (tp_size > 0) ? tp_size : 1;
+    const size_t T         = static_cast<size_t>(std::max(max_toks, 64));
+    const size_t TD        = static_cast<size_t>(std::max(max_dec_toks, 64));
+    const size_t QHL       = static_cast<size_t>(p.local_q_heads(tp));
+    const size_t HD        = static_cast<size_t>(std::max(p.head_dim, 64));
+    const size_t old_slots = std::max<size_t>(TD * static_cast<size_t>(16), T);
+    const size_t new_slots = compute_split_slots(max_toks, max_dec_toks);
+    if (new_slots <= old_slots) return 0ULL;
+    const size_t delta = new_slots - old_slots;
+    // Account for attn_split_m, attn_split_l, attn_split_o + 256B bump alignment headroom each
+    return align_up(delta * QHL * (2ULL + HD) * sizeof(float) + 3ULL * 256ULL, 4096ULL);
+}
+
+inline int choose_decode_splits(
+    int max_ctx_len, int num_tokens,
+    int q_heads_local, int kv_heads_local,
+    size_t max_split_slots, int cu_count, bool kv_fp8) noexcept
+{
+    if (max_ctx_len <= 256 || num_tokens <= 0) return 1;
+    const int cu  = (cu_count > 0) ? cu_count : 64;
+    const int gqa = (kv_heads_local > 0 && q_heads_local >= kv_heads_local)
+        ? (q_heads_local / kv_heads_local) : 1;
+    const int hq_est = ((gqa % 8) == 0) ? 8
+                     : ((gqa % 4) == 0) ? 4
+                     : ((gqa % 2) == 0) ? 2 : 1;
+    const int base_ctas = std::max(1, num_tokens * std::max(1, q_heads_local / hq_est));
+    if (base_ctas >= cu) return 1;
+
+    // 16-key MFMA FlashDecoding saturates HBM BW at ~5/8 CU for BF16 (2x bytes/tok, avoids
+    // DRAM row-buffer over-contention at >512 concurrent streams) and 1x CU for FP8 KV.
+    const int target_ctas = kv_fp8 ? cu : std::max(base_ctas, (cu * 5) / 8);
+    const int sp_target   = std::max(1, target_ctas / base_ctas);
+    int sp = 1;
+    if (max_ctx_len >= 4096) {
+        const int ctx_cap = std::max(1, max_ctx_len / 256);
+        sp = std::min(sp_target, ctx_cap);
+    } else if (max_ctx_len > 1024) {
+        sp = std::min(8, sp_target);
+    } else {
+        sp = std::min(4, sp_target);
+    }
+
+    const size_t slot_cap = max_split_slots / static_cast<size_t>(num_tokens);
+    if (slot_cap < 1) return 1;
+    if (static_cast<size_t>(sp) > slot_cap) {
+        sp = static_cast<int>(slot_cap);
     }
     return (sp >= 1) ? sp : 1;
 }
@@ -450,6 +515,10 @@ size_t GenericTransformerArch::estimate_non_kv_vram_bytes(
         m.vocab_size, hdim, nlayers,
         cfg.max_batch_size, cfg.max_batched_tokens,
         cfg.prefill_chunk_size, cfg.max_seq_len);
+    const int max_reqs = std::max(cfg.max_batch_size, 1);
+    const int max_dec  = std::max(max_reqs * (kMaxSpecK + 1), kRingMinRows);
+    const int max_toks = std::max({cfg.max_batched_tokens, cfg.prefill_chunk_size, max_dec, kRingMinRows});
+    est += extra_split_arena_delta_bytes(p, cfg.tp_size, max_toks, max_dec);
     if (cfg.quant_lm_head_mxfp8 && hdim > 0 && (hdim % 32) == 0 && cfg.vocab_local(m) > 0) {
         const size_t vl     = static_cast<size_t>(cfg.vocab_local(m));
         const size_t bf16_b = vl * static_cast<size_t>(hdim) * 2ULL;
@@ -470,7 +539,8 @@ size_t GenericTransformerArch::extra_arena_bytes(
     const GenericTransformerParams p = resolve_params_for_manifest(m);
     const int hdim = (m.hidden_size > 0) ? m.hidden_size : hidden_size_;
     return p.extra_arena_bytes(
-        cfg.tp_size, cfg.ep_size, hdim, max_toks, max_dec_toks, cfg.max_seq_len);
+        cfg.tp_size, cfg.ep_size, hdim, max_toks, max_dec_toks, cfg.max_seq_len) +
+        extra_split_arena_delta_bytes(p, cfg.tp_size, max_toks, max_dec_toks);
 }
 
 // ============================================================================
@@ -1350,7 +1420,10 @@ void GenericTransformerArch::ensure_arch_scratch(GpuContext& ctx, int rank) {
     const size_t QHL  = static_cast<size_t>(params_.local_q_heads(tp));
     const size_t HD   = static_cast<size_t>(std::max(params_.head_dim, 64));
     const size_t QKVR = static_cast<size_t>(params_.local_qkv_rows(tp));
-    const size_t split_slots = std::max<size_t>(TD * static_cast<size_t>(16), T);
+    const size_t split_slots = compute_split_slots(ca.max_toks, ca.max_dec_toks);
+    const int dev_id = (rank >= 0 && static_cast<size_t>(rank) < ctx.cfg.device_ids.size())
+        ? ctx.cfg.device_ids[static_cast<size_t>(rank)] : -1;
+    (void)get_cached_cu_count(dev_id);
 
     const size_t dense_il = static_cast<size_t>(
         (params_.intermediate_size > 0) ? std::max(1, (params_.intermediate_size + tp - 1) / tp) : 0);
@@ -1821,10 +1894,12 @@ void GenericTransformerArch::forward_target_rank(
     const float attn_cap    = params_.attn_logit_softcapping;
     const int   gemma_norm  = params_.use_gemma_norm ? 1 : 0;
     const int   rope_interl = params_.rope_interleaved ? 1 : 0;
-    const size_t split_slots = std::max<size_t>(
-        static_cast<size_t>(std::max(ca.max_dec_toks, 64)) * static_cast<size_t>(16),
-        static_cast<size_t>(std::max(ca.max_toks, 64)));
-    const int   attn_splits = choose_decode_splits(args.max_ctx_len, num_tokens, split_slots);
+    const size_t split_slots = compute_split_slots(ca.max_toks, ca.max_dec_toks);
+    const int    dev_id      = (rank >= 0 && static_cast<size_t>(rank) < ctx.cfg.device_ids.size())
+        ? ctx.cfg.device_ids[static_cast<size_t>(rank)] : -1;
+    const int    cu_count    = get_cached_cu_count(dev_id);
+    const int    attn_splits = choose_decode_splits(
+        args.max_ctx_len, num_tokens, q_heads_l, kv_heads_l, split_slots, cu_count, st.kv_fp8);
 
     const LoraRuntimeView* lora = (args.lora != nullptr) ? args.lora : lora_view_;
     const bool lora_active      = (lora != nullptr && lora->active);

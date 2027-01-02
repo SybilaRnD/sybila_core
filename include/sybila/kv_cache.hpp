@@ -155,6 +155,16 @@ public:
     void release_slot_blocks(int req_slot);
     void release_all_active_blocks();
 
+    // O(1) return of an unreferenced block obtained via alloc_block() when caller skips add_ref()
+    void return_unused_block(int32_t phys_block) noexcept;
+
+    // Dirty-row tracking for incremental pinned block-table H2D uploads
+    bool row_dirty_range(int req_slot, int& out_lo, int& out_hi) const noexcept;
+    bool has_dirty_rows() const noexcept;
+    void clear_row_dirty(int req_slot) noexcept;
+    void clear_all_dirty_rows() noexcept;
+    void mark_all_rows_dirty() noexcept;
+
     int32_t  block_at(int req_slot, int logical_idx) const noexcept;
     void     set_block_at(int req_slot, int logical_idx, int32_t phys_block) noexcept;
     int      slot_mapped_blocks(int req_slot) const noexcept;
@@ -175,11 +185,27 @@ private:
     int max_blocks_per_req_ = 0;
     int block_size_         = kKvBlockSize;
     int next_cursor_        = 0;
+    int free_blocks_cnt_    = 0;
+    int active_blocks_cnt_  = 0;
+    int free_head_          = 0;
+    int free_tail_          = 0;
+    int free_q_size_        = 0;
 
     std::vector<int32_t>  host_block_table_;     // [max_reqs * max_blocks_per_req]
     std::vector<int32_t>  block_refcount_;       // [max_blocks] active + cached
     std::vector<int32_t>  active_block_refcount_;// [max_blocks] active only
     std::vector<uint64_t> block_d2h_ticket_;     // [max_blocks] ARC WAR ticket
+    std::vector<int32_t>  free_queue_;           // [max_blocks] circular FIFO ring of free blocks
+    std::vector<uint8_t>  in_free_queue_;        // [max_blocks] 1 iff currently in free_queue_
+    std::vector<int>      slot_mapped_count_;    // [max_reqs] O(1) mapped block count per slot
+    std::vector<int>      slot_high_water_;      // [max_reqs] 1 + highest logical idx written >= 0
+    std::vector<int>      slot_first_unmapped_;  // [max_reqs] lower bound of first < 0 logical idx
+    std::vector<int>      slot_dirty_lo_;        // [max_reqs] inclusive dirty start logical idx
+    std::vector<int>      slot_dirty_hi_;        // [max_reqs] exclusive dirty end logical idx
+
+    void    push_free_queue(int32_t phys_block) noexcept;
+    int32_t pop_free_queue() noexcept;
+    void    mark_range_dirty(int req_slot, int lo, int hi) noexcept;
 };
 
 // ============================================================================
@@ -279,6 +305,12 @@ private:
         uint64_t             lora_uid        = 0;
         uint64_t             last_used_tick  = 0;
         uint64_t             prefix_hash     = 0;
+        // O(1) inline sampled token fingerprint checked before full std::memcmp
+        int32_t              fp_tok0         = 0;
+        int32_t              fp_tok_q1       = 0;
+        int32_t              fp_tok_mid      = 0;
+        int32_t              fp_tok_q3       = 0;
+        int32_t              fp_tok_end      = 0;
         Digest256            mm_tag          = kZeroDigest256;
         std::vector<int32_t> tokens;
         std::vector<int32_t> full_blocks;

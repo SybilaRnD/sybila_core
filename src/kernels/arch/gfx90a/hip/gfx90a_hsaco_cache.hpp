@@ -145,6 +145,7 @@ inline void preload_tier2_hsacos_on_device(int dev) noexcept {
             "q4nc_c3_lm_head_bf16_h2048_m1_kp", "q4nc_c3_lm_head_bf16_h2048_m4_kp",
             "q4nc_c3_lm_head_mxfp8_m1_kp",      "q4nc_c3_lm_head_mxfp8_m4_kp",
             "q4nc_c3_hc_mix_down_inj_kp",       "q4nc_c3_hc_mix_up_reduce_kp",
+            "dsv41_c4_mla_idx_logits_t1_kp",    "dsv41_c4_mla_mask_cand_kp",
         };
         for (const char* stem : kTier2Stems) {
             (void)st.reg.load_one(st.dir, stem);

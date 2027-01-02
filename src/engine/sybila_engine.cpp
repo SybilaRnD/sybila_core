@@ -162,6 +162,7 @@ bool SybilaEngine::init(const EngineConfig& cfg_in) {
     }
 
     kv_pool_.init(max_reqs, max_blocks, max_blocks_per_req, kv_bs);
+    (void)ctx_.init_block_table_staging(max_reqs, max_blocks_per_req);
 
     RadixPrefixCache::Config pcfg;
     pcfg.max_entries     = eff_pc_slots;
@@ -321,6 +322,7 @@ bool SybilaEngine::sleep(int level) {
     kv_pool_.release_all_active_blocks();
     arch_->free_state_pools(ctx_);
     ctx_.free_root_staging_buffers();
+    ctx_.free_block_table_staging();
 
     if (!arch_->sleep_weights(ctx_, level)) {
         // Attempt clean recovery if weight sleep failed (e.g. host OOM on L1)
@@ -329,6 +331,7 @@ bool SybilaEngine::sleep(int level) {
                                      saved_max_blocks_per_req_, saved_eff_pc_slots_)) {
             kv_pool_.init(saved_max_reqs_, saved_max_blocks_, saved_max_blocks_per_req_,
                           saved_pc_cfg_.kv_block_size);
+            (void)ctx_.init_block_table_staging(saved_max_reqs_, saved_max_blocks_per_req_);
             prefix_cache_.init(saved_pc_cfg_);
         }
         sleep_draining_.store(false, std::memory_order_release);
@@ -376,6 +379,7 @@ bool SybilaEngine::wake_up() {
 
     kv_pool_.init(saved_max_reqs_, saved_max_blocks_, saved_max_blocks_per_req_,
                   saved_pc_cfg_.kv_block_size);
+    (void)ctx_.init_block_table_staging(saved_max_reqs_, saved_max_blocks_per_req_);
     prefix_cache_.init(saved_pc_cfg_);
     sliding_k_.reset_all();
     ngram_drafter_.reset_all();
@@ -456,15 +460,131 @@ std::vector<LoraAdapterInfo> SybilaEngine::list_loras() const {
 // ============================================================================
 
 void SybilaEngine::upload_block_tables() {
-    const auto& hbt = kv_pool_.host_block_table();
-    const size_t nbytes = hbt.size() * sizeof(int32_t);
+    const auto&  hbt      = kv_pool_.host_block_table();
+    const int    max_reqs = kv_pool_.max_reqs();
+    const int    stride   = kv_pool_.max_blocks_per_req();
+    const size_t total_el = static_cast<size_t>(max_reqs) * static_cast<size_t>(stride);
+    if (total_el == 0 || hbt.size() < total_el) return;
+
+    auto& bt = ctx_.bt_staging;
+    const bool has_staging =
+        (bt.pinned_table != nullptr && bt.max_reqs == max_reqs && bt.max_blocks_per_req == stride);
+
+    if (!has_staging) {
+        const size_t nbytes = total_el * sizeof(int32_t);
+        ctx_.parallel_for_ranks([&](int rank) {
+            int32_t* dst = arch_->block_table_dev(rank);
+            if (dst) {
+                (void)hipMemcpyAsync(dst, hbt.data(), nbytes,
+                                     hipMemcpyHostToDevice, ctx_.main_streams[rank]);
+            }
+        });
+        kv_pool_.clear_all_dirty_rows();
+        return;
+    }
+
+    auto sync_prev_bt_upload = [&]() {
+        if (!bt.ev_recorded) return;
+        for (int rank = 0; rank < ctx_.total_ranks; ++rank) {
+            if (bt.upload_ev[rank]) {
+                (void)hipEventSynchronize(bt.upload_ev[rank]);
+            }
+        }
+        std::fill(bt.last_ev_lo.begin(), bt.last_ev_lo.end(), 0);
+        std::fill(bt.last_ev_hi.begin(), bt.last_ev_hi.end(), 0);
+        bt.ev_recorded = false;
+    };
+
+    if (bt.full_sync_needed || max_reqs > kMaxBatchSize) {
+        sync_prev_bt_upload();
+        const size_t nbytes = total_el * sizeof(int32_t);
+        std::memcpy(bt.pinned_table, hbt.data(), nbytes);
+        ctx_.parallel_for_ranks([&](int rank) {
+            int32_t* dst = arch_->block_table_dev(rank);
+            const hipStream_t st = ctx_.main_streams[rank];
+            if (dst) {
+                (void)hipMemcpyAsync(dst, bt.pinned_table, nbytes,
+                                     hipMemcpyHostToDevice, st);
+            }
+            if (bt.upload_ev[rank]) {
+                (void)hipEventRecord(bt.upload_ev[rank], st);
+            }
+        });
+        std::fill(bt.last_ev_lo.begin(), bt.last_ev_lo.end(), 0);
+        std::fill(bt.last_ev_hi.begin(), bt.last_ev_hi.end(), stride);
+        bt.ev_recorded      = true;
+        bt.full_sync_needed = false;
+        kv_pool_.clear_all_dirty_rows();
+        return;
+    }
+
+    // Dirty-row incremental pinned H2D: unmodified rows copy 0 bytes; growing 1 KV block
+    // during 128k-1M decode copies a single 4-byte async pinned H2D with zero host sync!
+    struct DirtySlice {
+        int req_slot;
+        int lo;
+        int hi;
+    };
+    DirtySlice dirty_slices[kMaxBatchSize];
+    int  n_dirty            = 0;
+    bool overlaps_in_flight = false;
+
+    for (int r = 0; r < max_reqs; ++r) {
+        int lo = 0, hi = 0;
+        if (!kv_pool_.row_dirty_range(r, lo, hi)) continue;
+        dirty_slices[n_dirty++] = DirtySlice{r, lo, hi};
+        const size_t ru = static_cast<size_t>(r);
+        if (bt.ev_recorded && lo < bt.last_ev_hi[ru] && hi > bt.last_ev_lo[ru]) {
+            overlaps_in_flight = true;
+        }
+    }
+    if (n_dirty == 0) return;
+
+    if (overlaps_in_flight) {
+        sync_prev_bt_upload();
+    }
+
+    for (int i = 0; i < n_dirty; ++i) {
+        const auto& ds = dirty_slices[i];
+        const size_t off =
+            static_cast<size_t>(ds.req_slot) * static_cast<size_t>(stride) +
+            static_cast<size_t>(ds.lo);
+        const size_t cnt = static_cast<size_t>(ds.hi - ds.lo);
+        std::memcpy(bt.pinned_table + off, hbt.data() + off, cnt * sizeof(int32_t));
+    }
+
     ctx_.parallel_for_ranks([&](int rank) {
         int32_t* dst = arch_->block_table_dev(rank);
+        const hipStream_t st = ctx_.main_streams[rank];
         if (dst) {
-            (void)hipMemcpyAsync(dst, hbt.data(), nbytes,
-                                 hipMemcpyHostToDevice, ctx_.main_streams[rank]);
+            for (int i = 0; i < n_dirty; ++i) {
+                const auto& ds = dirty_slices[i];
+                const size_t off =
+                    static_cast<size_t>(ds.req_slot) * static_cast<size_t>(stride) +
+                    static_cast<size_t>(ds.lo);
+                const size_t nbytes = static_cast<size_t>(ds.hi - ds.lo) * sizeof(int32_t);
+                (void)hipMemcpyAsync(dst + off, bt.pinned_table + off, nbytes,
+                                     hipMemcpyHostToDevice, st);
+            }
+        }
+        if (bt.upload_ev[rank]) {
+            (void)hipEventRecord(bt.upload_ev[rank], st);
         }
     });
+
+    for (int i = 0; i < n_dirty; ++i) {
+        const auto& ds = dirty_slices[i];
+        const size_t ru = static_cast<size_t>(ds.req_slot);
+        if (bt.last_ev_lo[ru] >= bt.last_ev_hi[ru]) {
+            bt.last_ev_lo[ru] = ds.lo;
+            bt.last_ev_hi[ru] = ds.hi;
+        } else {
+            if (ds.lo < bt.last_ev_lo[ru]) bt.last_ev_lo[ru] = ds.lo;
+            if (ds.hi > bt.last_ev_hi[ru]) bt.last_ev_hi[ru] = ds.hi;
+        }
+        kv_pool_.clear_row_dirty(ds.req_slot);
+    }
+    bt.ev_recorded = true;
 }
 
 bool SybilaEngine::evict_one_prefix_entry(int pinned_entry_idx) {
@@ -756,8 +876,11 @@ void SybilaEngine::snapshot_prefix_entry(int req_slot,
     const int eidx = prefix_cache_.insert(
         prompt, prefix_len, full_blocks, boundary_dst, is_sys_anchor,
         kv_pool_, spans, fb_tag, &pc_slot, pinned_entry_idx, &was_existing, lora_uid);
-    // If entry already existed, skip re-snapshot (prevents writing into unreferenced boundary_dst!)
-    if (eidx < 0 || was_existing) return;
+    // If entry already existed, skip re-snapshot and return unused boundary block to O(1) free queue!
+    if (eidx < 0 || was_existing) {
+        if (boundary_dst >= 0) kv_pool_.return_unused_block(boundary_dst);
+        return;
+    }
 
     ctx_.parallel_for_ranks([&](int rank) {
         arch_->snapshot_prefix_slot_rank(
@@ -1360,9 +1483,12 @@ GenerateResult SybilaEngine::generate_batch_impl(
     const bool do_mtp    = (K > 0 && caps.spec_mode == SpecMode::kMtp && arch_->is_spec_loaded());
     const bool do_dspark = (K > 0 && caps.spec_mode == SpecMode::kDspark && arch_->is_spec_loaded());
     std::vector<int32_t> h_dspark_init_drafts(static_cast<size_t>(B * std::max(K, 1)), 0);
-    std::vector<int32_t> h_pf_lens(static_cast<size_t>(B), 0);
-    const int  root   = ctx_.last_stage_root();
-    const int  last_s = ctx_.pp_size - 1;
+    const int  root            = ctx_.last_stage_root();
+    const int  last_s          = ctx_.pp_size - 1;
+    const bool profile_prefill = (ctx_.cfg.profile_stages && max_new_tokens == 1);
+    const int  pf_chunk_cap    = std::min(
+        std::max(1, ctx_.cfg.prefill_chunk_size),
+        std::max(1, ctx_.pf_staging.capacity));
 
     // 1. Chunked Prefill for each request r = 0..B-1
     for (int r = 0; r < B; ++r) {
@@ -1372,7 +1498,6 @@ GenerateResult SybilaEngine::generate_batch_impl(
         }
         const int P = std::min(static_cast<int>(prompt.size()), ctx_.cfg.max_seq_len - 1);
         prompt.resize(static_cast<size_t>(P));
-        h_pf_lens[static_cast<size_t>(r)] = P;
 
         // Radix PrefixCache lookup
         PrefixMatchResult hit;
@@ -1388,13 +1513,12 @@ GenerateResult SybilaEngine::generate_batch_impl(
             res.prefix_cache_hit_tokens += hit.effective_hit_toks;
         }
 
-        // Reset recurrent state & set committed_slot[r] = 0 (restore_prefix_entry also restores into slot 0)
+        // Reset recurrent state & zero committed_slot[r] = 0 asynchronously (no pageable H2D!)
         int32_t cslot = 0;
         ctx_.parallel_for_ranks([&](int rank) {
             const hipStream_t st = ctx_.main_streams[rank];
             arch_->reset_req_recurrent_state_rank(ctx_, rank, r, st);
-            (void)hipMemcpyAsync(arch_->committed_slot_dev(rank) + r, &cslot, sizeof(int32_t),
-                                 hipMemcpyHostToDevice, st);
+            (void)hipMemsetAsync(arch_->committed_slot_dev(rank) + r, 0, sizeof(int32_t), st);
         });
         if (hit.entry_idx >= 0) {
             restore_prefix_entry(r, hit, hit.entry_idx);
@@ -1410,9 +1534,10 @@ GenerateResult SybilaEngine::generate_batch_impl(
         const auto ckpts = prefix_cache_.compute_checkpoint_lengths(P, 0);
         size_t ckpt_i = 0;
         int pos = hit.replay_start;
+        bool prof_recorded_r = false;
         while (pos < P) {
             while (ckpt_i < ckpts.size() && ckpts[ckpt_i] <= pos) ++ckpt_i;
-            int chunk_end = std::min(P, pos + ctx_.cfg.prefill_chunk_size);
+            int chunk_end = std::min(P, pos + pf_chunk_cap);
             bool save_after = false;
             if (ckpt_i < ckpts.size() && ckpts[ckpt_i] <= chunk_end) {
                 chunk_end = ckpts[ckpt_i++];
@@ -1421,33 +1546,42 @@ GenerateResult SybilaEngine::generate_batch_impl(
             const int clen = chunk_end - pos;
             const bool is_last = (chunk_end == P);
 
-            std::vector<int64_t> h_pos(static_cast<size_t>(clen));
-            std::vector<int64_t> h_kv(static_cast<size_t>(clen));
-            std::vector<int32_t> h_treq(static_cast<size_t>(clen), r);
-            int32_t h_qsl[2] = {0, clen};
+            // Double-buffered pinned host staging ring (0 heap allocs, 0 pageable H2D stalls!)
+            const int stg_idx = ctx_.acquire_prefill_stage_slot();
+            auto& pf_stg = ctx_.pf_staging.slots[stg_idx];
+
+            std::memcpy(pf_stg.ids, prompt.data() + pos, static_cast<size_t>(clen) * sizeof(int32_t));
             for (int i = 0; i < clen; ++i) {
-                h_pos[static_cast<size_t>(i)] = static_cast<int64_t>(pos + i);
-                h_kv[static_cast<size_t>(i)]  = kv_pool_.phys_kv_slot(r, pos + i);
+                pf_stg.pos[i]      = static_cast<int64_t>(pos + i);
+                pf_stg.kv_slots[i] = kv_pool_.phys_kv_slot(r, pos + i);
+                pf_stg.treq[i]     = r;
             }
+            *pf_stg.req_slot      = r;
+            pf_stg.q_start_loc[0] = 0;
+            pf_stg.q_start_loc[1] = clen;
 
             const int pf_mode = (pos == 0) ? 1 : 2;
             const int32_t next_cslot = (pf_mode == 1) ? 0 : (cslot ^ 1);
-            const int64_t bridge_pos = static_cast<int64_t>(pos - 1);
-            const int64_t bridge_kv  = (pos > 0) ? kv_pool_.phys_kv_slot(r, pos - 1) : -1;
+            *pf_stg.cslot      = next_cslot;
+            *pf_stg.bridge_pos = static_cast<int64_t>(pos - 1);
+            *pf_stg.bridge_kv  = (pos > 0) ? kv_pool_.phys_kv_slot(r, pos - 1) : -1;
+            *pf_stg.pf_len     = P;
 
             auto upload_pf_meta = [&](int rank) {
                 auto& ar = ctx_.arena[rank];
                 const hipStream_t st = ctx_.main_streams[rank];
-                (void)hipMemcpyAsync(ar.step_input_ids, prompt.data() + pos,
+                (void)hipMemcpyAsync(ar.step_input_ids, pf_stg.ids,
                                      static_cast<size_t>(clen) * sizeof(int32_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.step_positions, h_pos.data(),
+                (void)hipMemcpyAsync(ar.step_positions, pf_stg.pos,
                                      static_cast<size_t>(clen) * sizeof(int64_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.step_kv_slots, h_kv.data(),
+                (void)hipMemcpyAsync(ar.step_kv_slots, pf_stg.kv_slots,
                                      static_cast<size_t>(clen) * sizeof(int64_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.step_tok_req_slot, h_treq.data(),
+                (void)hipMemcpyAsync(ar.step_tok_req_slot, pf_stg.treq,
                                      static_cast<size_t>(clen) * sizeof(int32_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.step_req_slots, &r, sizeof(int32_t), hipMemcpyHostToDevice, st);
-                (void)hipMemcpyAsync(ar.step_q_start_loc, h_qsl, 2 * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_req_slots, pf_stg.req_slot,
+                                     sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void)hipMemcpyAsync(ar.step_q_start_loc, pf_stg.q_start_loc,
+                                     2 * sizeof(int32_t), hipMemcpyHostToDevice, st);
                 if (has_mm && r == 0) {
                     if (pos == hit.replay_start) {
                         (void)hipMemcpyAsync(ar.vis_embeds, mm->visual_embeds_bf16.data(),
@@ -1470,7 +1604,7 @@ GenerateResult SybilaEngine::generate_batch_impl(
                     const hipStream_t st = ctx_.main_streams[rank];
                     if (is_last) {
                         (void)hipMemcpyAsync(arch_->req_seq_lens_dev(rank) + r,
-                                             &h_pf_lens[static_cast<size_t>(r)], sizeof(int32_t),
+                                             pf_stg.pf_len, sizeof(int32_t),
                                              hipMemcpyHostToDevice, st);
                     }
                     MtpForwardArgs dargs{};
@@ -1495,11 +1629,11 @@ GenerateResult SybilaEngine::generate_batch_impl(
                     static_cast<const uint8_t*>(ar.prefill_prev_h) +
                     static_cast<size_t>(r) * static_cast<size_t>(state_dim) * sizeof(uint16_t);
                 if (pos > 0) {
-                    (void)hipMemcpyAsync(ar.mtp_ext_ids, prompt.data() + pos,
+                    (void)hipMemcpyAsync(ar.mtp_ext_ids, pf_stg.ids,
                                          sizeof(int32_t), hipMemcpyHostToDevice, st);
-                    (void)hipMemcpyAsync(ar.mtp_ext_pos, &bridge_pos,
+                    (void)hipMemcpyAsync(ar.mtp_ext_pos, pf_stg.bridge_pos,
                                          sizeof(int64_t), hipMemcpyHostToDevice, st);
-                    (void)hipMemcpyAsync(ar.mtp_ext_kv_slots, &bridge_kv,
+                    (void)hipMemcpyAsync(ar.mtp_ext_kv_slots, pf_stg.bridge_kv,
                                          sizeof(int64_t), hipMemcpyHostToDevice, st);
                     if (has_mm && r == 0) {
                         (void)hipMemcpyAsync(ar.vis_map, mm->vis_map.data() + pos,
@@ -1530,7 +1664,7 @@ GenerateResult SybilaEngine::generate_batch_impl(
                 }
                 if (clen > 1) {
                     const int mtp_cnt = clen - 1;
-                    (void)hipMemcpyAsync(ar.mtp_ext_ids, prompt.data() + pos + 1,
+                    (void)hipMemcpyAsync(ar.mtp_ext_ids, pf_stg.ids + 1,
                                          static_cast<size_t>(mtp_cnt) * sizeof(int32_t),
                                          hipMemcpyHostToDevice, st);
                     if (has_mm && r == 0) {
@@ -1574,8 +1708,8 @@ GenerateResult SybilaEngine::generate_batch_impl(
             };
 
             if (arch_->needs_host_step_prep()) {
-                arch_->prepare_host_step(ctx_, prompt.data() + pos, h_pos.data(),
-                                         h_treq.data(), clen, /*use_dec_streams=*/false);
+                arch_->prepare_host_step(ctx_, pf_stg.ids, pf_stg.pos,
+                                         pf_stg.treq, clen, /*use_dec_streams=*/false);
             }
 
             if (!ctx_.is_pp_enabled()) {
@@ -1601,14 +1735,20 @@ GenerateResult SybilaEngine::generate_batch_impl(
                     targs.output_full_logits      = false;
                     targs.graph_capture_mode      = false;
                     targs.pp_stage                = 0;
+                    targs.prof = (rank == root && profile_prefill) ? &res.profile : nullptr;
                     arch_->forward_target_rank(ctx_, rank, targs);
+                    if (targs.prof != nullptr) prof_recorded_r = true;
 
                     run_pf_mtp_last_stage(rank);
 
                     // Flip GPU committed_slot[r] to ping-pong output slot before any prefix snapshot or next chunk!
-                    (void)hipMemcpyAsync(arch_->committed_slot_dev(rank) + r, &next_cslot, sizeof(int32_t),
+                    (void)hipMemcpyAsync(arch_->committed_slot_dev(rank) + r, pf_stg.cslot, sizeof(int32_t),
                                          hipMemcpyHostToDevice, st);
+                    if (ctx_.pf_staging.done_ev[stg_idx][rank]) {
+                        (void)hipEventRecord(ctx_.pf_staging.done_ev[stg_idx][rank], st);
+                    }
                 });
+                ctx_.mark_prefill_stage_submitted(stg_idx);
             } else {
                 // Hybrid PP x TP sequential stage chain with async GPU-side UVA P2P activation handoff!
                 ctx_.parallel_for_ranks(upload_pf_meta);
@@ -1636,16 +1776,22 @@ GenerateResult SybilaEngine::generate_batch_impl(
                         targs.pp_stage                = s;
                         targs.pp_in_dev               = (s > 0)       ? ar.pp_act_in  : nullptr;
                         targs.pp_out_dev              = (!is_last_st) ? ar.pp_act_out : nullptr;
+                        targs.prof = (rank == root && profile_prefill) ? &res.profile : nullptr;
                         arch_->forward_target_rank(ctx_, rank, targs);
+                        if (targs.prof != nullptr) prof_recorded_r = true;
 
                         if (is_last_st) run_pf_mtp_last_stage(rank);
-                        (void)hipMemcpyAsync(arch_->committed_slot_dev(rank) + r, &next_cslot, sizeof(int32_t),
+                        (void)hipMemcpyAsync(arch_->committed_slot_dev(rank) + r, pf_stg.cslot, sizeof(int32_t),
                                              hipMemcpyHostToDevice, st);
+                        if (ctx_.pf_staging.done_ev[stg_idx][rank]) {
+                            (void)hipEventRecord(ctx_.pf_staging.done_ev[stg_idx][rank], st);
+                        }
                     });
                     if (!is_last_st) {
                         (void)ctx_.handoff_stage_activation(s, s + 1, clen, false, false);
                     }
                 }
+                ctx_.mark_prefill_stage_submitted(stg_idx);
             }
             cslot = next_cslot;
 
@@ -1654,12 +1800,18 @@ GenerateResult SybilaEngine::generate_batch_impl(
             }
             pos = chunk_end;
         }
+        if (prof_recorded_r) {
+            res.profile.steps += 1;
+        }
         cur_committed_slots[static_cast<size_t>(r)] = cslot;
 
         // Read back first greedy token (and initial DSpark drafts if enabled) from last_stage_root
-        int32_t tok0 = 0;
+        int32_t* tok0_pinned = ctx_.pf_staging.tok0;
+        int32_t  tok0_local  = 0;
+        if (tok0_pinned) *tok0_pinned = 0;
         (void)hipSetDevice(ctx_.cfg.device_ids[static_cast<size_t>(root)]);
-        (void)hipMemcpyAsync(&tok0, ctx_.arena[root].pred_tokens, sizeof(int32_t),
+        (void)hipMemcpyAsync(tok0_pinned ? tok0_pinned : &tok0_local,
+                             ctx_.arena[root].pred_tokens, sizeof(int32_t),
                              hipMemcpyDeviceToHost, ctx_.main_streams[root]);
         if (do_dspark) {
             (void)hipMemcpyAsync(h_dspark_init_drafts.data() + static_cast<size_t>(r * K),
@@ -1668,6 +1820,10 @@ GenerateResult SybilaEngine::generate_batch_impl(
                                  hipMemcpyDeviceToHost, ctx_.main_streams[root]);
         }
         (void)hipStreamSynchronize(ctx_.main_streams[root]);
+        if (ctx_.total_ranks == 1) {
+            ctx_.reset_prefill_stage_in_flight();
+        }
+        const int32_t tok0 = tok0_pinned ? *tok0_pinned : tok0_local;
 
         first_tokens[static_cast<size_t>(r)] = tok0;
         cur_seq_lens[static_cast<size_t>(r)] = P;
@@ -1919,7 +2075,17 @@ GenerateResult SybilaEngine::generate_batch_impl(
             }
             if (kv_pool_.slot_mapped_blocks(r) != before_blks) need_bt_upload = true;
         }
-        if (need_bt_upload) upload_block_tables();
+        if (need_bt_upload || kv_pool_.has_dirty_rows()) {
+            upload_block_tables();
+            if (ctx_.cfg.enable_track_a_cumask && ctx_.track_a_streams_ready && ctx_.bt_staging.ev_recorded) {
+                ctx_.parallel_for_ranks([&](int rank) {
+                    if (ctx_.main_dec_streams[rank] && ctx_.bt_staging.upload_ev[rank]) {
+                        (void)hipStreamWaitEvent(ctx_.main_dec_streams[rank],
+                                                 ctx_.bt_staging.upload_ev[rank], 0);
+                    }
+                });
+            }
+        }
 
         UnifiedGraphKey gkey{};
         gkey.num_reqs        = B;

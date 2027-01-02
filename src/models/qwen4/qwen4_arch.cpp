@@ -93,11 +93,59 @@ inline int moe_scale_n_blocks(int inter_local) noexcept {
     return (inter_local >= Qwen4Arch::kFp8BlockSize) ? (inter_local / Qwen4Arch::kFp8BlockSize) : 1;
 }
 
-inline int choose_attn_splits(bool is_prefill, int max_ctx_len) noexcept {
-    if (is_prefill) return 1;
-    if (max_ctx_len <= 256) return 1;
-    if (max_ctx_len <= 1024) return 4;
-    return 8;
+inline int qwen4_cached_cu_count() noexcept {
+    static std::atomic<int> cached[64]{};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) dev = 0;
+    int cu = cached[dev].load(std::memory_order_relaxed);
+    if (cu <= 0) {
+        int attr = 0;
+        if (hipDeviceGetAttribute(&attr, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && attr > 0) {
+            cu = attr;
+        } else {
+            cu = 104;
+        }
+        cached[dev].store(cu, std::memory_order_relaxed);
+    }
+    return cu;
+}
+
+inline int choose_attn_splits(bool is_prefill, int num_tokens, size_t split_slots,
+                              int max_ctx_len, bool need_qsa, int kv_heads_local) noexcept {
+    if (is_prefill || num_tokens <= 0) return 1;
+    const int eff = need_qsa ? std::min(max_ctx_len, Qwen4Arch::kQsaBudget + 3) : max_ctx_len;
+    if (eff <= 128) return 1;
+
+    const int cu         = qwen4_cached_cu_count();
+    const int kvh        = std::max(kv_heads_local, 1);
+    const int max_sp     = std::clamp((cu / 3) & ~7, 32, 64);
+    const int max_by_eff = std::max(1, eff / 32);
+
+    int want = 1;
+    if (eff <= 512) {
+        want = (num_tokens <= 2) ? 16 : ((num_tokens <= 4) ? 4 : 1);
+    } else if (num_tokens <= 2) {
+        want = max_sp;
+    } else if (num_tokens == 3) {
+        // Exact 16 splits = 1 full 16-lane pass of stage2_fast (zero 17-split tail pass)
+        want = std::min(max_sp, (kvh <= 2) ? 16 : 8);
+    } else if (num_tokens <= 8) {
+        // T=4..8: target 8 splits (64 CTAs @ T=4,kvh=2) with light 1-wave Stage-2 reduce
+        // so independent multi-request decode keeps high CU utilization without L2 split_o bloat.
+        want = (num_tokens * kvh * 8 <= cu) ? 8 : std::max(1, cu / (num_tokens * kvh));
+    } else {
+        const int base_ctas = num_tokens * kvh;
+        if (base_ctas * 2 >= cu) {
+            want = 1;
+        } else {
+            want = std::min(max_sp, std::max(1, cu / base_ctas));
+        }
+    }
+
+    const size_t safe_slots = std::max<size_t>(split_slots, 1);
+    const int max_by_buf = static_cast<int>(
+        std::min<size_t>(64, safe_slots / static_cast<size_t>(num_tokens)));
+    return std::max(1, std::min({want, max_by_eff, max_by_buf}));
 }
 
 inline void* gpu_alloc(size_t bytes, bool zero, int rank, const char* tag) noexcept {
@@ -369,7 +417,7 @@ size_t Qwen4Arch::layout_arch_scratch(
     const size_t QHL    = static_cast<size_t>(kAttnNumQHeads / tp);
     const size_t MT     = std::max((T * kTopK + 31) / 32 + kNumExperts,
                                    TD * kTopK + kNumExperts);
-    const size_t split_slots = std::max(TD * 16, T);
+    const size_t split_slots = std::max(TD * 64, T);
     const size_t gdn_pf      = sybila_gdn_chunkwise_scratch_bytes(max_toks, kGdnNumVHeads / tp);
     const int max_pos        = std::max(max_seq_len + 256, 32768);
 
@@ -405,12 +453,7 @@ size_t Qwen4Arch::layout_arch_scratch(
     c.carve(dst.attn_split_o,        split_slots * QHL * kAttnHeadDim * sizeof(float));
 
     c.carve(dst.qsa_qk,              T * 640 * 2);
-    c.carve(dst.qsa_q_norm,          T * 4 * kQsaIndexerHeadDim * 2);
-    c.carve(dst.qsa_k_tile,          4096ULL * kQsaIndexerHeadDim * 2);
-    c.carve(dst.qsa_scores_f32,      std::max<size_t>(256ULL * 4 * 2048 * sizeof(float),
-                                                      32ULL * 16 * 512 * 2 * sizeof(float)));
-    c.carve(dst.qsa_top_val,         T * 512 * sizeof(float));
-    c.carve(dst.qsa_top_idx,         T * 512 * sizeof(int32_t));
+    c.carve(dst.qsa_scores_f32,      32ULL * 16 * 512 * 2 * sizeof(float));
     c.carve(dst.qsa_topk,            T * 2051 * sizeof(int32_t));
 
     c.carve(dst.ple_emb,             T * kPleEmbedDim * 2);
@@ -433,8 +476,9 @@ size_t Qwen4Arch::layout_arch_scratch(
     c.carve(dst.cos_sin,             static_cast<size_t>(max_pos) * kAttnRotaryDim * sizeof(float));
 
     if (ar != nullptr) {
-        ar->max_pos = max_pos;
-        ar->carved  = true;
+        ar->attn_split_slots = split_slots;
+        ar->max_pos          = max_pos;
+        ar->carved           = true;
     }
     return c.total_bytes();
 }
@@ -1597,13 +1641,12 @@ void Qwen4Arch::run_qsa_paged(
     void* k_raw_ring, void* k_comp_paged,
     const int64_t* pos_dev, const int64_t* mrope_pos_3d_dev,
     const int64_t* rope_delta_dev, const int32_t* req_dev,
-    int num_reqs, int num_tokens, int max_ctx_len,
-    int single_prefill_req_slot,
-    bool update_qsa, bool need_qsa, hipStream_t s)
+    int num_tokens, bool update_qsa, bool need_qsa, hipStream_t s)
 {
     if (!update_qsa && !need_qsa) return;
     auto& ar = arch_arena_[rank];
     auto& st = states_[rank];
+    auto& ca = ctx.arena[rank];
 
     bf16_gemm(ctx, rank, ar.sublayer_in, fa_w.idx_qk_proj, ar.qsa_qk,
               num_tokens, 640, kHiddenSize, false, true, s);
@@ -1618,42 +1661,16 @@ void Qwen4Arch::run_qsa_paged(
     }
 
     if (need_qsa) {
-        const int total_groups = max_ctx_len / kQsaCompressRatio;
-        if (num_tokens > 32 && num_reqs == 1 && total_groups > 512) {
-            sybila_qsa_prepare_q_norm_bf16(
-                ar.qsa_qk, fa_w.idx_q_norm, ar.cos_sin,
-                pos_dev, mrope_pos_3d_dev, rope_delta_dev,
-                ar.qsa_q_norm, num_tokens, s);
-            for (int g0 = 0; g0 < total_groups; g0 += 2048) {
-                const int g_cnt = std::min(2048, total_groups - g0);
-                sybila_qsa_gather_k_tile_bf16(
-                    k_comp_paged, st.block_table, st.max_blocks_per_req,
-                    single_prefill_req_slot, g0, g_cnt, ar.qsa_k_tile, s);
-                const int is_first = (g0 == 0) ? 1 : 0;
-                const int finalize = (g0 + g_cnt >= total_groups) ? 1 : 0;
-                for (int t0 = 0; t0 < num_tokens; t0 += 256) {
-                    const int T_tile = std::min(256, num_tokens - t0);
-                    const uint16_t* q_t0 = static_cast<const uint16_t*>(ar.qsa_q_norm) +
-                                           static_cast<size_t>(t0) * 4 * kQsaIndexerHeadDim;
-                    ctx.rocblas[rank].set_stream(s);
-                    ctx.rocblas[rank].gemm_bf16_nt(
-                        q_t0, ar.qsa_k_tile, ar.qsa_scores_f32,
-                        T_tile * 4, g_cnt, kQsaIndexerHeadDim, true);
-                    sybila_qsa_reduce_merge_topk512(
-                        ar.qsa_scores_f32, pos_dev + t0, T_tile,
-                        g0, g_cnt, is_first, finalize,
-                        ar.qsa_top_val + static_cast<size_t>(t0) * 512,
-                        ar.qsa_top_idx + static_cast<size_t>(t0) * 512,
-                        ar.qsa_topk + static_cast<size_t>(t0) * 2051, s);
-                }
-            }
-        } else {
-            sybila_qsa_paged_select_decode(
-                ar.qsa_qk, fa_w.idx_q_norm, ar.cos_sin,
-                pos_dev, mrope_pos_3d_dev, rope_delta_dev,
-                req_dev, st.block_table, st.max_blocks_per_req,
-                k_comp_paged, ar.qsa_topk, ar.qsa_scores_f32, num_tokens, s);
-        }
+        // Unified fused MFMA QSA Top-512 path (both decode T<=32 and zero-score-write prefill T>32)
+        // using GpuContext's 32 MiB indexer_scratch (zero rocBLAS, zero 1 GB intermediate scores!).
+        void* idx_scratch = (ca.indexer_scratch != nullptr)
+            ? ca.indexer_scratch
+            : ((num_tokens <= 32) ? static_cast<void*>(ar.qsa_scores_f32) : nullptr);
+        sybila_qsa_paged_select_decode(
+            ar.qsa_qk, fa_w.idx_q_norm, ar.cos_sin,
+            pos_dev, mrope_pos_3d_dev, rope_delta_dev,
+            req_dev, st.block_table, st.max_blocks_per_req,
+            k_comp_paged, ar.qsa_topk, idx_scratch, num_tokens, s);
     }
 }
 
@@ -1799,7 +1816,6 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
     const int q_heads_l   = kAttnNumQHeads / tp;
     const int kv_heads_l  = attn_kv_heads_local(tp);
     const int qkv_r       = attn_qkv_rows(tp);
-    const int attn_splits = choose_attn_splits(is_prefill, args.max_ctx_len);
     const int kv_nvfp4    = ctx.cfg.kv_quant ? 1 : 0;
 
     const int64_t* mrope_ptr = args.use_mrope ? ca.step_mrope_pos_3d : nullptr;
@@ -1951,8 +1967,7 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                 ctx, rank, lw.full_attn,
                 st.qsa_k_raw[fa_idx], st.qsa_k_comp[fa_idx],
                 ca.step_positions, mrope_ptr, delta_ptr, ca.step_tok_req_slot,
-                num_reqs, num_tokens, args.max_ctx_len, args.single_prefill_req_slot,
-                update_qsa, need_qsa, s);
+                num_tokens, update_qsa, need_qsa, s);
 
             if (is_prefill && num_tokens > 8) {
                 sybila_qsa_paged_gqa_prefill_gated(
@@ -1962,6 +1977,8 @@ void Qwen4Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                     need_qsa ? ar.qsa_topk : nullptr, need_qsa ? 2051 : 0,
                     ar.attn_out, num_tokens, q_heads_l, kv_heads_l, kv_nvfp4, s);
             } else {
+                const int attn_splits = choose_attn_splits(
+                    is_prefill, num_tokens, ar.attn_split_slots, args.max_ctx_len, need_qsa, kv_heads_l);
                 sybila_qsa_paged_gqa_gated(
                     ar.attn_q, ar.attn_gate, st.k_cache[fa_idx], st.v_cache[fa_idx],
                     st.block_table, st.max_blocks_per_req,
@@ -2095,7 +2112,6 @@ void Qwen4Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
     const int qkv_r       = attn_qkv_rows(tp);
     const int kv_nvfp4    = ctx.cfg.kv_quant ? 1 : 0;
     const bool need_lm    = (args.preds_out_dev != nullptr) || args.output_full_logits;
-    const int attn_splits = choose_attn_splits(args.is_prefill, args.max_ctx_len);
     const bool use_track_a_aux = false;
     const bool can_dual_stream =
         ctx.cfg.enable_dual_stream && !args.is_prefill && (num_tokens > 8) && (num_tokens <= 32) &&
@@ -2163,8 +2179,7 @@ void Qwen4Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
         ctx, rank, mtp.full_attn,
         st.mtp_qsa_k_raw, st.mtp_qsa_k_comp,
         args.positions_dev, mrope_ptr, delta_ptr, args.tok_req_slot_dev,
-        num_reqs, num_tokens, args.max_ctx_len, args.single_prefill_req_slot,
-        update_qsa, need_qsa, s);
+        num_tokens, update_qsa, need_qsa, s);
 
     if (args.is_prefill && num_tokens > 8) {
         sybila_qsa_paged_gqa_prefill_gated(
@@ -2174,6 +2189,8 @@ void Qwen4Arch::forward_mtp_rank(GpuContext& ctx, int rank, const MtpForwardArgs
             need_qsa ? ar.qsa_topk : nullptr, need_qsa ? 2051 : 0,
             ar.attn_out, num_tokens, q_heads_l, kv_heads_l, kv_nvfp4, s);
     } else {
+        const int attn_splits = choose_attn_splits(
+            args.is_prefill, num_tokens, ar.attn_split_slots, args.max_ctx_len, need_qsa, kv_heads_l);
         sybila_qsa_paged_gqa_gated(
             ar.attn_q, ar.attn_gate, st.mtp_k_cache, st.mtp_v_cache,
             st.block_table, st.max_blocks_per_req,

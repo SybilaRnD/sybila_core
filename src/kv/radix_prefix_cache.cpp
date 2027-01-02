@@ -96,6 +96,11 @@ void reset_entry_fields(EntryT& e) noexcept {
     e.lora_uid       = 0;
     e.last_used_tick = 0;
     e.prefix_hash    = 0;
+    e.fp_tok0        = 0;
+    e.fp_tok_q1      = 0;
+    e.fp_tok_mid     = 0;
+    e.fp_tok_q3      = 0;
+    e.fp_tok_end     = 0;
     e.mm_tag         = kZeroDigest256;
     e.tokens.clear();
     e.full_blocks.clear();
@@ -182,29 +187,40 @@ PrefixMatchResult RadixPrefixCache::lookup(
 
     int best_idx = -1;
     int best_len = 0;
+    const int32_t* p_data = prompt_ids.data();
 
     for (int i = 0; i < static_cast<int>(entries_.size()); ++i) {
         const auto& e = entries_[static_cast<size_t>(i)];
         if (!e.valid) continue;
         if (e.lora_uid != lora_uid) continue;
-        if (e.prefix_len <= 0 || e.prefix_len > max_match_len) continue;
-        if (e.prefix_len <= best_len) continue;
+        const int elen = e.prefix_len;
+        if (elen <= 0 || elen > max_match_len) continue;
+        if (elen <= best_len) continue;
 
-        // Exact token-prefix match check
-        if (static_cast<int>(e.tokens.size()) != e.prefix_len) continue;
-        if (std::memcmp(e.tokens.data(), prompt_ids.data(),
-                        static_cast<size_t>(e.prefix_len) * sizeof(int32_t)) != 0) {
+        // O(1) inline sampled token fingerprint pre-filter (~3 ns rejection on 64k-1M mismatch!)
+        if (p_data[elen - 1] != e.fp_tok_end ||
+            p_data[0] != e.fp_tok0 ||
+            p_data[elen >> 1] != e.fp_tok_mid ||
+            p_data[elen >> 2] != e.fp_tok_q1 ||
+            p_data[(elen >> 1) + (elen >> 2)] != e.fp_tok_q3) {
+            continue;
+        }
+
+        // Exact full token-prefix match verification (100% zero false positives!)
+        if (static_cast<int>(e.tokens.size()) != elen) continue;
+        if (std::memcmp(e.tokens.data(), p_data,
+                        static_cast<size_t>(elen) * sizeof(int32_t)) != 0) {
             continue;
         }
 
         // Exact 256-bit prefix-local mm_tag check (NEVER mixes whole-request length!)
-        const Digest256 req_mm_tag = resolve_prefix_mm_tag(image_spans, fallback_mm_tag, e.prefix_len);
+        const Digest256 req_mm_tag = resolve_prefix_mm_tag(image_spans, fallback_mm_tag, elen);
         if (req_mm_tag != e.mm_tag) {
             continue;
         }
 
         best_idx = i;
-        best_len = e.prefix_len;
+        best_len = elen;
     }
 
     if (best_idx < 0) return best;
@@ -273,13 +289,23 @@ int RadixPrefixCache::insert(
     const Digest256 mm_tag = resolve_prefix_mm_tag(image_spans, fallback_mm_tag, prefix_len);
     const uint64_t phash = hash_prefix_tokens(prompt_ids.data(), prefix_len, mm_tag, lora_uid);
 
+    const int32_t* p_data = prompt_ids.data();
+    const int32_t  fp0    = p_data[0];
+    const int32_t  fp_q1  = p_data[prefix_len >> 2];
+    const int32_t  fp_mid = p_data[prefix_len >> 1];
+    const int32_t  fp_q3  = p_data[(prefix_len >> 1) + (prefix_len >> 2)];
+    const int32_t  fp_end = p_data[prefix_len - 1];
+
     // Check if an identical prefix entry already exists -> refresh & upgrade is_sys_anchor!
     for (int i = 0; i < static_cast<int>(entries_.size()); ++i) {
         auto& e = entries_[static_cast<size_t>(i)];
         if (!e.valid) continue;
         if (e.lora_uid == lora_uid && e.prefix_len == prefix_len &&
-            e.prefix_hash == phash && e.mm_tag == mm_tag &&
-            std::memcmp(e.tokens.data(), prompt_ids.data(),
+            e.prefix_hash == phash &&
+            e.fp_tok_end == fp_end && e.fp_tok0 == fp0 &&
+            e.fp_tok_mid == fp_mid && e.fp_tok_q1 == fp_q1 && e.fp_tok_q3 == fp_q3 &&
+            e.mm_tag == mm_tag &&
+            std::memcmp(e.tokens.data(), p_data,
                         static_cast<size_t>(prefix_len) * sizeof(int32_t)) == 0) {
             e.last_used_tick = ++tick_;
             e.is_sys_anchor  = e.is_sys_anchor || is_sys_anchor;
@@ -306,6 +332,11 @@ int RadixPrefixCache::insert(
     dst.lora_uid       = lora_uid;
     dst.last_used_tick = ++tick_;
     dst.prefix_hash    = phash;
+    dst.fp_tok0        = fp0;
+    dst.fp_tok_q1      = fp_q1;
+    dst.fp_tok_mid     = fp_mid;
+    dst.fp_tok_q3      = fp_q3;
+    dst.fp_tok_end     = fp_end;
     dst.mm_tag         = mm_tag;
     dst.tokens.assign(prompt_ids.begin(), prompt_ids.begin() + prefix_len);
     dst.full_blocks    = full_blocks;

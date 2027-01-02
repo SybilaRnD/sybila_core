@@ -359,18 +359,44 @@ bool load_f32_1d_gpu(
     return upload_gpu_tracked(*gpu_dst, out.data(), out.size() * 4ULL, stream, name.c_str(), tracker);
 }
 
+inline int query_device_cu_count(int dev) noexcept {
+    static std::atomic<int> cached[64]{};
+    if (dev < 0 || dev >= 64) dev = 0;
+    int cu = cached[dev].load(std::memory_order_relaxed);
+    if (cu <= 0) {
+        int attr = 0;
+        if (hipDeviceGetAttribute(&attr, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && attr > 0) {
+            cu = attr;
+        } else {
+            (void)hipGetLastError();
+            cu = 64;
+        }
+        cached[dev].store(cu, std::memory_order_relaxed);
+    }
+    return cu;
+}
+
 inline int choose_dsa_splits(
-    bool is_prefill, int num_tokens, int max_dec_toks, int max_ctx_len, bool need_sparse, int topk)
+    int num_tokens, int q_heads_local, int max_dec_toks, int max_ctx_len,
+    bool need_sparse, int topk, int cu_count) noexcept
 {
-    if (is_prefill) return 1;
     const int eff = need_sparse ? std::min(max_ctx_len, topk) : max_ctx_len;
-    if (eff <= 32) return 1;
-    const int want = (num_tokens <= 4)  ? ((eff <= 256) ? 26 : 52)
-                   : (num_tokens <= 16) ? ((eff <= 512) ? 16 : 26)
-                   : (num_tokens <= 32) ? ((eff <= 256) ? 8  : 16)
-                   : 8;
-    const int cap = std::min(128, (std::max(max_dec_toks, 1) * 16) / std::max(num_tokens, 1));
-    return std::max(1, std::min(want, cap));
+    if (eff <= 32 || num_tokens <= 0 || q_heads_local <= 0) return 1;
+    const int cu       = std::max(cu_count, 1);
+    const int h_groups = (q_heads_local >= 8 && (q_heads_local % 8) == 0)
+                             ? (q_heads_local / 8)
+                             : ((q_heads_local + 3) / 4);
+    const int base_ctas = std::max(1, num_tokens * std::max(h_groups, 1));
+    int want = 1;
+    if (base_ctas < cu) {
+        const int sp_floor = cu / base_ctas;
+        want = (base_ctas * sp_floor >= (cu * 3) / 4) ? sp_floor : ((cu + base_ctas - 1) / base_ctas);
+    }
+    // Keep >= 32 KV tokens per split CTA (4+ tokens/wave on NWAVES=8 -> 0 empty waves & tiny reduce!)
+    const int max_useful = std::max(1, eff / 32);
+    const size_t split_slots = std::max<size_t>(static_cast<size_t>(std::max(max_dec_toks, 1)) * 16ULL, 256ULL);
+    const int cap = std::min(256, static_cast<int>(split_slots / static_cast<size_t>(num_tokens)));
+    return std::max(1, std::min({want, max_useful, cap}));
 }
 
 struct MoeHostStaging {
@@ -534,12 +560,13 @@ size_t NemoChonkArch::carve_arch_arena(
     carve(out.gdp_norm_out,        static_cast<size_t>(max_toks) * gdp_out_dim_l * 2ULL);
     carve(out.gdp_prefill_scratch, sybila_gdp_chunkwise_scratch_bytes(chunk_cap, gdp_heads_l));
 
+    const size_t dsa_split_slots = std::max<size_t>(static_cast<size_t>(std::max(max_dec_toks, 1)) * 16ULL, 256ULL);
     carve(out.dsa_qkv,             static_cast<size_t>(max_toks) * dsa_qkv_rows * 2ULL);
     carve(out.dsa_q,               static_cast<size_t>(max_toks) * dsa_qh_l * p.dsa_head_dim * 2ULL);
     carve(out.dsa_attn_out,        static_cast<size_t>(max_toks) * dsa_qh_l * p.dsa_head_dim * 2ULL);
-    carve(out.dsa_split_m,         static_cast<size_t>(max_dec_toks) * dsa_qh_l * 16ULL * 4ULL);
-    carve(out.dsa_split_l,         static_cast<size_t>(max_dec_toks) * dsa_qh_l * 16ULL * 4ULL);
-    carve(out.dsa_split_o,         static_cast<size_t>(max_dec_toks) * dsa_qh_l * 16ULL * p.dsa_head_dim * 4ULL);
+    carve(out.dsa_split_m,         dsa_split_slots * static_cast<size_t>(dsa_qh_l) * 4ULL);
+    carve(out.dsa_split_l,         dsa_split_slots * static_cast<size_t>(dsa_qh_l) * 4ULL);
+    carve(out.dsa_split_o,         dsa_split_slots * static_cast<size_t>(dsa_qh_l) * p.dsa_head_dim * 4ULL);
     carve(out.dsa_idx_q_in,        static_cast<size_t>(max_toks) * H * 2ULL);
     carve(out.dsa_idx_q,           static_cast<size_t>(max_toks) * p.dsa_idx_n_heads * p.dsa_idx_head_dim * 2ULL);
     carve(out.dsa_idx_wk_w,        static_cast<size_t>(max_toks) * kDsaIdxWkWeightsPadRows * 2ULL);
@@ -1648,8 +1675,10 @@ void NemoChonkArch::run_dsa_sublayer(
             need_sparse ? ar.dsa_topk : nullptr, need_sparse ? p.dsa_topk : 0,
             ar.dsa_attn_out, num_tokens, q_heads_l, kv_fp8, s);
     } else {
-        const int splits = choose_dsa_splits(is_prefill, num_tokens, ca.max_dec_toks,
-                                             max_ctx_len, need_sparse, p.dsa_topk);
+        const int dev    = ctx.cfg.device_ids[static_cast<size_t>(rank)];
+        const int splits = choose_dsa_splits(num_tokens, q_heads_l, ca.max_dec_toks,
+                                             max_ctx_len, need_sparse, p.dsa_topk,
+                                             query_device_cu_count(dev));
         sybila_dsa_paged_mqa_decode(
             ar.dsa_q, kv_cache, st.block_table, st.max_blocks_per_req,
             tok_req_slot_dev, positions_dev,

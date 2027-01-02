@@ -1388,6 +1388,16 @@ bool GpuContext::init(const EngineConfig& config,
         for (int e = 0; e < kMaxSpecK + 2; ++e) {
             (void)hipEventCreateWithFlags(&logits_done_ev[rank][e], hipEventDisableTiming);
         }
+        for (int s = 0; s < PrefillStagingRing::kNumSlots; ++s) {
+            if (hipEventCreateWithFlags(&pf_staging.done_ev[s][rank], hipEventDisableTiming) != hipSuccess) {
+                init_ok.store(false);
+                return;
+            }
+        }
+        if (hipEventCreateWithFlags(&bt_staging.upload_ev[rank], hipEventDisableTiming) != hipSuccess) {
+            init_ok.store(false);
+            return;
+        }
         if (is_root) {
             for (int e = 0; e < kMaxSpecK + 2; ++e) {
                 (void)hipEventCreateWithFlags(&sample_done_ev[e], hipEventDisableTiming);
@@ -1756,6 +1766,85 @@ bool GpuContext::init(const EngineConfig& config,
         return false;
     }
 
+    // Allocate double-buffered pinned host staging ring for zero-bubble chunked prefill!
+    {
+        (void)hipSetDevice(cfg.device_ids[0]);
+        pf_staging.capacity  = std::max(1, max_toks);
+        pf_staging.next_slot = 0;
+        for (int s = 0; s < PrefillStagingRing::kNumSlots; ++s) {
+            pf_staging.in_flight[s] = false;
+        }
+        const size_t cap = static_cast<size_t>(pf_staging.capacity);
+        size_t off = 0;
+        auto plan_pf = [&](size_t bytes) -> size_t {
+            const size_t cur = align_up(off, 64);
+            off = cur + align_up(bytes, 64);
+            return cur;
+        };
+
+        size_t o_ids[PrefillStagingRing::kNumSlots]     = {};
+        size_t o_pos[PrefillStagingRing::kNumSlots]     = {};
+        size_t o_kv[PrefillStagingRing::kNumSlots]      = {};
+        size_t o_treq[PrefillStagingRing::kNumSlots]    = {};
+        size_t o_deltas[PrefillStagingRing::kNumSlots]  = {};
+        size_t o_lora[PrefillStagingRing::kNumSlots]    = {};
+        size_t o_rslot[PrefillStagingRing::kNumSlots]   = {};
+        size_t o_qsl[PrefillStagingRing::kNumSlots]     = {};
+        size_t o_cslot[PrefillStagingRing::kNumSlots]   = {};
+        size_t o_bpos[PrefillStagingRing::kNumSlots]    = {};
+        size_t o_bkv[PrefillStagingRing::kNumSlots]     = {};
+        size_t o_pflen[PrefillStagingRing::kNumSlots]   = {};
+
+        for (int s = 0; s < PrefillStagingRing::kNumSlots; ++s) {
+            o_ids[s]    = plan_pf(cap * sizeof(int32_t));
+            o_pos[s]    = plan_pf(cap * sizeof(int64_t));
+            o_kv[s]     = plan_pf(cap * sizeof(int64_t));
+            o_treq[s]   = plan_pf(cap * sizeof(int32_t));
+            o_deltas[s] = plan_pf(cap * sizeof(int64_t));
+            o_lora[s]   = plan_pf(cap * sizeof(int32_t));
+            o_rslot[s]  = plan_pf(sizeof(int32_t));
+            o_qsl[s]    = plan_pf(2ULL * sizeof(int32_t));
+            o_cslot[s]  = plan_pf(sizeof(int32_t));
+            o_bpos[s]   = plan_pf(sizeof(int64_t));
+            o_bkv[s]    = plan_pf(sizeof(int64_t));
+            o_pflen[s]  = plan_pf(sizeof(int32_t));
+        }
+        const size_t o_tok0 = plan_pf(sizeof(int32_t));
+
+        uint8_t* pf_base = nullptr;
+        if (hipHostMalloc(&pf_staging.raw_pinned, off, hipHostMallocDefault) == hipSuccess &&
+            pf_staging.raw_pinned != nullptr) {
+            pf_staging.is_pinned = true;
+            pf_base = static_cast<uint8_t*>(pf_staging.raw_pinned);
+        } else {
+            pf_staging.raw_pinned = nullptr;
+            pf_staging.is_pinned  = false;
+            pf_staging.fallback_mem.assign(off + 64ULL, 0u);
+            const uintptr_t addr    = reinterpret_cast<uintptr_t>(pf_staging.fallback_mem.data());
+            const uintptr_t aligned = (addr + 63ULL) & ~static_cast<uintptr_t>(63ULL);
+            pf_base = reinterpret_cast<uint8_t*>(aligned);
+        }
+        std::memset(pf_base, 0, off);
+
+        auto pf_at = [&](size_t o) -> void* { return pf_base + o; };
+        for (int s = 0; s < PrefillStagingRing::kNumSlots; ++s) {
+            auto& sl = pf_staging.slots[s];
+            sl.ids         = static_cast<int32_t*>(pf_at(o_ids[s]));
+            sl.pos         = static_cast<int64_t*>(pf_at(o_pos[s]));
+            sl.kv_slots    = static_cast<int64_t*>(pf_at(o_kv[s]));
+            sl.treq        = static_cast<int32_t*>(pf_at(o_treq[s]));
+            sl.deltas      = static_cast<int64_t*>(pf_at(o_deltas[s]));
+            sl.lora        = static_cast<int32_t*>(pf_at(o_lora[s]));
+            sl.req_slot    = static_cast<int32_t*>(pf_at(o_rslot[s]));
+            sl.q_start_loc = static_cast<int32_t*>(pf_at(o_qsl[s]));
+            sl.cslot       = static_cast<int32_t*>(pf_at(o_cslot[s]));
+            sl.bridge_pos  = static_cast<int64_t*>(pf_at(o_bpos[s]));
+            sl.bridge_kv   = static_cast<int64_t*>(pf_at(o_bkv[s]));
+            sl.pf_len      = static_cast<int32_t*>(pf_at(o_pflen[s]));
+        }
+        pf_staging.tok0 = static_cast<int32_t*>(pf_at(o_tok0));
+    }
+
     track_a_streams_ready = cfg.enable_track_a_cumask && all_track_a_ok.load();
     impl_->initialized    = true;
 
@@ -1869,6 +1958,97 @@ void GpuContext::free_root_staging_buffers() {
     ar.top_logprob_vals_dev   = nullptr;
 }
 
+int GpuContext::acquire_prefill_stage_slot() {
+    const int idx = pf_staging.next_slot;
+    pf_staging.next_slot = (idx + 1) % PrefillStagingRing::kNumSlots;
+    if (pf_staging.in_flight[idx]) {
+        for (int rank = 0; rank < total_ranks; ++rank) {
+            if (pf_staging.done_ev[idx][rank]) {
+                (void)hipEventSynchronize(pf_staging.done_ev[idx][rank]);
+            }
+        }
+        pf_staging.in_flight[idx] = false;
+    }
+    return idx;
+}
+
+void GpuContext::mark_prefill_stage_submitted(int slot) noexcept {
+    if (slot >= 0 && slot < PrefillStagingRing::kNumSlots) {
+        pf_staging.in_flight[slot] = true;
+    }
+}
+
+void GpuContext::reset_prefill_stage_in_flight() noexcept {
+    for (int s = 0; s < PrefillStagingRing::kNumSlots; ++s) {
+        pf_staging.in_flight[s] = false;
+    }
+}
+
+bool GpuContext::init_block_table_staging(int max_reqs, int max_blocks_per_req) {
+    if (max_reqs <= 0 || max_blocks_per_req <= 0) return false;
+    if (bt_staging.pinned_table != nullptr &&
+        bt_staging.max_reqs == max_reqs &&
+        bt_staging.max_blocks_per_req == max_blocks_per_req) {
+        if (bt_staging.ev_recorded) {
+            for (int rank = 0; rank < total_ranks; ++rank) {
+                if (bt_staging.upload_ev[rank]) {
+                    (void)hipEventSynchronize(bt_staging.upload_ev[rank]);
+                }
+            }
+            bt_staging.ev_recorded = false;
+        }
+        bt_staging.full_sync_needed = true;
+        std::fill(bt_staging.last_ev_lo.begin(), bt_staging.last_ev_lo.end(), 0);
+        std::fill(bt_staging.last_ev_hi.begin(), bt_staging.last_ev_hi.end(), 0);
+        return true;
+    }
+
+    free_block_table_staging();
+
+    const size_t total_el = static_cast<size_t>(max_reqs) * static_cast<size_t>(max_blocks_per_req);
+    const size_t nbytes   = total_el * sizeof(int32_t);
+    (void)hipSetDevice(cfg.device_ids[0]);
+    void* raw = nullptr;
+    if (hipHostMalloc(&raw, nbytes, hipHostMallocDefault) == hipSuccess && raw != nullptr) {
+        bt_staging.pinned_table = static_cast<int32_t*>(raw);
+        bt_staging.is_pinned    = true;
+    } else {
+        bt_staging.fallback_table.assign(total_el, -1);
+        bt_staging.pinned_table = bt_staging.fallback_table.data();
+        bt_staging.is_pinned    = false;
+    }
+    std::fill_n(bt_staging.pinned_table, total_el, -1);
+    bt_staging.max_reqs           = max_reqs;
+    bt_staging.max_blocks_per_req = max_blocks_per_req;
+    bt_staging.full_sync_needed   = true;
+    bt_staging.ev_recorded        = false;
+    bt_staging.last_ev_lo.assign(static_cast<size_t>(max_reqs), 0);
+    bt_staging.last_ev_hi.assign(static_cast<size_t>(max_reqs), 0);
+    return true;
+}
+
+void GpuContext::free_block_table_staging() {
+    if (bt_staging.ev_recorded) {
+        for (int rank = 0; rank < total_ranks; ++rank) {
+            if (bt_staging.upload_ev[rank]) {
+                (void)hipEventSynchronize(bt_staging.upload_ev[rank]);
+            }
+        }
+        bt_staging.ev_recorded = false;
+    }
+    if (bt_staging.is_pinned && bt_staging.pinned_table != nullptr) {
+        (void)hipHostFree(bt_staging.pinned_table);
+    }
+    bt_staging.pinned_table       = nullptr;
+    bt_staging.is_pinned          = false;
+    bt_staging.fallback_table.clear();
+    bt_staging.max_reqs           = 0;
+    bt_staging.max_blocks_per_req = 0;
+    bt_staging.full_sync_needed   = true;
+    bt_staging.last_ev_lo.clear();
+    bt_staging.last_ev_hi.clear();
+}
+
 void GpuContext::shutdown() {
     if (!impl_ || impl_->shutdown_done) return;
     impl_->shutdown_done = true;
@@ -1903,6 +2083,16 @@ void GpuContext::shutdown() {
             for (int e = 0; e < kMaxSpecK + 2; ++e) {
                 if (logits_done_ev[rank][e]) { (void)hipEventDestroy(logits_done_ev[rank][e]); logits_done_ev[rank][e] = nullptr; }
             }
+            for (int s = 0; s < PrefillStagingRing::kNumSlots; ++s) {
+                if (pf_staging.done_ev[s][rank]) {
+                    (void)hipEventDestroy(pf_staging.done_ev[s][rank]);
+                    pf_staging.done_ev[s][rank] = nullptr;
+                }
+            }
+            if (bt_staging.upload_ev[rank]) {
+                (void)hipEventDestroy(bt_staging.upload_ev[rank]);
+                bt_staging.upload_ev[rank] = nullptr;
+            }
             if (is_root) {
                 for (int e = 0; e < kMaxSpecK + 2; ++e) {
                     if (sample_done_ev[e]) { (void)hipEventDestroy(sample_done_ev[e]); sample_done_ev[e] = nullptr; }
@@ -1918,6 +2108,23 @@ void GpuContext::shutdown() {
         });
         impl_->stop_workers();
     }
+
+    // Free double-buffered pinned prefill staging ring & pinned block-table staging cleanly
+    if (pf_staging.is_pinned && pf_staging.raw_pinned != nullptr) {
+        (void)hipHostFree(pf_staging.raw_pinned);
+    }
+    pf_staging.raw_pinned = nullptr;
+    pf_staging.is_pinned  = false;
+    pf_staging.fallback_mem.clear();
+    pf_staging.capacity   = 0;
+    pf_staging.next_slot  = 0;
+    pf_staging.tok0       = nullptr;
+    for (int s = 0; s < PrefillStagingRing::kNumSlots; ++s) {
+        pf_staging.in_flight[s] = false;
+        pf_staging.slots[s]     = PrefillStageSlot{};
+    }
+    bt_staging.ev_recorded = false; // events already destroyed above after full stream sync
+    free_block_table_staging();
 
     track_a_streams_ready = false;
     impl_->initialized    = false;

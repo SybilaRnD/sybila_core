@@ -234,7 +234,6 @@ struct SybilaEngine::SchedulerImpl {
         bool                 is_pinned  = false;
         int                  max_reqs   = 0;
         int                  max_dec    = 0;
-        int                  pf_cap     = 0;
 
         DecodeStageBuf dec[2];
         uint64_t*      zero64           = nullptr; // [1] immutable 0ULL for async dev_ring_seq reset
@@ -247,38 +246,25 @@ struct SybilaEngine::SchedulerImpl {
         int32_t*       slot_cslot       = nullptr; // [max_reqs]
         int32_t*       slot_seqlen      = nullptr; // [max_reqs]
 
-        // Prefill chunk pinned staging
-        int32_t*       pf_ids            = nullptr; // [pf_cap]
-        int64_t*       pf_pos            = nullptr; // [pf_cap]
-        int64_t*       pf_kv             = nullptr; // [pf_cap]
-        int32_t*       pf_treq           = nullptr; // [pf_cap]
-        int64_t*       pf_deltas         = nullptr; // [pf_cap]
-        int32_t*       pf_lora           = nullptr; // [pf_cap]
-        int32_t*       pf_qsl            = nullptr; // [2]
-        int32_t*       pf_slot_id        = nullptr; // [1]
-        int32_t*       pf_next_cslot     = nullptr; // [1]
-        int32_t*       pf_cur_seq_len    = nullptr; // [1]
-        int64_t*       pf_bridge_pos     = nullptr; // [1]
-        int64_t*       pf_bridge_kv      = nullptr; // [1]
-        int32_t*       pf_tok0           = nullptr; // [1]
-        float*         pf_tok0_lp        = nullptr; // [1]
-        int32_t*       pf_tok0_top_ids   = nullptr; // [max_top_logprobs]
-        float*         pf_tok0_top_vals  = nullptr; // [max_top_logprobs]
-        int64_t*       pf_seed_pos       = nullptr; // [1]
-        int64_t*       pf_seed_kv        = nullptr; // [1]
-        int64_t*       pf_rope_delta     = nullptr; // [1]
-        float*         pf_prompt_lp      = nullptr; // [max_dec]
-        int32_t*       pf_prompt_top_ids = nullptr; // [max_dec * max_top_logprobs]
+        // Post-prefill readback & initial MTP seed scalars (prefill chunk arrays live in GpuContext::pf_staging!)
+        int32_t*       pf_slot_id         = nullptr; // [1]
+        int32_t*       pf_tok0            = nullptr; // [1]
+        float*         pf_tok0_lp         = nullptr; // [1]
+        int32_t*       pf_tok0_top_ids    = nullptr; // [max_top_logprobs]
+        float*         pf_tok0_top_vals   = nullptr; // [max_top_logprobs]
+        int64_t*       pf_seed_pos        = nullptr; // [1]
+        int64_t*       pf_seed_kv         = nullptr; // [1]
+        int64_t*       pf_rope_delta      = nullptr; // [1]
+        float*         pf_prompt_lp       = nullptr; // [max_dec]
+        int32_t*       pf_prompt_top_ids  = nullptr; // [max_dec * max_top_logprobs]
         float*         pf_prompt_top_vals = nullptr; // [max_dec * max_top_logprobs]
 
-        void init(int dev_id, int reqs_cap, int dec_toks_cap, int pf_toks_cap) {
+        void init(int dev_id, int reqs_cap, int dec_toks_cap) {
             destroy();
             max_reqs = std::max(1, reqs_cap);
             max_dec  = std::max(1, dec_toks_cap);
-            pf_cap   = std::max(1, pf_toks_cap);
             const size_t n_reqs = static_cast<size_t>(max_reqs);
             const size_t n_dec  = static_cast<size_t>(max_dec);
-            const size_t n_pf   = static_cast<size_t>(pf_cap);
             const size_t n_top  = static_cast<size_t>(GpuContext::max_top_logprobs);
 
             size_t off = 0;
@@ -308,27 +294,16 @@ struct SybilaEngine::SchedulerImpl {
             const size_t o_slot_cslot    = plan(n_reqs * sizeof(int32_t));
             const size_t o_slot_seqlen   = plan(n_reqs * sizeof(int32_t));
 
-            const size_t o_pf_ids            = plan(n_pf * sizeof(int32_t));
-            const size_t o_pf_pos            = plan(n_pf * sizeof(int64_t));
-            const size_t o_pf_kv             = plan(n_pf * sizeof(int64_t));
-            const size_t o_pf_treq           = plan(n_pf * sizeof(int32_t));
-            const size_t o_pf_deltas         = plan(n_pf * sizeof(int64_t));
-            const size_t o_pf_lora           = plan(n_pf * sizeof(int32_t));
-            const size_t o_pf_qsl            = plan(2ULL * sizeof(int32_t));
-            const size_t o_pf_slot_id        = plan(sizeof(int32_t));
-            const size_t o_pf_next_cslot     = plan(sizeof(int32_t));
-            const size_t o_pf_cur_seq_len    = plan(sizeof(int32_t));
-            const size_t o_pf_bridge_pos     = plan(sizeof(int64_t));
-            const size_t o_pf_bridge_kv      = plan(sizeof(int64_t));
-            const size_t o_pf_tok0           = plan(sizeof(int32_t));
-            const size_t o_pf_tok0_lp        = plan(sizeof(float));
-            const size_t o_pf_tok0_top_ids   = plan(n_top * sizeof(int32_t));
-            const size_t o_pf_tok0_top_vals  = plan(n_top * sizeof(float));
-            const size_t o_pf_seed_pos       = plan(sizeof(int64_t));
-            const size_t o_pf_seed_kv        = plan(sizeof(int64_t));
-            const size_t o_pf_rope_delta     = plan(sizeof(int64_t));
-            const size_t o_pf_prompt_lp      = plan(n_dec * sizeof(float));
-            const size_t o_pf_prompt_top_ids = plan(n_dec * n_top * sizeof(int32_t));
+            const size_t o_pf_slot_id         = plan(sizeof(int32_t));
+            const size_t o_pf_tok0            = plan(sizeof(int32_t));
+            const size_t o_pf_tok0_lp         = plan(sizeof(float));
+            const size_t o_pf_tok0_top_ids    = plan(n_top * sizeof(int32_t));
+            const size_t o_pf_tok0_top_vals   = plan(n_top * sizeof(float));
+            const size_t o_pf_seed_pos        = plan(sizeof(int64_t));
+            const size_t o_pf_seed_kv         = plan(sizeof(int64_t));
+            const size_t o_pf_rope_delta      = plan(sizeof(int64_t));
+            const size_t o_pf_prompt_lp       = plan(n_dec * sizeof(float));
+            const size_t o_pf_prompt_top_ids  = plan(n_dec * n_top * sizeof(int32_t));
             const size_t o_pf_prompt_top_vals = plan(n_dec * n_top * sizeof(float));
 
             uint8_t* base = nullptr;
@@ -366,18 +341,7 @@ struct SybilaEngine::SchedulerImpl {
             slot_cslot         = static_cast<int32_t*>(at(o_slot_cslot));
             slot_seqlen        = static_cast<int32_t*>(at(o_slot_seqlen));
 
-            pf_ids             = static_cast<int32_t*>(at(o_pf_ids));
-            pf_pos             = static_cast<int64_t*>(at(o_pf_pos));
-            pf_kv              = static_cast<int64_t*>(at(o_pf_kv));
-            pf_treq            = static_cast<int32_t*>(at(o_pf_treq));
-            pf_deltas          = static_cast<int64_t*>(at(o_pf_deltas));
-            pf_lora            = static_cast<int32_t*>(at(o_pf_lora));
-            pf_qsl             = static_cast<int32_t*>(at(o_pf_qsl));
             pf_slot_id         = static_cast<int32_t*>(at(o_pf_slot_id));
-            pf_next_cslot      = static_cast<int32_t*>(at(o_pf_next_cslot));
-            pf_cur_seq_len     = static_cast<int32_t*>(at(o_pf_cur_seq_len));
-            pf_bridge_pos      = static_cast<int64_t*>(at(o_pf_bridge_pos));
-            pf_bridge_kv       = static_cast<int64_t*>(at(o_pf_bridge_kv));
             pf_tok0            = static_cast<int32_t*>(at(o_pf_tok0));
             pf_tok0_lp         = static_cast<float*>(at(o_pf_tok0_lp));
             pf_tok0_top_ids    = static_cast<int32_t*>(at(o_pf_tok0_top_ids));
@@ -470,8 +434,7 @@ struct SybilaEngine::SchedulerImpl {
 
         const int root = eng.ctx_.last_stage_root();
         const int max_dec = std::max(max_reqs * (kMaxSpecK + 1), eng.ctx_.arena[root].max_dec_toks);
-        const int max_pf  = std::max(max_dec, eng.ctx_.arena[0].max_toks);
-        staging_.init(eng.ctx_.cfg.device_ids[static_cast<size_t>(root)], max_reqs, max_dec, max_pf);
+        staging_.init(eng.ctx_.cfg.device_ids[static_cast<size_t>(root)], max_reqs, max_dec);
 
         dec_slots_buf_.reserve(static_cast<size_t>(max_reqs));
         pf_slots_buf_.reserve(static_cast<size_t>(max_reqs));
@@ -1100,6 +1063,7 @@ struct SybilaEngine::SchedulerImpl {
                 (void)hipStreamSynchronize(eng.ctx_.main_dec_streams[rank]);
             }
         });
+        eng.ctx_.reset_prefill_stage_in_flight();
         dec_stream_dirty_ = false;
 
         // Build full recompute token sequence [orig_prompt || already_generated] BEFORE freeing!
@@ -1631,7 +1595,7 @@ struct SybilaEngine::SchedulerImpl {
             eff_chunk_size = scheduler_policy::compute_adaptive_prefill_chunk(
                 eng.ctx_.cfg.prefill_chunk_size, eng.ctx_.cfg.adaptive_prefill_chunk, any_decoding);
         }
-        eff_chunk_size = std::min(eff_chunk_size, staging_.pf_cap);
+        eff_chunk_size = std::min(eff_chunk_size, std::max(1, eng.ctx_.pf_staging.capacity));
         if (want_prompt_lp) {
             // Cap <= min(511, max_dec_toks - 1) so full_logits_f32 fits all chunk rows + 1 backup row
             // AND DSV4.1 never triggers DecoderReplay L20 trimming (T > 768)!
@@ -1689,27 +1653,31 @@ struct SybilaEngine::SchedulerImpl {
             eng.update_slot_bitmask(sl.slot_id, sl.matcher, *sl.vocab_index, /*use_dec_stream=*/false);
         }
 
-        // Pack chunk metadata into pre-allocated pinned staging (zero heap alloc, 100% async DMA!)
-        std::memcpy(staging_.pf_ids, src_toks_ptr, static_cast<size_t>(clen) * sizeof(int32_t));
+        // Pack chunk metadata into GpuContext's double-buffered pinned staging ring
+        // (0 per-chunk heap allocs, 0 pageable H2D stalls, 0 inter-chunk sync bubbles!)
+        const int stg_idx = eng.ctx_.acquire_prefill_stage_slot();
+        auto& pf_stg = eng.ctx_.pf_staging.slots[stg_idx];
+
+        std::memcpy(pf_stg.ids, src_toks_ptr, static_cast<size_t>(clen) * sizeof(int32_t));
         for (int i = 0; i < clen; ++i) {
-            staging_.pf_pos[i]  = static_cast<int64_t>(kv_start_pos + i);
-            staging_.pf_kv[i]   = eng.kv_pool_.phys_kv_slot(sl.slot_id, kv_start_pos + i);
-            staging_.pf_treq[i] = sl.slot_id;
+            pf_stg.pos[i]      = static_cast<int64_t>(kv_start_pos + i);
+            pf_stg.kv_slots[i] = eng.kv_pool_.phys_kv_slot(sl.slot_id, kv_start_pos + i);
+            pf_stg.treq[i]     = sl.slot_id;
         }
         if (is_jf && sl.has_mrope) {
-            for (int i = 0; i < clen; ++i) staging_.pf_deltas[i] = sl.rope_delta;
+            for (int i = 0; i < clen; ++i) pf_stg.deltas[i] = sl.rope_delta;
         }
-        staging_.pf_qsl[0] = 0;
-        staging_.pf_qsl[1] = clen;
-        *staging_.pf_slot_id = sl.slot_id;
+        pf_stg.q_start_loc[0] = 0;
+        pf_stg.q_start_loc[1] = clen;
+        *pf_stg.req_slot      = sl.slot_id;
 
         const int     pf_mode    = (kv_start_pos == 0) ? 1 : 2;
         // Exact match with gdp.hip / gdn.hip: dst_slot = (pf_mode == 1) ? 0 : ((base_slot == 0) ? 1 : 0)!
         const int32_t next_cslot = (pf_mode == 1) ? 0 : ((sl.committed_slot == 0) ? 1 : 0);
-        *staging_.pf_next_cslot  = next_cslot;
-        *staging_.pf_cur_seq_len = sl.cur_seq_len;
-        *staging_.pf_bridge_pos  = static_cast<int64_t>(kv_start_pos - 1);
-        *staging_.pf_bridge_kv   =
+        *pf_stg.cslot      = next_cslot;
+        *pf_stg.pf_len     = sl.cur_seq_len;
+        *pf_stg.bridge_pos = static_cast<int64_t>(kv_start_pos - 1);
+        *pf_stg.bridge_kv  =
             (kv_start_pos > 0) ? eng.kv_pool_.phys_kv_slot(sl.slot_id, kv_start_pos - 1) : -1;
 
         const bool use_mm_chunk    = (!is_jf && sl.is_mm);
@@ -1717,7 +1685,7 @@ struct SybilaEngine::SchedulerImpl {
         const bool use_delta_chunk = (is_jf && sl.has_mrope);
         const bool use_lora_chunk  = (sl.lora_slot_id >= 0);
         if (use_lora_chunk) {
-            for (int i = 0; i < clen; ++i) staging_.pf_lora[i] = sl.lora_slot_id;
+            for (int i = 0; i < clen; ++i) pf_stg.lora[i] = sl.lora_slot_id;
         }
         const int  top_k_lp        = std::clamp(sl.sampling.top_logprobs, 0, GpuContext::max_top_logprobs);
         const int  n_prompt_rows   = want_prompt_lp ? (is_last ? (clen - 1) : clen) : 0;
@@ -1725,17 +1693,17 @@ struct SybilaEngine::SchedulerImpl {
         auto upload_pf_meta = [&](int rank) {
             auto& ar = eng.ctx_.arena[rank];
             const hipStream_t st = eng.ctx_.main_streams[rank];
-            (void)hipMemcpyAsync(ar.step_input_ids, staging_.pf_ids,
+            (void)hipMemcpyAsync(ar.step_input_ids, pf_stg.ids,
                                  static_cast<size_t>(clen) * sizeof(int32_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_positions, staging_.pf_pos,
+            (void)hipMemcpyAsync(ar.step_positions, pf_stg.pos,
                                  static_cast<size_t>(clen) * sizeof(int64_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_kv_slots, staging_.pf_kv,
+            (void)hipMemcpyAsync(ar.step_kv_slots, pf_stg.kv_slots,
                                  static_cast<size_t>(clen) * sizeof(int64_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_tok_req_slot, staging_.pf_treq,
+            (void)hipMemcpyAsync(ar.step_tok_req_slot, pf_stg.treq,
                                  static_cast<size_t>(clen) * sizeof(int32_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_req_slots, staging_.pf_slot_id,
+            (void)hipMemcpyAsync(ar.step_req_slots, pf_stg.req_slot,
                                  sizeof(int32_t), hipMemcpyHostToDevice, st);
-            (void)hipMemcpyAsync(ar.step_q_start_loc, staging_.pf_qsl,
+            (void)hipMemcpyAsync(ar.step_q_start_loc, pf_stg.q_start_loc,
                                  2 * sizeof(int32_t), hipMemcpyHostToDevice, st);
             if (use_mm_chunk) {
                 (void)hipMemcpyAsync(ar.vis_embeds, sl.mm.visual_embeds_bf16.data(),
@@ -1750,11 +1718,11 @@ struct SybilaEngine::SchedulerImpl {
                                          hipMemcpyHostToDevice, st);
                 }
             } else if (use_delta_chunk) {
-                (void)hipMemcpyAsync(ar.step_rope_delta_dev, staging_.pf_deltas,
+                (void)hipMemcpyAsync(ar.step_rope_delta_dev, pf_stg.deltas,
                                      static_cast<size_t>(clen) * sizeof(int64_t), hipMemcpyHostToDevice, st);
             }
             if (use_lora_chunk) {
-                eng.lora_mgr_.upload_step_token_slots(rank, staging_.pf_lora, clen, st);
+                eng.lora_mgr_.upload_step_token_slots(rank, pf_stg.lora, clen, st);
             }
         };
 
@@ -1848,7 +1816,7 @@ struct SybilaEngine::SchedulerImpl {
             if (do_dspark) {
                 if (is_last) {
                     (void)hipMemcpyAsync(eng.arch_->req_seq_lens_dev(rank) + sl.slot_id,
-                                         staging_.pf_cur_seq_len, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                                         pf_stg.pf_len, sizeof(int32_t), hipMemcpyHostToDevice, st);
                 }
                 MtpForwardArgs dargs{};
                 dargs.num_reqs                = 1;
@@ -1875,11 +1843,11 @@ struct SybilaEngine::SchedulerImpl {
                     static_cast<const uint8_t*>(ar.prefill_prev_h) +
                     static_cast<size_t>(sl.slot_id) * static_cast<size_t>(state_dim) * sizeof(uint16_t);
                 if (kv_start_pos > 0) {
-                    (void)hipMemcpyAsync(ar.mtp_ext_ids, staging_.pf_ids,
+                    (void)hipMemcpyAsync(ar.mtp_ext_ids, pf_stg.ids,
                                          sizeof(int32_t), hipMemcpyHostToDevice, st);
-                    (void)hipMemcpyAsync(ar.mtp_ext_pos, staging_.pf_bridge_pos,
+                    (void)hipMemcpyAsync(ar.mtp_ext_pos, pf_stg.bridge_pos,
                                          sizeof(int64_t), hipMemcpyHostToDevice, st);
-                    (void)hipMemcpyAsync(ar.mtp_ext_kv_slots, staging_.pf_bridge_kv,
+                    (void)hipMemcpyAsync(ar.mtp_ext_kv_slots, pf_stg.bridge_kv,
                                          sizeof(int64_t), hipMemcpyHostToDevice, st);
                     if (use_mm_chunk) {
                         (void)hipMemcpyAsync(ar.vis_map, sl.mm.vis_map.data() + src_off,
@@ -1910,7 +1878,7 @@ struct SybilaEngine::SchedulerImpl {
                 }
                 if (clen > 1) {
                     const int mtp_cnt = clen - 1;
-                    (void)hipMemcpyAsync(ar.mtp_ext_ids, staging_.pf_ids + 1,
+                    (void)hipMemcpyAsync(ar.mtp_ext_ids, pf_stg.ids + 1,
                                          static_cast<size_t>(mtp_cnt) * sizeof(int32_t),
                                          hipMemcpyHostToDevice, st);
                     if (use_mm_chunk) {
@@ -1955,8 +1923,8 @@ struct SybilaEngine::SchedulerImpl {
         };
 
         if (eng.arch_->needs_host_step_prep()) {
-            eng.arch_->prepare_host_step(eng.ctx_, staging_.pf_ids,
-                                         staging_.pf_pos, staging_.pf_treq, clen, /*use_dec_streams=*/false);
+            eng.arch_->prepare_host_step(eng.ctx_, pf_stg.ids,
+                                         pf_stg.pos, pf_stg.treq, clen, /*use_dec_streams=*/false);
         }
 
         const bool run_lm_this_chunk = want_prompt_lp || is_last;
@@ -1994,8 +1962,12 @@ struct SybilaEngine::SchedulerImpl {
                 run_pf_last_stage_tail(rank);
 
                 (void)hipMemcpyAsync(eng.arch_->committed_slot_dev(rank) + sl.slot_id,
-                                     staging_.pf_next_cslot, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                                     pf_stg.cslot, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                if (eng.ctx_.pf_staging.done_ev[stg_idx][rank]) {
+                    (void)hipEventRecord(eng.ctx_.pf_staging.done_ev[stg_idx][rank], st);
+                }
             });
+            eng.ctx_.mark_prefill_stage_submitted(stg_idx);
         } else {
             eng.ctx_.parallel_for_ranks(upload_pf_meta);
             for (int s = 0; s < eng.ctx_.pp_size; ++s) {
@@ -2029,12 +2001,16 @@ struct SybilaEngine::SchedulerImpl {
 
                     if (is_last_st) run_pf_last_stage_tail(rank);
                     (void)hipMemcpyAsync(eng.arch_->committed_slot_dev(rank) + sl.slot_id,
-                                         staging_.pf_next_cslot, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                                         pf_stg.cslot, sizeof(int32_t), hipMemcpyHostToDevice, st);
+                    if (eng.ctx_.pf_staging.done_ev[stg_idx][rank]) {
+                        (void)hipEventRecord(eng.ctx_.pf_staging.done_ev[stg_idx][rank], st);
+                    }
                 });
                 if (!is_last_st) {
                     (void)eng.ctx_.handoff_stage_activation(s, s + 1, clen, false, false);
                 }
             }
+            eng.ctx_.mark_prefill_stage_submitted(stg_idx);
         }
         sl.committed_slot = next_cslot;
         if (is_last && need_full_logits) sl.rng_step += 1ULL;
@@ -2089,11 +2065,17 @@ struct SybilaEngine::SchedulerImpl {
         }
 
         if (!is_last) {
-            readback_prompt_lp();
-            eng.ctx_.parallel_for_ranks([&](int rank) {
-                (void)hipStreamSynchronize(eng.ctx_.main_streams[rank]);
-            });
-            main_stream_dirty_ = false;
+            if (want_prompt_lp) {
+                readback_prompt_lp();
+                eng.ctx_.parallel_for_ranks([&](int rank) {
+                    (void)hipStreamSynchronize(eng.ctx_.main_streams[rank]);
+                });
+                eng.ctx_.reset_prefill_stage_in_flight();
+                main_stream_dirty_ = false;
+            } else {
+                // Async double-buffered chunk pipelining: zero CPU-GPU stall between chunks!
+                main_stream_dirty_ = true;
+            }
             return;
         }
 
@@ -2128,6 +2110,7 @@ struct SybilaEngine::SchedulerImpl {
         eng.ctx_.parallel_for_ranks([&](int rank) {
             (void)hipStreamSynchronize(eng.ctx_.main_streams[rank]);
         });
+        eng.ctx_.reset_prefill_stage_in_flight();
         const int32_t tok0  = *staging_.pf_tok0;
         const float tok0_lp = *staging_.pf_tok0_lp;
 
@@ -3390,6 +3373,24 @@ struct SybilaEngine::SchedulerImpl {
                     if (dec_ms > 0.0) eng.mixed_planner_.observe_pure_decode_step(dec_ms);
                 }
             }
+        }
+
+        // Drain any in-flight async prefill/decode work before aborting active slots on hard shutdown!
+        bool any_active_on_exit = false;
+        for (const auto& sl : slots) {
+            if (sl.state != SlotState::kFree) {
+                any_active_on_exit = true;
+                break;
+            }
+        }
+        if (any_active_on_exit) {
+            eng.ctx_.parallel_for_ranks([&](int rank) {
+                if (eng.ctx_.main_streams[rank]) (void)hipStreamSynchronize(eng.ctx_.main_streams[rank]);
+                if (eng.ctx_.track_a_streams_ready && eng.ctx_.main_dec_streams[rank]) {
+                    (void)hipStreamSynchronize(eng.ctx_.main_dec_streams[rank]);
+                }
+            });
+            eng.ctx_.reset_prefill_stage_in_flight();
         }
 
         // Abort any in-flight active slots cleanly on hard shutdown so waiting futures NEVER throw broken_promise!

@@ -279,13 +279,10 @@ private:
         float*   attn_split_m        = nullptr;
         float*   attn_split_l        = nullptr;
         float*   attn_split_o        = nullptr;
+        size_t   attn_split_slots    = 0;
 
         void*    qsa_qk              = nullptr;
-        void*    qsa_q_norm          = nullptr;
-        void*    qsa_k_tile          = nullptr;
         float*   qsa_scores_f32      = nullptr;
-        float*   qsa_top_val         = nullptr;
-        int32_t* qsa_top_idx         = nullptr;
         int32_t* qsa_topk            = nullptr;
 
         void*    ple_emb             = nullptr;
@@ -325,9 +322,7 @@ private:
                        void* k_raw_ring, void* k_comp_paged,
                        const int64_t* pos_dev, const int64_t* mrope_pos_3d_dev,
                        const int64_t* rope_delta_dev, const int32_t* req_dev,
-                       int num_reqs, int num_tokens, int max_ctx_len,
-                       int single_prefill_req_slot,
-                       bool update_qsa, bool need_qsa, hipStream_t s);
+                       int num_tokens, bool update_qsa, bool need_qsa, hipStream_t s);
     void run_moe_sublayer(GpuContext& ctx, int rank, const MoeWeights& moe,
                           int num_tokens, bool overlap_shared,
                           int ev_slot, hipStream_t s, hipStream_t aux,

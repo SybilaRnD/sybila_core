@@ -166,9 +166,19 @@ struct MoePlanBuffers {
     float*         moe_out_f32;
 };
 
+// Returns true when the active kernel backend supports tile_m=64 grouped MoE planning
+// and execution (all CDNA / gfx9xx tiers; generic and rdna clamp grouped tiles to <= 32).
+inline bool moe_backend_supports_tile_m64() noexcept {
+    const char* backend = sybila_kernel_active_backend();
+    return (backend != nullptr &&
+            std::strcmp(backend, "generic") != 0 &&
+            std::strcmp(backend, "rdna") != 0);
+}
+
 // Unified 4-way EP/TP MoE dispatch (EP small-M, EP grouped, TP small-M, TP grouped).
 // Preserves exact kernel launch sequences: tile_m=0 filter-only for EP small-M,
-// hipMemsetAsync(moe_out_f32, 0) + tile_m=32 grouped planning for grouped paths.
+// hipMemsetAsync(moe_out_f32, 0) + adaptive tile_m=(num_tokens>=512 ? 64 : 32) grouped
+// planning on CDNA backends (strictly fewer tiles than the MT=(T*K+31)/32+E arena bound).
 template <int SmallMCutoff, typename SmallMFn, typename GroupedFn>
 inline void dispatch_moe_ep_or_tp(const MoePlanBuffers& buf,
                                   bool ep_active,
@@ -190,6 +200,7 @@ inline void dispatch_moe_ep_or_tp(const MoePlanBuffers& buf,
                 /*tile_m=*/0, stream);
             run_small_m(buf.ep_local_topk_ids);
         } else {
+            const int tile_m = (num_tokens >= 512 && moe_backend_supports_tile_m64()) ? 64 : 32;
             (void)hipMemsetAsync(
                 buf.moe_out_f32, 0,
                 static_cast<size_t>(num_tokens) * static_cast<size_t>(hidden_size) * sizeof(float),
@@ -200,13 +211,14 @@ inline void dispatch_moe_ep_or_tp(const MoePlanBuffers& buf,
                 buf.ep_local_topk_ids,
                 buf.exp_cnt, buf.exp_off, buf.sorted,
                 buf.tile_exp, buf.tile_st, buf.tile_cnt, buf.num_tiles,
-                /*tile_m=*/32, stream);
-            const int max_tiles = (num_tokens * top_k + 31) / 32 + er.count;
+                tile_m, stream);
+            const int max_tiles = (num_tokens * top_k + tile_m - 1) / tile_m + er.count;
             run_grouped(max_tiles);
         }
     } else if (num_tokens <= SmallMCutoff) {
         run_small_m(buf.topk_ids);
     } else {
+        const int tile_m = (num_tokens >= 512 && moe_backend_supports_tile_m64()) ? 64 : 32;
         (void)hipMemsetAsync(
             buf.moe_out_f32, 0,
             static_cast<size_t>(num_tokens) * static_cast<size_t>(hidden_size) * sizeof(float),
@@ -215,8 +227,8 @@ inline void dispatch_moe_ep_or_tp(const MoePlanBuffers& buf,
             buf.topk_ids, num_tokens, top_k, num_experts_total,
             buf.exp_cnt, buf.exp_off, buf.sorted,
             buf.tile_exp, buf.tile_st, buf.tile_cnt, buf.num_tiles,
-            /*tile_m=*/32, stream);
-        const int max_tiles = (num_tokens * top_k + 31) / 32 + num_experts_total;
+            tile_m, stream);
+        const int max_tiles = (num_tokens * top_k + tile_m - 1) / tile_m + num_experts_total;
         run_grouped(max_tiles);
     }
 }

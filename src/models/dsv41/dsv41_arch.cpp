@@ -2253,6 +2253,25 @@ bool Dsv41Arch::alloc_state_pools(GpuContext& ctx,
                                  hipMemcpyHostToDevice, ctx.main_streams[rank]);
             (void)hipStreamSynchronize(ctx.main_streams[rank]);
         }
+
+        // Pre-warm per-device MLA multi-CTA split-K radix scratch BEFORE hipGraph capture!
+        // P.req_seq_lens[0] == 0 so this is a ~10 us no-op kernel that initializes the
+        // immortal lazy scratch buffer on every GPU rank before any graph capture begins.
+        {
+            const auto& sc = scratch_[static_cast<size_t>(rank)];
+            if (ar.indexer_scratch != nullptr &&
+                ar.indexer_scratch_bytes >= 32768ULL * sizeof(float) &&
+                P.max_reqs > 0 && P.max_blocks_per_req > 0 &&
+                sc.topk_ragged != nullptr && sc.topk_indptr != nullptr && sc.topk_lens != nullptr) {
+                sybila_mla_topk_512_decode_and_pack(
+                    static_cast<const float*>(ar.indexer_scratch),
+                    P.req_seq_lens, nullptr, P.committed_slot, P.block_table,
+                    sc.topk_ragged, sc.topk_indptr, sc.topk_lens,
+                    /*stride0=*/32768, P.max_blocks_per_req, kCompR1BlockSize,
+                    /*num_rows=*/1, /*next_n=*/1, ctx.main_streams[rank]);
+                (void)hipStreamSynchronize(ctx.main_streams[rank]);
+            }
+        }
     });
 
     if (!ok.load()) {
@@ -3362,9 +3381,12 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
     // Per-step dedup caches across the 8 index-source layers {2,8,14,20,24,28,32,36}:
     //   - P.batch_block_table only depends on (P.block_table, ar.step_req_slots, copy_cols) -> 1 gather vs 8!
     //   - dense_topk_pack only depends on (cur_positions, cur_tok_req_slot, P.block_table, comp_bs, ratio) -> 2 vs 8!
-    int gathered_bt_cols       = 0;
-    int dense_topk_valid_ratio = 0;
-    int dense_topk_valid_bs    = 0;
+    //   - topk_indptr in chunked prefill only depends on (cur_positions, ratio, tok_off) -> 0 syncs & <=2 builds vs 8!
+    int gathered_bt_cols          = 0;
+    int dense_topk_valid_ratio    = 0;
+    int dense_topk_valid_bs       = 0;
+    int topk_indptr_valid_ratio   = 0;
+    int topk_indptr_valid_tok_off = -1;
 
     // 2. Stage-Owned Target Transformer Layers [range.start .. range.end)
     for (int l = range.start; l < range.end; ++l) {
@@ -3470,10 +3492,12 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
             cur_positions    = ar.step_positions    + tok_off;
             cur_tok_req_slot = ar.step_tok_req_slot + tok_off;
             if (cur_vis_map) cur_vis_map += tok_off;
-            T_cur                  = kSwaWindow;
-            trimmed_at_l20         = true;
-            dense_topk_valid_ratio = 0;
-            dense_topk_valid_bs    = 0;
+            T_cur                     = kSwaWindow;
+            trimmed_at_l20            = true;
+            dense_topk_valid_ratio    = 0;
+            dense_topk_valid_bs       = 0;
+            topk_indptr_valid_ratio   = 0;
+            topk_indptr_valid_tok_off = -1;
 
             // Rebuild ragged indices for the trimmed 128 tokens inside L20's already-populated full pref_swa_kv!
             sybila_mla_swa_ring_meta(
@@ -3526,8 +3550,10 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                         sc.topk_ragged, sc.topk_indptr, sc.topk_lens,
                         cur_positions, nullptr, cur_tok_req_slot, P.block_table,
                         P.max_blocks_per_req, comp_bs, ratio, T_cur, kSparseTopK, stream);
-                    dense_topk_valid_ratio = ratio;
-                    dense_topk_valid_bs    = comp_bs;
+                    dense_topk_valid_ratio    = ratio;
+                    dense_topk_valid_bs       = comp_bs;
+                    topk_indptr_valid_ratio   = ratio;
+                    topk_indptr_valid_tok_off = tok_off;
                 }
             } else {
                 dense_topk_valid_ratio = 0;
@@ -3599,12 +3625,51 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                         gathered_bt_cols = copy_cols;
                     }
                     run_idx_window(0, T_cur, eff_nn, P.batch_block_table, sc.topk_ragged, sc.topk_indptr);
+                    topk_indptr_valid_ratio   = 0;
+                    topk_indptr_valid_tok_off = -1;
                 } else {
                     // Eager prefill (single request at args.single_prefill_req_slot): chunk cleanly to fit 32 MiB!
                     const int32_t* req_bt = P.block_table +
                         static_cast<size_t>(args.single_prefill_req_slot) * static_cast<size_t>(P.max_blocks_per_req);
                     if (max_rows_fit >= T_cur) {
                         run_idx_window(0, T_cur, T_cur, req_bt, sc.topk_ragged, sc.topk_indptr);
+                        if (args.prefill_mode != 0) {
+                            topk_indptr_valid_ratio   = ratio;
+                            topk_indptr_valid_tok_off = tok_off;
+                        }
+                    } else if (args.prefill_mode != 0 && args.max_ctx_len >= T) {
+                        // Zero-sync deterministic prefill chunking: in single-request prefill,
+                        // cur_positions[i] == pf_start_pos + i (strictly contiguous, including after
+                        // is_l20_cut where tok_off == T - 128), so comp_row_lens[i] == (pos_i + 1) / ratio
+                        // and topk_lens[i] == min(comp_row_lens[i], 512) are 100% deterministic!
+                        // Compute sc.topk_indptr once per (ratio, tok_off) purely on GPU (ZERO D2H, ZERO sync!).
+                        const int64_t pf_start_pos = static_cast<int64_t>(args.max_ctx_len) -
+                                                     static_cast<int64_t>(T) +
+                                                     static_cast<int64_t>(tok_off);
+                        if (topk_indptr_valid_ratio != ratio || topk_indptr_valid_tok_off != tok_off) {
+                            sybila_mla_dense_topk_pack(
+                                sc.topk_ragged, sc.topk_indptr, sc.topk_lens,
+                                cur_positions, nullptr, cur_tok_req_slot, P.block_table,
+                                P.max_blocks_per_req, comp_bs, ratio, T_cur, kSparseTopK, stream);
+                            topk_indptr_valid_ratio   = ratio;
+                            topk_indptr_valid_tok_off = tok_off;
+                        }
+                        int32_t running_off = 0;
+                        for (int q0 = 0; q0 < T_cur; q0 += max_rows_fit) {
+                            const int qc = std::min(max_rows_fit, T_cur - q0);
+                            run_idx_window(q0, qc, qc, req_bt, sc.topk_ragged + running_off, sc.chunk_indptr);
+                            if (pf_start_pos + static_cast<int64_t>(q0) >= static_cast<int64_t>(kSparseTopK) * ratio) {
+                                running_off += qc * kSparseTopK;
+                            } else {
+                                for (int i = 0; i < qc; ++i) {
+                                    const int64_t p  = pf_start_pos + static_cast<int64_t>(q0 + i);
+                                    const int32_t cl = (ratio == 2)
+                                        ? static_cast<int32_t>((p + 1LL) >> 1)
+                                        : static_cast<int32_t>(p + 1LL);
+                                    running_off += (cl < kSparseTopK) ? cl : kSparseTopK;
+                                }
+                            }
+                        }
                     } else {
                         std::vector<int32_t> h_indptr(static_cast<size_t>(T_cur + 1), 0);
                         std::vector<int32_t> h_cptr;
@@ -3626,6 +3691,8 @@ void Dsv41Arch::forward_target_rank(GpuContext& ctx, int rank, const TargetForwa
                                              h_indptr.size() * sizeof(int32_t),
                                              hipMemcpyHostToDevice, stream);
                         (void)hipStreamSynchronize(stream);
+                        topk_indptr_valid_ratio   = 0;
+                        topk_indptr_valid_tok_off = -1;
                     }
                 }
             }

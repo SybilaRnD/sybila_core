@@ -19,8 +19,12 @@
 
 #include "sybila/ops.h"
 #include "kernels/api/kernel_ops.hpp"
+#include "kernels/arch/gfx90a/hip/gfx90a_hsaco_cache.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 #include <hip/hip_runtime.h>
@@ -1813,6 +1817,266 @@ void sybila_dspark_markov_step(
     else if (num_reqs == 2) launch_markov(std::integral_constant<int, 2>{});
     else if (num_reqs <= 4) launch_markov(std::integral_constant<int, 4>{});
     else                    launch_markov(std::integral_constant<int, 8>{});
+}
+
+// ============================================================================
+// Wave C4 Long-Context MLA Hand-Assembled AMDGCN `.hsaco` Dispatch
+//   1. `dsv41_c4_mla_idx_logits_t1_kp` (T=1 4-wave zero-barrier FP16 MFMA)
+//   2. `dsv41_c4_mla_mask_cand_kp`     (Multi-CTA 4-wave 16 KiB bitset mask)
+// ============================================================================
+namespace detail {
+
+inline bool is_ptr_aligned_c4(const void* p, uintptr_t align) noexcept {
+    return (p != nullptr) && ((reinterpret_cast<uintptr_t>(p) & (align - 1u)) == 0u);
+}
+
+inline bool is_ptr_aligned_or_null_c4(const void* p, uintptr_t align) noexcept {
+    return (p == nullptr) || ((reinterpret_cast<uintptr_t>(p) & (align - 1u)) == 0u);
+}
+
+inline int32_t get_gfx90a_cu_count_c4(int dev) noexcept {
+    if (dev < 0 || dev >= 64) return 104;
+    static std::atomic<int32_t> s_cu[64];
+    int32_t c = s_cu[dev].load(std::memory_order_relaxed);
+    if (c <= 0) {
+        int attr = 0;
+        if (hipDeviceGetAttribute(&attr, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess && attr > 0) {
+            c = static_cast<int32_t>(attr);
+        } else {
+            (void)hipGetLastError();
+            c = 104;
+        }
+        s_cu[dev].store(c, std::memory_order_relaxed);
+    }
+    return c;
+}
+
+struct __attribute__((packed)) Dsv41C4MlaIdxLogitsT1Args {
+    uint64_t q_fp8;        // 0x00: const u8*  [32, 128]
+    uint64_t kv_val;       // 0x08: const u8*  [num_blocks, 4096] (16B aligned)
+    uint64_t kv_sc;        // 0x10: const f32* [num_blocks, 32]
+    uint64_t weights;      // 0x18: const f32* [32]
+    uint64_t ctx_lens;     // 0x20: const i32* [1]
+    uint64_t block_tables; // 0x28: const i32* [max_blocks]
+    uint64_t out_logits;   // 0x30: f32*       [>= cap_len]
+    uint64_t oob_flag;     // 0x38: i32*       [1], nullable
+    int32_t  cap_len;      // 0x40: min(max_model_len, max_blocks * 32)
+    int32_t  num_blocks;   // 0x44: > 0
+    int32_t  step_subs;    // 0x48: grid_x * 4
+    uint32_t _pad = 0u;    // 0x4C: pad to 80 B
+};
+static_assert(sizeof(Dsv41C4MlaIdxLogitsT1Args) == 80u, "Dsv41C4MlaIdxLogitsT1Args must be 80 bytes");
+static_assert(offsetof(Dsv41C4MlaIdxLogitsT1Args, q_fp8)        == 0x00u, "q_fp8 offset mismatch");
+static_assert(offsetof(Dsv41C4MlaIdxLogitsT1Args, kv_val)       == 0x08u, "kv_val offset mismatch");
+static_assert(offsetof(Dsv41C4MlaIdxLogitsT1Args, kv_sc)        == 0x10u, "kv_sc offset mismatch");
+static_assert(offsetof(Dsv41C4MlaIdxLogitsT1Args, weights)      == 0x18u, "weights offset mismatch");
+static_assert(offsetof(Dsv41C4MlaIdxLogitsT1Args, ctx_lens)     == 0x20u, "ctx_lens offset mismatch");
+static_assert(offsetof(Dsv41C4MlaIdxLogitsT1Args, block_tables) == 0x28u, "block_tables offset mismatch");
+static_assert(offsetof(Dsv41C4MlaIdxLogitsT1Args, out_logits)   == 0x30u, "out_logits offset mismatch");
+static_assert(offsetof(Dsv41C4MlaIdxLogitsT1Args, oob_flag)     == 0x38u, "oob_flag offset mismatch");
+static_assert(offsetof(Dsv41C4MlaIdxLogitsT1Args, cap_len)      == 0x40u, "cap_len offset mismatch");
+static_assert(offsetof(Dsv41C4MlaIdxLogitsT1Args, num_blocks)   == 0x44u, "num_blocks offset mismatch");
+static_assert(offsetof(Dsv41C4MlaIdxLogitsT1Args, step_subs)    == 0x48u, "step_subs offset mismatch");
+
+struct __attribute__((packed)) Dsv41C4MlaMaskCandArgs {
+    uint64_t logits;      // 0x00: f32*       [num_rows, stride0] (16B aligned)
+    uint64_t seq_lens;    // 0x08: const i32* [num_rows]
+    uint64_t cand_blocks; // 0x10: const i32* [num_rows, topk_blocks]
+    int64_t  stride0;     // 0x18: elements/row (% 4 == 0)
+    int32_t  topk_blocks; // 0x20: 1..131072
+    int32_t  grid_y;      // 0x24: >= 1
+};
+static_assert(sizeof(Dsv41C4MlaMaskCandArgs) == 40u, "Dsv41C4MlaMaskCandArgs must be 40 bytes");
+static_assert(offsetof(Dsv41C4MlaMaskCandArgs, logits)      == 0x00u, "logits offset mismatch");
+static_assert(offsetof(Dsv41C4MlaMaskCandArgs, seq_lens)    == 0x08u, "seq_lens offset mismatch");
+static_assert(offsetof(Dsv41C4MlaMaskCandArgs, cand_blocks) == 0x10u, "cand_blocks offset mismatch");
+static_assert(offsetof(Dsv41C4MlaMaskCandArgs, stride0)     == 0x18u, "stride0 offset mismatch");
+static_assert(offsetof(Dsv41C4MlaMaskCandArgs, topk_blocks) == 0x20u, "topk_blocks offset mismatch");
+static_assert(offsetof(Dsv41C4MlaMaskCandArgs, grid_y)      == 0x24u, "grid_y offset mismatch");
+
+inline HsacoDeviceSlot& mla_idx_logits_t1_slot() noexcept {
+    static HsacoDeviceSlot s_slot;
+    return s_slot;
+}
+
+inline HsacoDeviceSlot& mla_mask_cand_slot() noexcept {
+    static HsacoDeviceSlot s_slot;
+    return s_slot;
+}
+
+} // namespace detail
+
+void sybila_mla_decode_indexer_logits(
+    const void* q_fp8,
+    const void* kv_val,
+    const void* kv_sc,
+    const void* weights,
+    const void* ctx_lens,
+    const void* block_tables,
+    void*       out_logits,
+    void*       oob_flag,
+    int64_t     stride_q_b,
+    int64_t     stride_q_n,
+    int64_t     stride_q_h,
+    int64_t     stride_kv_blk,
+    int64_t     stride_sc_blk,
+    int64_t     stride_bt_b,
+    int64_t     stride_out_row,
+    int32_t     rows,
+    int32_t     next_n,
+    int32_t     block_size,
+    int32_t     max_blocks,
+    int32_t     max_model_len,
+    int32_t     num_blocks,
+    int32_t     ctx_per_row,
+    hipStream_t stream
+) {
+    if (rows <= 0 || max_model_len <= 0 || max_blocks <= 0 || num_blocks <= 0) return;
+
+    const bool fast_ok =
+        (rows == 1) &&
+        (next_n == 1) &&
+        (block_size == 32) &&
+        (ctx_per_row == 1) &&
+        (stride_q_h == 128) &&
+        (stride_kv_blk == 4096) &&
+        (stride_sc_blk == 32) &&
+        detail::is_ptr_aligned_c4(q_fp8, 4u) &&
+        detail::is_ptr_aligned_c4(kv_val, 16u) &&
+        detail::is_ptr_aligned_c4(kv_sc, 4u) &&
+        detail::is_ptr_aligned_c4(weights, 4u) &&
+        detail::is_ptr_aligned_c4(ctx_lens, 4u) &&
+        detail::is_ptr_aligned_c4(block_tables, 4u) &&
+        detail::is_ptr_aligned_c4(out_logits, 4u) &&
+        detail::is_ptr_aligned_or_null_c4(oob_flag, 4u);
+
+    if (fast_ok) {
+        int dev = -1;
+        hipFunction_t fn = get_cached_hsaco_fn(
+            detail::mla_idx_logits_t1_slot(),
+            "dsv41_c4_mla_idx_logits_t1_kp",
+            stream,
+            &dev);
+
+        if (fn != nullptr && dev >= 0) {
+            const int64_t cap_len64 = std::min<int64_t>(
+                static_cast<int64_t>(max_model_len),
+                static_cast<int64_t>(max_blocks) * 32LL);
+            if (cap_len64 <= 0) return;
+
+            const int32_t cap_len   = static_cast<int32_t>(cap_len64);
+            const int64_t max_subs  = (cap_len64 + 15LL) >> 4;
+            const int64_t max_ctas  = (max_subs + 3LL) >> 2;
+            const int32_t cu        = detail::get_gfx90a_cu_count_c4(dev);
+            const int32_t max_grid  = std::min<int32_t>(cu * 4, 65535);
+            const int32_t grid_x    = static_cast<int32_t>(
+                std::clamp<int64_t>(max_ctas, 1LL, static_cast<int64_t>(max_grid)));
+
+            detail::Dsv41C4MlaIdxLogitsT1Args args{};
+            args.q_fp8        = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q_fp8));
+            args.kv_val       = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kv_val));
+            args.kv_sc        = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kv_sc));
+            args.weights      = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(weights));
+            args.ctx_lens     = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx_lens));
+            args.block_tables = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(block_tables));
+            args.out_logits   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out_logits));
+            args.oob_flag     = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(oob_flag));
+            args.cap_len      = cap_len;
+            args.num_blocks   = num_blocks;
+            args.step_subs    = grid_x * 4;
+            args._pad         = 0u;
+
+            if (sybila::hsaco::HsacoRegistry::launch(
+                    fn, static_cast<uint32_t>(grid_x), 1u, 1u, 256u, 1u, 1u, 0u, stream, args) == hipSuccess) {
+                return;
+            }
+            (void)hipGetLastError();
+        }
+    }
+
+#ifdef SYBILA_ENABLE_ARCH_CDNA
+    cdna::sybila_mla_decode_indexer_logits(
+        q_fp8, kv_val, kv_sc, weights, ctx_lens, block_tables, out_logits, oob_flag,
+        stride_q_b, stride_q_n, stride_q_h, stride_kv_blk, stride_sc_blk,
+        stride_bt_b, stride_out_row, rows, next_n, block_size,
+        max_blocks, max_model_len, num_blocks, ctx_per_row, stream);
+#else
+    generic::sybila_mla_decode_indexer_logits(
+        q_fp8, kv_val, kv_sc, weights, ctx_lens, block_tables, out_logits, oob_flag,
+        stride_q_b, stride_q_n, stride_q_h, stride_kv_blk, stride_sc_blk,
+        stride_bt_b, stride_out_row, rows, next_n, block_size,
+        max_blocks, max_model_len, num_blocks, ctx_per_row, stream);
+#endif
+}
+
+void sybila_mla_mask_logits_candidates(
+    float*         logits,
+    const int32_t* seq_lens,
+    const int32_t* cand_blocks,
+    int64_t        num_rows,
+    int64_t        stride0,
+    int32_t        block_size,
+    int32_t        topk_blocks,
+    hipStream_t    stream
+) {
+    if (num_rows <= 0 || topk_blocks <= 0 || block_size <= 0 ||
+        logits == nullptr || seq_lens == nullptr || cand_blocks == nullptr) {
+        return;
+    }
+
+    const bool fast_ok =
+        (block_size == 8) &&
+        (num_rows <= 65535LL) &&
+        (stride0 > 0LL) &&
+        ((stride0 & 3LL) == 0LL) &&
+        (topk_blocks <= 131072) &&
+        detail::is_ptr_aligned_c4(logits, 16u) &&
+        detail::is_ptr_aligned_c4(seq_lens, 4u) &&
+        detail::is_ptr_aligned_c4(cand_blocks, 4u);
+
+    if (fast_ok) {
+        int dev = -1;
+        hipFunction_t fn = get_cached_hsaco_fn(
+            detail::mla_mask_cand_slot(),
+            "dsv41_c4_mla_mask_cand_kp",
+            stream,
+            &dev);
+
+        if (fn != nullptr && dev >= 0) {
+            constexpr int64_t kMaxBitBlocks = 131072LL;
+            const int64_t max_blocks_row = std::min<int64_t>(((stride0 - 1LL) >> 3) + 1LL, kMaxBitBlocks);
+            const int64_t max_words      = (max_blocks_row + 31LL) >> 5;
+            const int64_t max_word_ctas  = std::max<int64_t>(1LL, (max_words + 3LL) >> 2);
+            const int32_t cu             = detail::get_gfx90a_cu_count_c4(dev);
+            const int64_t target_gy      = std::max<int64_t>(
+                1LL, (static_cast<int64_t>(cu) * 2LL + num_rows - 1LL) / num_rows);
+            const int32_t grid_y         = static_cast<int32_t>(
+                std::clamp<int64_t>(target_gy, 1LL, std::min<int64_t>(max_word_ctas, 65535LL)));
+
+            detail::Dsv41C4MlaMaskCandArgs args{};
+            args.logits      = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(logits));
+            args.seq_lens    = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(seq_lens));
+            args.cand_blocks = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cand_blocks));
+            args.stride0     = stride0;
+            args.topk_blocks = topk_blocks;
+            args.grid_y      = grid_y;
+
+            if (sybila::hsaco::HsacoRegistry::launch(
+                    fn, static_cast<uint32_t>(num_rows), static_cast<uint32_t>(grid_y), 1u,
+                    256u, 1u, 1u, 0u, stream, args) == hipSuccess) {
+                return;
+            }
+            (void)hipGetLastError();
+        }
+    }
+
+#ifdef SYBILA_ENABLE_ARCH_CDNA
+    cdna::sybila_mla_mask_logits_candidates(
+        logits, seq_lens, cand_blocks, num_rows, stride0, block_size, topk_blocks, stream);
+#else
+    generic::sybila_mla_mask_logits_candidates(
+        logits, seq_lens, cand_blocks, num_rows, stride0, block_size, topk_blocks, stream);
+#endif
 }
 
 } // namespace sybila::kernels::gfx90a

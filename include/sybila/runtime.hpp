@@ -247,6 +247,55 @@ struct CommonScratchArena {
 };
 
 // ============================================================================
+// Double-Buffered Pinned Host Staging Ring for Async Chunked Prefill
+// (2 slots allocated via hipHostMalloc in GpuContext::init, freed in shutdown;
+//  per-slot hipEvent_t synced ONLY on wrap-around -> 0 CPU-GPU bubbles & 0 heap allocs!)
+// ============================================================================
+
+struct PrefillStageSlot {
+    int32_t* ids         = nullptr; // [capacity] token IDs
+    int64_t* pos         = nullptr; // [capacity] token positions
+    int64_t* kv_slots    = nullptr; // [capacity] physical KV slots
+    int32_t* treq        = nullptr; // [capacity] per-token req_slot
+    int64_t* deltas      = nullptr; // [capacity] per-token M-RoPE/QSA delta
+    int32_t* lora        = nullptr; // [capacity] per-token LoRA slot
+    int32_t* req_slot    = nullptr; // [1]
+    int32_t* q_start_loc = nullptr; // [2]
+    int32_t* cslot       = nullptr; // [1]
+    int64_t* bridge_pos  = nullptr; // [1]
+    int64_t* bridge_kv   = nullptr; // [1]
+    int32_t* pf_len      = nullptr; // [1]
+};
+
+struct PrefillStagingRing {
+    static constexpr int kNumSlots = 2;
+
+    void*                raw_pinned               = nullptr;
+    std::vector<uint8_t> fallback_mem;
+    bool                 is_pinned                = false;
+    int                  capacity                 = 0;
+    int                  next_slot                = 0;
+    int32_t*             tok0                     = nullptr; // [1] pinned D2H scalar for first token
+    bool                 in_flight[kNumSlots]     = {};
+    PrefillStageSlot     slots[kNumSlots]         = {};
+    hipEvent_t           done_ev[kNumSlots][kMaxTp] = {};
+};
+
+// Pinned host mirror for incremental dirty-row async KV block-table uploads
+struct PinnedBlockTableStaging {
+    int32_t*             pinned_table       = nullptr; // [max_reqs * max_blocks_per_req]
+    std::vector<int32_t> fallback_table;               // fallback only if hipHostMalloc fails
+    bool                 is_pinned          = false;
+    int                  max_reqs           = 0;
+    int                  max_blocks_per_req = 0;
+    bool                 full_sync_needed   = true;
+    bool                 ev_recorded        = false;
+    hipEvent_t           upload_ev[kMaxTp]  = {};
+    std::vector<int>     last_ev_lo;                   // [max_reqs] in-flight pinned read range lo
+    std::vector<int>     last_ev_hi;                   // [max_reqs] in-flight pinned read range hi
+};
+
+// ============================================================================
 // 1-Process Multi-Topology (TP1/2/4/8) UVA P2P GPU Runtime Context
 // ============================================================================
 
@@ -287,6 +336,8 @@ struct GpuContext {
     SybilaXgmiPeers    xgmi_peers[kMaxTp]; // per-stage independent tp_size-wide xGMI peer tables!
     SybilaLogitsPeers  logits_peers = {};  // last-stage tp_size-wide UVA logits peer table!
     CommonScratchArena arena[kMaxTp];
+    PrefillStagingRing      pf_staging;
+    PinnedBlockTableStaging bt_staging;
     LayerDumpConfig    dump_cfg;
 
     GpuContext();
@@ -323,6 +374,15 @@ struct GpuContext {
     // Idempotent: called automatically in init()/shutdown() and by SybilaEngine::sleep()/wake_up().
     bool alloc_root_staging_buffers();
     void free_root_staging_buffers();
+
+    // Double-buffered pinned prefill staging ring acquisition / tracking
+    int  acquire_prefill_stage_slot();
+    void mark_prefill_stage_submitted(int slot) noexcept;
+    void reset_prefill_stage_in_flight() noexcept;
+
+    // Pinned host mirror for dirty-row async KV block-table uploads
+    bool init_block_table_staging(int max_reqs, int max_blocks_per_req);
+    void free_block_table_staging();
 
     void parallel_for_ranks(const std::function<void(int rank)>& fn);
     void parallel_for_stage(int stage, const std::function<void(int rank)>& fn);

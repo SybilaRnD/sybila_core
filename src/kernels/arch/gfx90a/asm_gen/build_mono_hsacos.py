@@ -3392,8 +3392,13 @@ def collect_all_mono_kernels() -> list[tuple]:
     specs.extend(collect_dsv41_fused_c3_specs())
     specs.extend(collect_q4_nc_decode_c3_specs())
 
-    assert len(specs) == 149, (
-        f"Expected 149 gfx90a AMDGCN kernels (44 v20 + 50 v21 + 24 v22 + 6 prefill MoE + 16 Wave C2 + 9 Wave C3), got {len(specs)}"
+    # 13. Wave C4 Long-Context MLA Indexer Logits T=1 & Multi-CTA Candidate Masking (2)
+    from emit_dsv41_mla_c4 import collect_dsv41_mla_c4_specs
+
+    specs.extend(collect_dsv41_mla_c4_specs())
+
+    assert len(specs) == 151, (
+        f"Expected 151 gfx90a AMDGCN kernels (44 v20 + 50 v21 + 24 v22 + 6 prefill MoE + 16 Wave C2 + 9 Wave C3 + 2 Wave C4), got {len(specs)}"
     )
     return specs
 

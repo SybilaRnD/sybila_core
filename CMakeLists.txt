@@ -261,6 +261,7 @@ if(HIPCC_EXECUTABLE AND EXISTS "${SYBILA_EARLY_ENV_SRC}" AND _generic_present)
         -fPIC
         -fno-fast-math
         -D__HIP_PLATFORM_AMD__
+        ${SYBILA_ARCH_DEFINES}
         -I${CMAKE_CURRENT_SOURCE_DIR}/include
         -I${CMAKE_CURRENT_SOURCE_DIR}/src
         -I${ROCM_INCLUDE_DIR}

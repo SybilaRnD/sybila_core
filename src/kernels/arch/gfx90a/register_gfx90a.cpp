@@ -30,6 +30,8 @@ void register_gfx90a_ops(OpTable& t) noexcept {
     SYBILA_BIND_OP(t, moe,  dsv41_router_topk_vl,                      gfx90a);
     SYBILA_BIND_OP(t, gemm, dsv41_reduce_splitk_wqa_qkv_norm_swa,      gfx90a);
     SYBILA_BIND_OP(t, gemm, dsv41_reduce_splitk_dspark_ctx_kv_3layer,  gfx90a);
+    SYBILA_BIND_OP(t, mla,  mla_decode_indexer_logits,                 gfx90a);
+    SYBILA_BIND_OP(t, mla,  mla_mask_logits_candidates,                gfx90a);
     SYBILA_BIND_OP(t, mla,  dspark_markov_step,                        gfx90a);
     SYBILA_BIND_OP(t, norm, mhc_prenorm_sinkhorn,                      gfx90a);
     SYBILA_BIND_OP(t, norm, hc_mix_down_inj,                           gfx90a);
