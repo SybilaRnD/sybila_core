@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Phase 4/5 Level-3 AMDGCN (gfx90a / CDNA2) Monolith HSACO Generator.
+"""Level-3 AMDGCN (gfx90a / CDNA2) Offline `.s` / `.hsaco` Generator (124 Kernels).
 
-100% self-contained Python 3 generator (ZERO external imports from `final`, `gem_work`,
-or `torch`) emitting ALL 44 Phase 4/5 Monolith `.hsaco` kernels with:
+100% self-contained offline Python 3 generator (ZERO external dependencies, ZERO Python
+at CMake build or runtime) emitting ALL 124 checked-in `gfx90a` AMDGCN kernels
+(44 v20 + 50 v21 + 24 v22 + 6 prefill MXFP4 MoE) with:
   - Strict IEEE-754 RNE (`float_denorm_mode_32 3`, `float_denorm_mode_16_64 3`)
   - Plain `-mcpu=gfx90a` (NO `:xnack-`, preserving ROCm 10 / LLVM 23 IPC stability)
   - AMDHSA COV6 dual-entry hardware kernarg preloading (`+0x000` s_load fallback +
-    `.p2align 8` `+0x100` preloaded body) across ALL 44 kernels:
+    `.p2align 8` `+0x100` preloaded body) across all 118 decode kernels, plus the 6
+    VGPR-direct prefill MXFP4 MoE kernels (`emit_moe_prefill.py`):
       1. Fused `wq_b + Q-RoPE` MXFP8 COV6 `_kp` (2):
          - `mxfp8v2_4096x1280_w4_g1_m8_qrope_kp`
          - `mxfp8v2_4096x1280_w4_g1_m16_qrope_kp`
@@ -52,11 +54,14 @@ or `torch`) emitting ALL 44 Phase 4/5 Monolith `.hsaco` kernels with:
 Usage:
   python3 asm_gen/build_mono_hsacos.py <out_dir>
   python3 asm_gen/build_mono_hsacos.py --dry-run [out_dir]
+  python3 asm_gen/build_mono_hsacos.py --emit-s <asm_dir>
+  python3 asm_gen/build_mono_hsacos.py --verify-dir <asm_dir>
 """
 
 from __future__ import annotations
 
 import concurrent.futures
+import difflib
 import os
 import re
 import shutil
@@ -262,7 +267,7 @@ def assemble_hsaco(
     mcpu: str = "gfx90a",
 ) -> str:
     o_path = out_hsaco + ".o"
-    with open(save_s, "w", encoding="utf-8") as f:
+    with open(save_s, "w", encoding="utf-8", newline="\n") as f:
         f.write(asm_src)
     subprocess.check_call(
         [
@@ -308,6 +313,7 @@ def verify_asm_source(
     max_vgpr_limit: int,
     max_agpr_limit: int,
     max_sgpr_limit: int,
+    require_cov6_kp: bool = True,
 ) -> tuple[int, int, int]:
     """Static verification of generated AMDGCN assembly.
 
@@ -317,14 +323,18 @@ def verify_asm_source(
     """
     assert '.amdgcn_target "amdgcn-amd-amdhsa--gfx90a"' in asm_src, f"{stem}: bad target"
     assert ":xnack-" not in asm_src, f"{stem}: forbidden :xnack- qualifier"
-    assert ".amdhsa_code_object_version 6" in asm_src, f"{stem}: missing COV6 directive"
+    if require_cov6_kp:
+        assert ".amdhsa_code_object_version 6" in asm_src, f"{stem}: missing COV6 directive"
     assert ".amdhsa_float_denorm_mode_32 3" in asm_src, f"{stem}: missing denorm_mode_32 3"
     assert ".amdhsa_float_denorm_mode_16_64 3" in asm_src, f"{stem}: missing denorm_mode_16_64 3"
     assert f".globl {stem}\n" in asm_src, f"{stem}: missing .globl"
     assert f".amdhsa_kernel {stem}\n" in asm_src, f"{stem}: missing .amdhsa_kernel"
     assert f".symbol: {stem}.kd\n" in asm_src, f"{stem}: missing .symbol"
     assert ".end_amdgpu_metadata" in asm_src, f"{stem}: missing metadata end"
-    assert ".p2align 8" in asm_src and ".Lkp_entry:" in asm_src, f"{stem}: missing dual-entry .Lkp_entry"
+    if require_cov6_kp:
+        assert ".p2align 8" in asm_src and ".Lkp_entry:" in asm_src, f"{stem}: missing dual-entry .Lkp_entry"
+    else:
+        assert ".p2align 8" in asm_src, f"{stem}: missing .p2align 8"
     assert f".amdhsa_kernarg_size {expected_kernarg_size}\n" in asm_src, (
         f"{stem}: kernarg_size != {expected_kernarg_size}"
     )
@@ -3027,12 +3037,12 @@ def emit_bf16_mfma_16x16x64_kp_asm(
 
 
 # ============================================================================
-# 6. Complete 44 Phase-4/5 Monolith Kernel Specifications & Parallel Builder
+# 6. Complete 124 gfx90a AMDGCN Kernel Specifications & Parallel Builder
 # ============================================================================
 
-def collect_all_mono_kernels() -> list[tuple[str, str, int, int, int, int]]:
-    """Generate and return all 44 Phase-4/5 Monolith kernels as:
-    `(stem, asm_src, expected_kernarg_size, max_vgpr_limit, max_agpr_limit, max_sgpr_limit)`.
+def collect_all_mono_kernels() -> list[tuple]:
+    """Generate and return all 124 gfx90a AMDGCN kernels as:
+    `(stem, asm_src, expected_kernarg_size, max_vgpr_limit, max_agpr_limit, max_sgpr_limit[, require_cov6_kp])`.
     """
     specs: list[tuple[str, str, int, int, int, int]] = []
 
@@ -3325,21 +3335,138 @@ def collect_all_mono_kernels() -> list[tuple[str, str, int, int, int, int]]:
                 stem, N=E, K=5120, waves_k=2, grid_sp=8, m_max=m_max, use_slc=True
             ), 32, 48, 4, 72))
 
-    assert len(specs) == 118, f"Expected 118 Monolith HSACOs (44 v20 + 50 v21 + 24 v22), got {len(specs)}"
+    # 10. Prefill MXFP4 MoE GEMM1 + GEMM2 AMDGCN kernels (6; 128 VGPR + 0 AGPR)
+    from emit_moe_prefill import emit_mxfp4_prefill_g1_asm, emit_mxfp4_prefill_g2_asm
+
+    for topk in (6, 3):
+        stem = f"mxfp4_g1_l2swiz_k{topk}"
+        specs.append((
+            stem,
+            emit_mxfp4_prefill_g1_asm(stem, topk=topk, swap_xy=True, wide_w9=False, decode="lut"),
+            80, 128, 0, 64, False,
+        ))
+        stem = f"mxfp4_g2_w8_l2swiz_k{topk}"
+        specs.append((
+            stem,
+            emit_mxfp4_prefill_g2_asm(
+                stem, n_waves=8, use_atomic=False, topk=topk, swap_xy=True, slc_store=False, decode="perm"
+            ),
+            80, 128, 0, 80, False,
+        ))
+        stem = f"mxfp4_g2_w8_atomic_k{topk}_w19"
+        specs.append((
+            stem,
+            emit_mxfp4_prefill_g2_asm(
+                stem, n_waves=8, use_atomic=True, topk=topk, swap_xy=True, slc_store=False, decode="perm"
+            ),
+            80, 128, 0, 80, False,
+        ))
+
+    assert len(specs) == 124, (
+        f"Expected 124 gfx90a AMDGCN kernels (44 v20 + 50 v21 + 24 v22 + 6 prefill MoE), got {len(specs)}"
+    )
     return specs
+
+
+def _unpack_spec(item: tuple) -> tuple[str, str, int, int, int, int, bool]:
+    if len(item) == 6:
+        stem, asm_src, ksz, max_v_lim, max_a_lim, max_s_lim = item
+        return stem, asm_src, ksz, max_v_lim, max_a_lim, max_s_lim, True
+    stem, asm_src, ksz, max_v_lim, max_a_lim, max_s_lim, require_cov6_kp = item
+    return stem, asm_src, ksz, max_v_lim, max_a_lim, max_s_lim, require_cov6_kp
+
+
+def verify_asm_dir(asm_dir: str) -> int:
+    """Verify 100% byte-for-byte parity between generated `.s` and checked-in `asm_dir/*.s`."""
+    if not os.path.isdir(asm_dir):
+        print(f"[build_mono_hsacos] FAIL: directory not found: {asm_dir}", file=sys.stderr)
+        return 1
+
+    specs = collect_all_mono_kernels()
+    expected_files: set[str] = set()
+    exact = 0
+    missing: list[str] = []
+    diffs: list[tuple[str, list[str]]] = []
+
+    for item in specs:
+        stem, asm_src, ksz, max_v_lim, max_a_lim, max_s_lim, require_cov6_kp = _unpack_spec(item)
+        verify_asm_source(
+            asm_src, stem, ksz, max_v_lim, max_a_lim, max_s_lim, require_cov6_kp=require_cov6_kp
+        )
+        fname = f"{stem}.s"
+        expected_files.add(fname)
+        repo_path = os.path.join(asm_dir, fname)
+        if not os.path.isfile(repo_path):
+            missing.append(fname)
+            continue
+        with open(repo_path, "rb") as f:
+            repo_bytes = f.read()
+        gen_bytes = asm_src.encode("utf-8")
+        if repo_bytes == gen_bytes:
+            exact += 1
+        else:
+            repo_text = repo_bytes.decode("utf-8", errors="replace")
+            diff_lines = list(
+                difflib.unified_diff(
+                    gen_bytes.decode("utf-8").splitlines(keepends=True),
+                    repo_text.splitlines(keepends=True),
+                    fromfile=f"generated/{fname}",
+                    tofile=f"checked_in/{fname}",
+                    n=2,
+                )
+            )
+            diffs.append((fname, diff_lines))
+
+    disk_files = {fn for fn in os.listdir(asm_dir) if fn.endswith(".s")}
+    extra = sorted(disk_files - expected_files)
+
+    if not missing and not extra and not diffs:
+        print(
+            f"[build_mono_hsacos] VERIFY PASS: {exact}/{len(specs)} `.s` files match 100% byte-for-byte "
+            f"(0 diff, 0 missing, 0 extra) in {asm_dir}",
+            flush=True,
+        )
+        return 0
+
+    print(
+        f"[build_mono_hsacos] VERIFY FAIL in {asm_dir}: "
+        f"exact={exact}/{len(specs)}, diff={len(diffs)}, missing={len(missing)}, extra={len(extra)}",
+        file=sys.stderr,
+    )
+    for fn in missing:
+        print(f"  MISSING in checked-in asm/: {fn}", file=sys.stderr)
+    for fn in extra:
+        print(f"  EXTRA (no generator in asm_gen/): {fn}", file=sys.stderr)
+    for fn, dlines in diffs:
+        print(f"  DIFF: {fn} ({len(dlines)} unified diff lines)", file=sys.stderr)
+        for dl in dlines[:20]:
+            sys.stderr.write("    " + dl)
+        if len(dlines) > 20:
+            print(f"    ... ({len(dlines) - 20} more diff lines)", file=sys.stderr)
+    return 1
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    verify_mode = "--verify-dir" in args
     dry_run = ("--dry-run" in args) or ("--emit-s" in args)
     pos_args = [a for a in args if not a.startswith("--")]
+
+    if verify_mode:
+        if not pos_args:
+            print("Usage: python3 asm_gen/build_mono_hsacos.py --verify-dir <asm_dir>", file=sys.stderr)
+            return 2
+        return verify_asm_dir(pos_args[0])
 
     if pos_args:
         out_dir = pos_args[0]
     elif dry_run:
         out_dir = os.path.join(tempfile.gettempdir(), "dsv41_mono_hsaco_dry")
     else:
-        print("Usage: python3 asm_gen/build_mono_hsacos.py [--dry-run] <out_dir>", file=sys.stderr)
+        print(
+            "Usage: python3 asm_gen/build_mono_hsacos.py [--dry-run|--emit-s|--verify-dir] <out_dir>",
+            file=sys.stderr,
+        )
         return 2
 
     os.makedirs(out_dir, exist_ok=True)
@@ -3352,13 +3479,14 @@ def main(argv: list[str] | None = None) -> int:
 
     specs = collect_all_mono_kernels()
 
-    def _build_one(item: tuple[str, str, int, int, int, int]) -> str:
-        stem, asm_src, ksz, max_v_lim, max_a_lim, max_s_lim = item
+    def _build_one(item: tuple) -> str:
+        stem, asm_src, ksz, max_v_lim, max_a_lim, max_s_lim, require_cov6_kp = _unpack_spec(item)
         max_v, max_a, max_s = verify_asm_source(
-            asm_src, stem, ksz, max_v_lim, max_a_lim, max_s_lim
+            asm_src, stem, ksz, max_v_lim, max_a_lim, max_s_lim, require_cov6_kp=require_cov6_kp
         )
         m_lds = re.search(r"\.amdhsa_group_segment_fixed_size\s+(\d+)", asm_src)
         lds_b = int(m_lds.group(1)) if m_lds else 0
+        a_str = f"a{max_a}" if max_a >= 0 else "--"
         s_path = os.path.join(out_dir, f"{stem}.s")
         hsaco_path = os.path.join(out_dir, f"{stem}.hsaco")
         if dry_run:
@@ -3366,13 +3494,13 @@ def main(argv: list[str] | None = None) -> int:
                 f.write(asm_src)
             return (
                 f"  [DRY-OK] {stem:46s} | {len(asm_src):6d} B | "
-                f"max_v=v{max_v:2d} (<{max_v_lim:2d}), max_a=a{max_a}, max_s=s{max_s:2d} (<{max_s_lim}), lds={lds_b:5d} B"
+                f"max_v=v{max_v:3d} (<{max_v_lim:3d}), max_a={a_str:2s}, max_s=s{max_s:2d} (<{max_s_lim}), lds={lds_b:5d} B"
             )
         assemble_hsaco(asm_src, hsaco_path, s_path, clang=clang, lld=lld, mcpu="gfx90a")
         sz = os.path.getsize(hsaco_path)
         return (
             f"  [OK]     {stem:46s} | {sz:6d} B | "
-            f"max_v=v{max_v:2d} (<{max_v_lim:2d}), max_a=a{max_a}, max_s=s{max_s:2d} (<{max_s_lim}), lds={lds_b:5d} B"
+            f"max_v=v{max_v:3d} (<{max_v_lim:3d}), max_a={a_str:2s}, max_s=s{max_s:2d} (<{max_s_lim}), lds={lds_b:5d} B"
         )
 
     max_workers = min(len(specs), max(4, (os.cpu_count() or 4) * 2))
@@ -3383,7 +3511,7 @@ def main(argv: list[str] | None = None) -> int:
         print(line, flush=True)
 
     mode = "verified .s (dry-run)" if dry_run else "assembled .hsaco"
-    print(f"\n[build_mono_hsacos] SUCCESS: {len(results)}/{len(specs)} Phase 4/5 Monolith kernels {mode} -> {out_dir}", flush=True)
+    print(f"\n[build_mono_hsacos] SUCCESS: {len(results)}/{len(specs)} gfx90a AMDGCN kernels {mode} -> {out_dir}", flush=True)
     return 0
 
 

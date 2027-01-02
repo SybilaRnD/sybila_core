@@ -422,13 +422,20 @@ if(SYBILA_BUILD_HSACO)
     endif()
 endif()
 
-# Optional dev-only manual target to regenerate gfx90a asm/*.s from asm_gen/*.py
+# Optional dev-only manual targets to regenerate/verify gfx90a asm/*.s from asm_gen/*.py
 if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm_gen/build_mono_hsacos.py")
     add_custom_target(regen_asm_gfx90a
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm_gen/build_mono_hsacos.py"
                 --emit-s "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm"
         COMMENT "Regenerating src/kernels/arch/gfx90a/asm/*.s from dev asm_gen/*.py"
+        VERBATIM
+    )
+    add_custom_target(verify_asm_gfx90a
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm_gen/build_mono_hsacos.py"
+                --verify-dir "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/arch/gfx90a/asm"
+        COMMENT "Verifying 100% byte-for-byte parity between asm_gen/*.py and asm/*.s"
         VERBATIM
     )
 endif()

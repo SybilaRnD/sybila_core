@@ -34,6 +34,7 @@ These rules are non-negotiable for every commit, feature, kernel change, and pro
 - **Zero Python build & runtime:** The entire engine, frontend, tests, and `.s` → `.hsaco` assembly pipeline must compile and run purely with C++20 / HIP / ROCm `clang` + CMake.
 - **3-tier `OpTable` coverage:** Every new kernel op must work across all 3 tiers (`generic` pure-HIP fallback → `cdna` Wave64/MFMA → arch-specific ISA like `gfx90a`) and pass all 3 backend test passes (`auto`, `cdna`, `generic`).
 - **Zero register spills:** Hand-written AMDGCN `.s` → `.hsaco` microkernels must assemble cleanly with **0 VGPR/SGPR spills and 0 B scratch**, and C++ targets must build with **0 warnings**.
+- **Generator-first `.s` hygiene:** Never hand-edit checked-in `src/kernels/arch/*/asm/*.s` files directly without updating the offline generator in `asm_gen/` and passing `python3 src/kernels/arch/gfx90a/asm_gen/build_mono_hsacos.py --verify-dir src/kernels/arch/gfx90a/asm` (100% byte-for-byte parity, 0 drift).
 
 ---
 
